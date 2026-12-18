@@ -39,6 +39,9 @@ async fn anthropic_route_forwards_to_upstream_and_logs() {
         session_log_dir: tmp.path().to_path_buf(),
         no_tui: true,
         no_preview: true,
+        session_budget_usd: None,
+        enforce_session_budget: false,
+        no_color: false,
     };
     let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
     let state = AppState {
@@ -112,6 +115,9 @@ async fn messages_route_to_gateway_in_gateway_and_hybrid_else_anthropic() {
             session_log_dir: tmp.path().to_path_buf(),
             no_tui: true,
             no_preview: true,
+            session_budget_usd: None,
+            enforce_session_budget: false,
+            no_color: false,
         };
         let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
         let state = AppState {
@@ -169,6 +175,9 @@ async fn anthropic_route_records_signed_request_delta_and_legacy_compatibility_v
         session_log_dir: tmp.path().to_path_buf(),
         no_tui: true,
         no_preview: true,
+        session_budget_usd: None,
+        enforce_session_budget: false,
+        no_color: false,
     };
     let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
     let state = AppState {
@@ -231,6 +240,9 @@ async fn openai_route_records_positive_signed_request_delta_from_all_components(
         session_log_dir: tmp.path().to_path_buf(),
         no_tui: true,
         no_preview: true,
+        session_budget_usd: None,
+        enforce_session_budget: false,
+        no_color: false,
     };
     let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
     let state = AppState {
@@ -286,6 +298,9 @@ async fn openai_error_response_with_invalid_components_is_unmeasured() {
         session_log_dir: tmp.path().to_path_buf(),
         no_tui: true,
         no_preview: true,
+        session_budget_usd: None,
+        enforce_session_budget: false,
+        no_color: false,
     };
     let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
     let state = AppState {

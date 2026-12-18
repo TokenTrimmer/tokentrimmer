@@ -146,6 +146,9 @@ mod tests {
             session_log_dir: PathBuf::from("/tmp/unused"),
             no_tui: true,
             no_preview,
+            session_budget_usd: None,
+            enforce_session_budget: false,
+            no_color: false,
         }
     }
 

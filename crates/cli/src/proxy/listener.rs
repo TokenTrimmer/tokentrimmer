@@ -45,8 +45,17 @@ pub async fn run(config: Config) -> Result<(), ListenerError> {
 
     tracing::info!(addr=%config.bind, "tt proxy listening");
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let listen_addr = listener.local_addr().unwrap_or(config.bind);
+    if !config.no_tui {
+        let hud = crate::proxy::tui::HudConfig::from_config(&config);
+        crate::proxy::tui::print_startup_banner(listen_addr, &config, log.path(), hud);
+    }
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_then_banner(log, config.no_tui))
+        .with_graceful_shutdown(shutdown_then_banner(
+            log,
+            config.no_tui,
+            config.session_budget_usd,
+        ))
         .await?;
     Ok(())
 }
@@ -61,7 +70,7 @@ fn build_http_client() -> Result<reqwest::Client, ListenerError> {
         .map_err(ListenerError::HttpClient)
 }
 
-async fn shutdown_then_banner(log: Arc<SessionLog>, no_tui: bool) {
+async fn shutdown_then_banner(log: Arc<SessionLog>, no_tui: bool, session_budget_usd: Option<f64>) {
     let ctrl_c = async {
         let _ = signal::ctrl_c().await;
     };
@@ -77,7 +86,7 @@ async fn shutdown_then_banner(log: Arc<SessionLog>, no_tui: bool) {
 
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
     if !no_tui {
-        crate::proxy::tui::print_summary(&log.snapshot(), log.path());
+        crate::proxy::tui::print_summary(&log.snapshot(), log.path(), session_budget_usd);
     }
 }
 

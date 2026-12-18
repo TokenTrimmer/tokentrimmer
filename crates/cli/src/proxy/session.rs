@@ -14,8 +14,40 @@ const BASELINE_COST_HEADER: &str = "x-tokentrimmer-baseline-cost-usd";
 const COST_HEADER: &str = "x-tokentrimmer-cost-usd";
 const LEGACY_SAVED_HEADER: &str = "x-tokentrimmer-saved-usd";
 const PROVIDER_CACHE_SAVED_HEADER: &str = "x-tokentrimmer-provider-cache-saved-usd";
+const PROVIDER_CACHE_READ_TOKENS_HEADER: &str = "x-tokentrimmer-provider-cache-read-tokens";
+const PROVIDER_CACHE_WRITE_TOKENS_HEADER: &str = "x-tokentrimmer-provider-cache-write-tokens";
+const PROVIDER_CACHE_STATUS_HEADER: &str = "x-tokentrimmer-provider-cache-status";
+const MODEL_USED_HEADER: &str = "x-tokentrimmer-model-used";
 const CACHE_BUST_HEADER: &str = "x-tokentrimmer-cache-bust-usd";
 const SUMMARIZER_TAX_HEADER: &str = "x-tokentrimmer-summarizer-tax-usd";
+
+/// Deterministic prompt-cache status classification matching `tt-core::routes::chat`.
+#[must_use]
+pub(crate) fn classify_provider_cache_status(
+    read_tokens: u64,
+    write_tokens: u64,
+) -> Option<&'static str> {
+    match (read_tokens, write_tokens) {
+        (0, 0) => None,
+        (r, 0) if r > 0 => Some("hit"),
+        (0, w) if w > 0 => Some("write"),
+        (r, w) if r >= w => Some("hit-and-write"),
+        _ => Some("thrash"),
+    }
+}
+
+/// Normalize a provider-cache status token from headers or SSE frames into the
+/// canonical lowercase vocabulary (`hit` | `hit-and-write` | `write` | `thrash`).
+#[must_use]
+pub(crate) fn normalize_provider_cache_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hit" => Some("hit"),
+        "hit-and-write" => Some("hit-and-write"),
+        "write" => Some("write"),
+        "thrash" => Some("thrash"),
+        _ => None,
+    }
+}
 
 /// The proxy's stable JSONL projection of the shared request-delta estimate.
 ///
@@ -65,24 +97,44 @@ impl From<tt_client::RequestDeltaEstimate> for RequestDeltaEstimate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct GatewayAccounting {
+#[derive(Debug, Clone, PartialEq)]
+pub struct GatewayAccounting {
     pub cost_usd: Option<f64>,
     /// Compatibility-only positive header retained for existing JSONL readers.
     /// It is not the signed request-delta metric or invoice reconciliation.
     pub realized_savings_usd: Option<f64>,
     pub request_delta_estimate: RequestDeltaEstimate,
+    pub provider_cache_read_tokens: Option<u64>,
+    pub provider_cache_write_tokens: Option<u64>,
+    pub provider_cache_status: Option<String>,
+    pub provider_cache_saved_usd: Option<f64>,
+    pub model_used: Option<String>,
 }
 
 /// Parse only finite, non-negative gateway money headers. A missing or invalid
 /// request-delta component is deliberately unmeasured rather than zero-filled.
-pub(crate) fn gateway_accounting_from_headers(headers: &HeaderMap) -> GatewayAccounting {
+pub fn gateway_accounting_from_headers(headers: &HeaderMap) -> GatewayAccounting {
     let cost_usd = nonnegative_finite_header(headers, COST_HEADER);
     let realized_savings_usd = nonnegative_finite_header(headers, LEGACY_SAVED_HEADER);
+    let provider_cache_saved_usd = nonnegative_finite_header(headers, PROVIDER_CACHE_SAVED_HEADER);
+    let provider_cache_read_tokens = u64_header(headers, PROVIDER_CACHE_READ_TOKENS_HEADER);
+    let provider_cache_write_tokens = u64_header(headers, PROVIDER_CACHE_WRITE_TOKENS_HEADER);
+    let provider_cache_status = headers
+        .get(PROVIDER_CACHE_STATUS_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(normalize_provider_cache_status)
+        .or_else(|| {
+            classify_provider_cache_status(
+                provider_cache_read_tokens.unwrap_or(0),
+                provider_cache_write_tokens.unwrap_or(0),
+            )
+        })
+        .map(str::to_owned);
+    let model_used = non_empty_string_header(headers, MODEL_USED_HEADER);
     let request_delta_estimate = tt_client::RequestDeltaEstimate::from_components(
         nonnegative_finite_header(headers, BASELINE_COST_HEADER),
         cost_usd,
-        nonnegative_finite_header(headers, PROVIDER_CACHE_SAVED_HEADER),
+        provider_cache_saved_usd,
         nonnegative_finite_header(headers, CACHE_BUST_HEADER),
         nonnegative_finite_header(headers, SUMMARIZER_TAX_HEADER),
     )
@@ -92,6 +144,11 @@ pub(crate) fn gateway_accounting_from_headers(headers: &HeaderMap) -> GatewayAcc
         cost_usd,
         realized_savings_usd,
         request_delta_estimate,
+        provider_cache_read_tokens,
+        provider_cache_write_tokens,
+        provider_cache_status,
+        provider_cache_saved_usd,
+        model_used,
     }
 }
 
@@ -99,10 +156,26 @@ fn nonnegative_finite_header(headers: &HeaderMap, name: &str) -> Option<f64> {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<f64>().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0)
         // Normalize negative zero so JSONL and rollups never render `-0.0`.
         .map(|value| if value == 0.0 { 0.0 } else { value })
+}
+
+fn u64_header(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+fn non_empty_string_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -119,6 +192,51 @@ pub struct Rollup {
     pub total_signed_request_delta_usd: f64,
     pub total_positive_request_delta_usd: f64,
     pub total_regression_request_delta_usd: f64,
+    pub provider_cache_read_tokens: u64,
+    pub provider_cache_write_tokens: u64,
+    pub provider_cache_hits: u32,
+    pub provider_cache_writes: u32,
+    pub provider_cache_thrash_events: u32,
+    pub provider_cache_saved_usd: f64,
+    pub last_provider_cache_status: Option<String>,
+    pub last_model: Option<String>,
+    pub budget_rejections: u32,
+}
+
+impl Rollup {
+    /// Ratio of provider prompt-cache read tokens to total prompt-cache tokens
+    /// (`read / (read + write)`), or `None` when no cache activity has occurred.
+    #[must_use]
+    pub fn provider_cache_hit_ratio(&self) -> Option<f64> {
+        let total = self
+            .provider_cache_read_tokens
+            .saturating_add(self.provider_cache_write_tokens);
+        if total == 0 {
+            None
+        } else {
+            Some(self.provider_cache_read_tokens as f64 / total as f64)
+        }
+    }
+
+    /// Fraction of `budget_usd` consumed (`total_cost_usd / budget_usd`),
+    /// or `None` when `budget_usd` is not positive/finite.
+    #[must_use]
+    pub fn budget_utilization(&self, budget_usd: f64) -> Option<f64> {
+        if !budget_usd.is_finite() || budget_usd <= 0.0 {
+            return None;
+        }
+        Some((self.total_cost_usd / budget_usd).max(0.0))
+    }
+
+    /// Remaining USD under `budget_usd` (floored at `0.0`), or `None` when
+    /// `budget_usd` is not positive/finite.
+    #[must_use]
+    pub fn budget_remaining(&self, budget_usd: f64) -> Option<f64> {
+        if !budget_usd.is_finite() || budget_usd <= 0.0 {
+            return None;
+        }
+        Some((budget_usd - self.total_cost_usd).max(0.0))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +259,14 @@ pub struct LogLine<'a> {
     /// state when any component was absent or invalid.
     pub request_delta_estimate: RequestDeltaEstimate,
     pub trace_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cache_status: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cache_saved_usd: Option<f64>,
 }
 
 pub struct SessionLog {
@@ -167,7 +293,9 @@ impl SessionLog {
         writeln!(f, "{json}")?;
         let mut r = self.rollup.lock().unwrap();
         r.requests += 1;
-        r.total_cost_usd += line.cost_usd.unwrap_or(0.0);
+        if let Some(cost) = line.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+            r.total_cost_usd += cost;
+        }
         if matches!(line.cache_layer, Some("hit-l1" | "hit-l2")) {
             r.cache_hits += 1;
         }
@@ -187,7 +315,38 @@ impl SessionLog {
             }
             RequestDeltaEstimate::Unmeasured => r.unmeasured_request_deltas += 1,
         }
+        let read_tokens = line.provider_cache_read_tokens.unwrap_or(0);
+        let write_tokens = line.provider_cache_write_tokens.unwrap_or(0);
+        r.provider_cache_read_tokens = r.provider_cache_read_tokens.saturating_add(read_tokens);
+        r.provider_cache_write_tokens = r.provider_cache_write_tokens.saturating_add(write_tokens);
+        if let Some(status) = line
+            .provider_cache_status
+            .and_then(normalize_provider_cache_status)
+            .or_else(|| classify_provider_cache_status(read_tokens, write_tokens))
+        {
+            match status {
+                "hit" | "hit-and-write" => r.provider_cache_hits += 1,
+                "write" => r.provider_cache_writes += 1,
+                "thrash" => r.provider_cache_thrash_events += 1,
+                _ => {}
+            }
+            r.last_provider_cache_status = Some(status.to_owned());
+        }
+        if let Some(saved) = line
+            .provider_cache_saved_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            r.provider_cache_saved_usd += saved;
+        }
+        if let Some(model) = line.model.map(str::trim).filter(|m| !m.is_empty()) {
+            r.last_model = Some(model.to_owned());
+        }
         Ok(())
+    }
+
+    pub fn record_budget_rejection(&self) {
+        let mut r = self.rollup.lock().unwrap();
+        r.budget_rejections += 1;
     }
 
     pub fn snapshot(&self) -> Rollup {
@@ -230,6 +389,10 @@ mod tests {
             realized_savings_usd: Some(0.0003),
             request_delta_estimate,
             trace_id: Some("t"),
+            provider_cache_read_tokens: None,
+            provider_cache_write_tokens: None,
+            provider_cache_status: None,
+            provider_cache_saved_usd: None,
         }
     }
 
@@ -403,5 +566,105 @@ mod tests {
         assert!(body.contains("claude-haiku-4-5"));
         assert!(body.contains("\"state\":\"measured\""));
         assert!(body.contains("\"state\":\"unmeasured\""));
+        assert!(!body.contains("provider_cache_read_tokens"));
+        assert!(!body.contains("provider_cache_status"));
+        assert_eq!(r.last_model.as_deref(), Some("claude-haiku-4-5"));
+    }
+
+    #[test]
+    fn gateway_accounting_parses_provider_cache_headers_and_falls_back_to_classification() {
+        let mut headers = complete_headers();
+        headers.insert(PROVIDER_CACHE_READ_TOKENS_HEADER, "12000".parse().unwrap());
+        headers.insert(PROVIDER_CACHE_WRITE_TOKENS_HEADER, "500".parse().unwrap());
+        headers.insert(
+            PROVIDER_CACHE_STATUS_HEADER,
+            "hit-and-write".parse().unwrap(),
+        );
+        headers.insert(MODEL_USED_HEADER, "claude-sonnet-4-6".parse().unwrap());
+
+        let acc = gateway_accounting_from_headers(&headers);
+        assert_eq!(acc.provider_cache_read_tokens, Some(12000));
+        assert_eq!(acc.provider_cache_write_tokens, Some(500));
+        assert_eq!(acc.provider_cache_status.as_deref(), Some("hit-and-write"));
+        assert_eq!(acc.provider_cache_saved_usd, Some(0.0001));
+        assert_eq!(acc.model_used.as_deref(), Some("claude-sonnet-4-6"));
+
+        // When status header is omitted, classify deterministically from read/write counts.
+        let mut thrash_headers = HeaderMap::new();
+        thrash_headers.insert(PROVIDER_CACHE_READ_TOKENS_HEADER, "200".parse().unwrap());
+        thrash_headers.insert(PROVIDER_CACHE_WRITE_TOKENS_HEADER, "4000".parse().unwrap());
+        let thrash = gateway_accounting_from_headers(&thrash_headers);
+        assert_eq!(thrash.provider_cache_status.as_deref(), Some("thrash"));
+
+        // Zero read and zero write yields None status.
+        let mut none_headers = HeaderMap::new();
+        none_headers.insert(PROVIDER_CACHE_READ_TOKENS_HEADER, "0".parse().unwrap());
+        none_headers.insert(PROVIDER_CACHE_WRITE_TOKENS_HEADER, "0".parse().unwrap());
+        assert_eq!(
+            gateway_accounting_from_headers(&none_headers).provider_cache_status,
+            None
+        );
+    }
+
+    #[test]
+    fn rollup_aggregates_provider_cache_metrics_thrash_and_budget_helpers() {
+        let d = tempfile::tempdir().unwrap();
+        let log = SessionLog::new(d.path()).unwrap();
+
+        let mut hit = log_line(RequestDeltaEstimate::Unmeasured);
+        hit.model = Some("claude-sonnet-4-6");
+        hit.cost_usd = Some(0.50);
+        hit.provider_cache_read_tokens = Some(10_000);
+        hit.provider_cache_write_tokens = Some(0);
+        hit.provider_cache_status = Some("hit");
+        hit.provider_cache_saved_usd = Some(0.027);
+        log.append(&hit).unwrap();
+
+        let mut write = log_line(RequestDeltaEstimate::Unmeasured);
+        write.model = Some("claude-sonnet-4-6");
+        write.cost_usd = Some(1.00);
+        write.provider_cache_read_tokens = Some(0);
+        write.provider_cache_write_tokens = Some(2_000);
+        write.provider_cache_status = Some("write");
+        write.provider_cache_saved_usd = Some(0.0);
+        log.append(&write).unwrap();
+
+        let mut thrash = log_line(RequestDeltaEstimate::Unmeasured);
+        thrash.model = Some("claude-opus-4-8");
+        thrash.cost_usd = Some(1.00);
+        thrash.provider_cache_read_tokens = Some(500);
+        thrash.provider_cache_write_tokens = Some(3_000);
+        thrash.provider_cache_status = None; // inferred as thrash
+        thrash.provider_cache_saved_usd = Some(0.001);
+        log.append(&thrash).unwrap();
+
+        log.record_budget_rejection();
+        log.record_budget_rejection();
+
+        let r = log.snapshot();
+        assert_eq!(r.requests, 3);
+        assert!((r.total_cost_usd - 2.50).abs() < 1e-12);
+        assert_eq!(r.provider_cache_read_tokens, 10_500);
+        assert_eq!(r.provider_cache_write_tokens, 5_000);
+        assert_eq!(r.provider_cache_hits, 1);
+        assert_eq!(r.provider_cache_writes, 1);
+        assert_eq!(r.provider_cache_thrash_events, 1);
+        assert!((r.provider_cache_saved_usd - 0.028).abs() < 1e-12);
+        assert_eq!(r.last_provider_cache_status.as_deref(), Some("thrash"));
+        assert_eq!(r.last_model.as_deref(), Some("claude-opus-4-8"));
+        assert_eq!(r.budget_rejections, 2);
+
+        let ratio = r.provider_cache_hit_ratio().unwrap();
+        assert!((ratio - (10_500.0 / 15_500.0)).abs() < 1e-12);
+        assert!((r.budget_utilization(5.0).unwrap() - 0.5).abs() < 1e-12);
+        assert!((r.budget_remaining(5.0).unwrap() - 2.5).abs() < 1e-12);
+        assert_eq!(r.budget_remaining(2.0), Some(0.0));
+        assert_eq!(r.budget_utilization(0.0), None);
+        assert_eq!(r.budget_remaining(-1.0), None);
+
+        let body = std::fs::read_to_string(log.path()).unwrap();
+        assert!(body.contains("\"provider_cache_read_tokens\":10000"));
+        assert!(body.contains("\"provider_cache_status\":\"hit\""));
+        assert!(body.contains("\"provider_cache_saved_usd\":0.027"));
     }
 }
