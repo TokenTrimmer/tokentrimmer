@@ -1,15 +1,23 @@
 //! Rule: `model-reasoning-effort-default-high`
 //!
-//! Detects reasoning-model calls (`o1`, `o3`, `o4-mini`, …) that either set
-//! `reasoning_effort="high"` explicitly or omit `reasoning_effort` entirely —
-//! in which case the API defaults to a high effort level. High reasoning
-//! effort spends many (billed) reasoning tokens; most tasks are well served by
-//! `"low"` or `"medium"`, often at a fraction of the cost.
+//! AST-backed detection of reasoning-model calls (`o1`, `o3`, `o4-mini`,
+//! `gpt-5*`) that either explicitly configure `"high"` reasoning effort — via
+//! Chat Completions `reasoning_effort="high"` or Responses API
+//! `reasoning={"effort": "high"}` / `reasoning: { effort: "high" }` — or omit
+//! reasoning effort on models that default high (`o1`, `o3`, `o4-mini`).
+//!
+//! High reasoning effort spends many billed reasoning tokens; most tasks are
+//! well served by `"low"` or `"medium"` at a fraction of the cost.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
+use tt_inspect_core::ast::{call_sites, is_llm_create_callee};
+use tt_inspect_core::parse::parse_cached;
+use tt_inspect_core::tree_sitter::Node;
 use tt_inspect_core::{Finding, Language, Rule, Severity};
+
+use super::ast_util::{
+    collect_matching_call_nodes, find_pair_in_map, find_top_level_arg, is_test_fixture,
+    plain_string_literal_value, unwrap_wrappers, ArgMatch,
+};
 
 /// Fires on a reasoning-model call with high (or defaulted-high) reasoning effort.
 pub struct ModelReasoningEffortDefaultHighRule;
@@ -27,50 +35,89 @@ impl Default for ModelReasoningEffortDefaultHighRule {
     }
 }
 
-fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+/// Models that default to high reasoning effort when no effort is specified.
+fn is_default_high_reasoning_model(model: &str) -> bool {
+    model == "o1"
+        || model.starts_with("o1-")
+        || model == "o3"
+        || model.starts_with("o3-")
+        || model == "o4-mini"
+        || model.starts_with("o4-mini-")
 }
 
-const LLM_CREATE_PATTERNS: &[&str] = &[
-    "chat.completions.create",
-    "completions.create",
-    "responses.create",
-];
-
-/// Reasoning-model id fragments, matched as quoted model strings to avoid
-/// matching unrelated identifiers.
-const REASONING_MODEL_TOKENS: &[&str] = &[
-    "\"o1\"",
-    "\"o1-",
-    "'o1'",
-    "'o1-",
-    "\"o3\"",
-    "\"o3-",
-    "'o3'",
-    "'o3-",
-    "\"o4-mini\"",
-    "'o4-mini'",
-    "\"o4-mini-",
-    "'o4-mini-",
-];
-
-fn references_reasoning_model(block: &str) -> bool {
-    REASONING_MODEL_TOKENS.iter().any(|t| block.contains(t))
+/// Models where an explicit `"high"` reasoning effort setting should be flagged
+/// (`o1`, `o3`, `o4-mini`, and `gpt-5*`).
+fn is_effort_configurable_model(model: &str) -> bool {
+    is_default_high_reasoning_model(model)
+        || model == "gpt-5"
+        || model.starts_with("gpt-5.")
+        || model.starts_with("gpt-5-")
 }
 
-/// `true` if `reasoning_effort` is explicitly set to "high". Tolerates
-/// `reasoning_effort="high"`, `"reasoning_effort": "high"`, and
-/// `reasoning_effort: 'high'` (the optional `["']?` absorbs a JSON key's
-/// closing quote).
-fn effort_is_high(block: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)reasoning_effort["']?\s*[:=]\s*["']high["']"#)
-            .expect("reasoning_effort regex is valid")
-    });
-    re.is_match(block)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffortState {
+    /// Explicit `"high"` via `reasoning_effort` or `reasoning.effort`.
+    ExplicitHigh { is_responses_nested: bool },
+    /// Explicit non-high effort (e.g. `"low"`, `"medium"`, or dynamic var).
+    ExplicitOther,
+    /// Neither `reasoning_effort` nor `reasoning.effort` specified.
+    Omitted,
+}
+
+fn inspect_effort_state(call: Node<'_>, source: &str, language: Language) -> EffortState {
+    // 1. Chat Completions style: `reasoning_effort=...` / `reasoning_effort: ...`
+    if let Some(arg) = find_top_level_arg(call, source, language, &["reasoning_effort"]) {
+        return match arg {
+            ArgMatch::JsShorthand => EffortState::ExplicitOther,
+            ArgMatch::Value(val) => {
+                if plain_string_literal_value(val, source, language)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("high"))
+                {
+                    EffortState::ExplicitHigh {
+                        is_responses_nested: false,
+                    }
+                } else {
+                    EffortState::ExplicitOther
+                }
+            }
+        };
+    }
+
+    // 2. OpenAI Responses API style: `reasoning={"effort": ...}` / `reasoning: { effort: ... }`
+    if let Some(arg) = find_top_level_arg(call, source, language, &["reasoning"]) {
+        return match arg {
+            ArgMatch::JsShorthand => EffortState::ExplicitOther,
+            ArgMatch::Value(val) => {
+                let inner = unwrap_wrappers(val);
+                let is_map = match language {
+                    Language::Python => inner.kind() == "dictionary",
+                    Language::Typescript | Language::Javascript => inner.kind() == "object",
+                    Language::Markdown => false,
+                };
+                if !is_map {
+                    // Dynamic `reasoning=cfg` — assume caller controls effort.
+                    return EffortState::ExplicitOther;
+                }
+                match find_pair_in_map(inner, source, &["effort"]) {
+                    Some(ArgMatch::JsShorthand) => EffortState::ExplicitOther,
+                    Some(ArgMatch::Value(eff_val)) => {
+                        if plain_string_literal_value(eff_val, source, language)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("high"))
+                        {
+                            EffortState::ExplicitHigh {
+                                is_responses_nested: true,
+                            }
+                        } else {
+                            EffortState::ExplicitOther
+                        }
+                    }
+                    None => EffortState::Omitted,
+                }
+            }
+        };
+    }
+
+    EffortState::Omitted
 }
 
 impl Rule for ModelReasoningEffortDefaultHighRule {
@@ -86,58 +133,194 @@ impl Rule for ModelReasoningEffortDefaultHighRule {
         &[Language::Python, Language::Typescript, Language::Javascript]
     }
 
-    fn check(&self, source: &str, _language: Language, path: &str) -> Vec<Finding> {
+    fn check(&self, source: &str, language: Language, path: &str) -> Vec<Finding> {
         if is_test_fixture(path) {
             return vec![];
         }
 
+        let Ok(tree) = parse_cached(source, language) else {
+            return vec![];
+        };
+
+        let calls = call_sites(&tree, source);
+        if !calls.iter().any(|c| is_llm_create_callee(&c.callee)) {
+            return vec![];
+        }
+
         let mut findings = Vec::new();
-        for (line_idx, line) in source.lines().enumerate() {
-            if !LLM_CREATE_PATTERNS.iter().any(|p| line.contains(*p)) {
+        for call in
+            collect_matching_call_nodes(&tree, source, |callee, _| is_llm_create_callee(callee))
+        {
+            let Some(ArgMatch::Value(model_node)) =
+                find_top_level_arg(call.node, source, language, &["model"])
+            else {
+                continue;
+            };
+            let Some(model) = plain_string_literal_value(model_node, source, language) else {
+                continue;
+            };
+
+            if !is_effort_configurable_model(model) {
                 continue;
             }
-            let call_block: String = source
-                .lines()
-                .skip(line_idx)
-                .take(60)
-                .collect::<Vec<_>>()
-                .join("\n");
 
-            if !references_reasoning_model(&call_block) {
-                continue;
-            }
+            let state = inspect_effort_state(call.node, source, language);
+            let reason = match state {
+                EffortState::ExplicitHigh {
+                    is_responses_nested: true,
+                } => "sets reasoning.effort=\"high\"",
+                EffortState::ExplicitHigh {
+                    is_responses_nested: false,
+                } => "sets reasoning_effort=\"high\"",
+                EffortState::Omitted if is_default_high_reasoning_model(model) => {
+                    "omits reasoning_effort, which defaults to a high effort level"
+                }
+                EffortState::ExplicitOther | EffortState::Omitted => continue,
+            };
 
-            let has_effort = call_block.contains("reasoning_effort");
-            let high = effort_is_high(&call_block);
-            // Fire when effort is omitted (defaults high) or explicitly high.
-            if has_effort && !high {
-                continue; // an explicit low/medium effort — fine.
-            }
-
-            let reason = if high {
-                "sets reasoning_effort=\"high\""
+            let fix_hint = if call.callee.ends_with("responses.create") {
+                match language {
+                    Language::Python => {
+                        "Set reasoning={\"effort\": \"medium\"} (or \"low\") explicitly and raise \
+                         it only for tasks that measurably need deeper reasoning."
+                            .to_string()
+                    }
+                    _ => "Set reasoning: { effort: \"medium\" } (or \"low\") explicitly and raise \
+                         it only for tasks that measurably need deeper reasoning."
+                        .to_string(),
+                }
             } else {
-                "omits reasoning_effort, which defaults to a high effort level"
+                "Set reasoning_effort=\"low\" (or \"medium\") explicitly and raise it only \
+                 for tasks that measurably need deeper reasoning."
+                    .to_string()
             };
 
             findings.push(Finding {
                 rule_id: self.id().to_string(),
                 severity: self.severity(),
                 file: path.to_string(),
-                line: (line_idx + 1) as u32,
+                line: call.line,
                 message: format!(
-                    "Reasoning-model call {reason}. High reasoning effort spends many billed \
-                     reasoning tokens; most tasks do well at \"low\" or \"medium\"."
+                    "Reasoning-model call ({model}) {reason}. High reasoning effort spends many \
+                     billed reasoning tokens; most tasks do well at \"low\" or \"medium\"."
                 ),
-                confidence: 0.75,
-                fix_hint: Some(
-                    "Set reasoning_effort=\"low\" (or \"medium\") explicitly and raise it only \
-                     for tasks that measurably need deeper reasoning."
-                        .to_string(),
-                ),
+                confidence: 0.85,
+                fix_hint: Some(fix_hint),
             });
         }
 
         findings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_api_explicit_high_fires_and_low_does_not() {
+        let rule = ModelReasoningEffortDefaultHighRule::new();
+
+        let ts_high_gpt5 = r#"
+import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-5.4",
+  reasoning: { effort: "high" },
+  input: "Summarize the diff.",
+});
+"#;
+        let f1 = rule.check(ts_high_gpt5, Language::Typescript, "/src/agent.ts");
+        assert_eq!(f1.len(), 1);
+        assert_eq!(f1[0].rule_id, "model-reasoning-effort-default-high");
+        assert!(f1[0].message.contains("reasoning.effort=\"high\""));
+
+        let ts_low_gpt5 = r#"
+import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-5.4",
+  reasoning: { effort: "low" },
+  input: "Summarize the diff.",
+});
+"#;
+        assert!(rule
+            .check(ts_low_gpt5, Language::Typescript, "/src/agent.ts")
+            .is_empty());
+
+        let py_high_responses = r#"
+from openai import OpenAI
+client = OpenAI()
+client.responses.create(
+    model="gpt-5.4",
+    reasoning={"effort": "high"},
+    input="Analyze logs.",
+)
+"#;
+        assert_eq!(
+            rule.check(py_high_responses, Language::Python, "/src/agent.py")
+                .len(),
+            1
+        );
+
+        let py_low_responses = r#"
+from openai import OpenAI
+client = OpenAI()
+client.responses.create(
+    model="o3",
+    reasoning={"effort": "low"},
+    input="Analyze logs.",
+)
+"#;
+        assert!(rule
+            .check(py_low_responses, Language::Python, "/src/agent.py")
+            .is_empty());
+    }
+
+    #[test]
+    fn responses_api_omitted_fires_on_o3_but_not_gpt5() {
+        let rule = ModelReasoningEffortDefaultHighRule::new();
+
+        let ts_o3_omitted = r#"
+import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "o3",
+  input: "Prove the lemma.",
+});
+"#;
+        assert_eq!(
+            rule.check(ts_o3_omitted, Language::Typescript, "/src/math.ts")
+                .len(),
+            1
+        );
+
+        let ts_gpt5_omitted = r#"
+import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-5.4",
+  input: "Draft a release note.",
+});
+"#;
+        assert!(rule
+            .check(ts_gpt5_omitted, Language::Typescript, "/src/math.ts")
+            .is_empty());
+    }
+
+    #[test]
+    fn ast_ignores_o3_in_comments_and_prompt_strings() {
+        let rule = ModelReasoningEffortDefaultHighRule::new();
+
+        let py = r#"
+from openai import OpenAI
+client = OpenAI()
+# Previously used "o3" with reasoning_effort="high"
+client.chat.completions.create(
+    model="gpt-4o",
+    messages=[{"role": "user", "content": 'Compare "o3" vs "gpt-4o" latency.'}],
+)
+"#;
+        assert!(rule.check(py, Language::Python, "/src/app.py").is_empty());
     }
 }
