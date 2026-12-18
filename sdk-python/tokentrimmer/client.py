@@ -36,13 +36,23 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Iterator, Mapping, Optional, Union
+from typing import Any, Iterator, Optional, Union
 
 import httpx
 from openai import OpenAI
 
 from tokentrimmer.agent import Agent
+from tokentrimmer.cache_health import (
+    CacheThrashWarning,
+    ProviderCacheHealth,
+    ProviderCacheStatus,
+    canonicalize_tools as _canonicalize_tools_fn,
+    extract_provider_cache_health,
+    provider_cache_health_from_stream,
+    warn_on_cache_thrash as _warn_on_cache_thrash_fn,
+)
 from tokentrimmer.gateway_metadata import GatewayMetadata
 
 # Internals dependency: the streaming strip below imports `ServerSentEvent` and
@@ -79,6 +89,15 @@ class TokenTrimmerMeta:
     saved_usd: Optional[float]
     cache: Optional[str]  # "hit-l1" | "hit-l2" | "neg-hit" | "miss" | "none" | "sandbox"
     route: Optional[str] = None  # matched route name (x-tokentrimmer-route-matched)
+    provider_cache_saved_usd: Optional[float] = None
+    provider_cache_read_tokens: Optional[int] = None
+    provider_cache_write_tokens: Optional[int] = None
+    provider_cache_status: Optional[ProviderCacheStatus] = None
+
+    @property
+    def provider_cache(self) -> ProviderCacheHealth:
+        """Structured provider prompt-cache health view for this response."""
+        return provider_cache_health_from_stream(self)
 
     @classmethod
     def from_headers(
@@ -111,6 +130,7 @@ def _parse_meta(headers: httpx.Headers) -> TokenTrimmerMeta:
         except ValueError:
             return None
 
+    cache_health = extract_provider_cache_health(headers)
     return TokenTrimmerMeta(
         trace_id=headers.get("x-tokentrimmer-trace-id"),
         provider=headers.get("x-tokentrimmer-provider"),
@@ -123,6 +143,10 @@ def _parse_meta(headers: httpx.Headers) -> TokenTrimmerMeta:
         # gateway stamps it via `stamp_route_matched_header`); surfacing it here
         # lets the OTel semconv mapping populate `tokentrimmer.route`.
         route=headers.get("x-tokentrimmer-route-matched"),
+        provider_cache_saved_usd=cache_health.saved_usd,
+        provider_cache_read_tokens=cache_health.read_tokens,
+        provider_cache_write_tokens=cache_health.write_tokens,
+        provider_cache_status=cache_health.status,
     )
 
 
@@ -145,9 +169,18 @@ class StreamCost:
     input_tokens: int
     output_tokens: int
     cached_tokens: int
+    provider_cache_read_tokens: Optional[int] = None
+    provider_cache_write_tokens: Optional[int] = None
+    provider_cache_status: Optional[ProviderCacheStatus] = None
+
+    @property
+    def provider_cache(self) -> ProviderCacheHealth:
+        """Structured provider prompt-cache health view for this stream."""
+        return provider_cache_health_from_stream(self)
 
     @classmethod
     def _from_payload(cls, data: dict[str, Any]) -> "StreamCost":
+        cache_health = provider_cache_health_from_stream(data)
         return cls(
             cost_usd=float(data.get("cost_usd", 0.0)),
             baseline_cost_usd=float(data.get("baseline_cost_usd", 0.0)),
@@ -156,6 +189,9 @@ class StreamCost:
             input_tokens=int(data.get("input_tokens", 0)),
             output_tokens=int(data.get("output_tokens", 0)),
             cached_tokens=int(data.get("cached_tokens", 0)),
+            provider_cache_read_tokens=cache_health.read_tokens,
+            provider_cache_write_tokens=cache_health.write_tokens,
+            provider_cache_status=cache_health.status,
         )
 
 
@@ -173,22 +209,33 @@ class _UsageStrippingDecoder:
     ``AsyncStream``); the ``SSEBytesDecoder`` protocol declares both.
     """
 
-    def __init__(self, inner: Any, stream: Any) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        stream: Any,
+        on_usage: Optional[Callable[[StreamCost], None]] = None,
+    ) -> None:
         self._inner = inner
         self._stream = stream
+        self._on_usage = on_usage
 
     def _intercept(self, sse: ServerSentEvent) -> bool:
         """Return True if the event is the usage frame (and should be dropped)."""
         if sse.event != _USAGE_EVENT:
             return False
+        cost: Optional[StreamCost] = None
         try:
             payload = json.loads(sse.data)
             if isinstance(payload, dict):
-                self._stream.tt = StreamCost._from_payload(payload)
+                cost = StreamCost._from_payload(payload)
         except (ValueError, TypeError):
             # A malformed usage frame is still stripped (never forwarded to the
             # OpenAI parser); we just can't surface cost from it.
-            pass
+            return True
+        if cost is not None:
+            self._stream.tt = cost
+            if self._on_usage is not None:
+                self._on_usage(cost)
         return True
 
     def iter_bytes(self, iterator: Iterator[bytes]) -> Iterator[ServerSentEvent]:
@@ -202,7 +249,10 @@ class _UsageStrippingDecoder:
                 yield sse
 
 
-def _attach_stream_cost(stream: Any) -> Any:
+def _attach_stream_cost(
+    stream: Any,
+    on_usage: Optional[Callable[[StreamCost], None]] = None,
+) -> Any:
     """Strip the Gateway usage frame from a stream and expose ``stream.tt``.
 
     Wraps the OpenAI ``Stream``/``AsyncStream``'s SSE decoder so the terminal
@@ -223,7 +273,7 @@ def _attach_stream_cost(stream: Any) -> Any:
     # `tt` is None until the terminal frame is consumed; the decoder writes the
     # parsed StreamCost here when it strips the frame.
     stream.tt = None
-    stream._decoder = _UsageStrippingDecoder(decoder, stream)
+    stream._decoder = _UsageStrippingDecoder(decoder, stream, on_usage=on_usage)
     return stream
 
 
@@ -245,6 +295,8 @@ class TokenTrimmer(OpenAI):
         base_url: str = DEFAULT_BASE_URL,
         *,
         default_max_tokens: Optional[int] = None,
+        warn_on_cache_thrash: Union[bool, Callable[[CacheThrashWarning], None]] = False,
+        canonicalize_tools: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize the TokenTrimmer client.
@@ -254,6 +306,15 @@ class TokenTrimmer(OpenAI):
         / ``max_output_tokens``), this value is injected. When ``None`` (the
         default), no cap is injected — the request goes to the Gateway exactly
         as the caller wrote it.
+
+        ``warn_on_cache_thrash`` is OPT-IN: pass ``True`` to emit a warning via
+        the ``tokentrimmer.cache_health`` logger whenever non-streaming headers
+        or streaming ``tokentrimmer.usage`` frames report cache thrashing, or
+        pass a callable ``(CacheThrashWarning) -> None``.
+
+        ``canonicalize_tools`` is OPT-IN: when ``True``, ``chat.completions.create``
+        deterministically canonicalizes ``tools`` before sending without
+        mutating the caller's list or nested mappings.
         """
         if default_max_tokens is not None and (
             isinstance(default_max_tokens, bool)
@@ -261,6 +322,17 @@ class TokenTrimmer(OpenAI):
             or default_max_tokens <= 0
         ):
             raise ValueError("default_max_tokens must be a positive integer")
+        if isinstance(warn_on_cache_thrash, bool):
+            self._warn_on_cache_thrash_enabled = warn_on_cache_thrash
+            self._warn_on_cache_thrash_callback: Optional[
+                Callable[[CacheThrashWarning], None]
+            ] = None
+        elif callable(warn_on_cache_thrash):
+            self._warn_on_cache_thrash_enabled = True
+            self._warn_on_cache_thrash_callback = warn_on_cache_thrash
+        else:
+            raise TypeError("warn_on_cache_thrash must be a bool or callable")
+        self._canonicalize_tools = bool(canonicalize_tools)
         # API-key precedence: explicit `api_key` arg > TOKENTRIMMER_API_KEY env >
         # the base OpenAI SDK's own OPENAI_API_KEY fallback (which kicks in when
         # we pass api_key=None). We only consult TOKENTRIMMER_API_KEY when the
@@ -321,6 +393,15 @@ class TokenTrimmer(OpenAI):
             ):
                 kwargs["max_tokens"] = self._default_max_tokens
 
+            if self._canonicalize_tools and "tools" in kwargs:
+                tools_arg = kwargs["tools"]
+                if (
+                    isinstance(tools_arg, Sequence)
+                    and not isinstance(tools_arg, (str, bytes))
+                    and len(tools_arg) > 0
+                ):
+                    kwargs["tools"] = _canonicalize_tools_fn(tools_arg)
+
             extra_headers = dict(kwargs.pop("extra_headers", {}) or {})
             tt_tag = kwargs.pop("tt_tag", None)
             if tt_tag is not None:
@@ -352,7 +433,17 @@ class TokenTrimmer(OpenAI):
                     extra_headers["X-TokenTrimmer-Stream-Usage"] = "1"
                 kwargs["extra_headers"] = extra_headers
                 stream = original_create(*args, **kwargs)
-                return _attach_stream_cost(stream)
+                on_usage: Optional[Callable[[StreamCost], None]] = None
+                if self._warn_on_cache_thrash_enabled:
+
+                    def _on_stream_usage(cost: StreamCost) -> None:
+                        _warn_on_cache_thrash_fn(
+                            cost.provider_cache,
+                            on_warning=self._warn_on_cache_thrash_callback,
+                        )
+
+                    on_usage = _on_stream_usage
+                return _attach_stream_cost(stream, on_usage=on_usage)
 
             if extra_headers:
                 kwargs["extra_headers"] = extra_headers
@@ -362,6 +453,11 @@ class TokenTrimmer(OpenAI):
             raw = raw_response_create(*args, **kwargs)
             result = raw.parse()
             meta = _parse_meta(raw.headers)
+            if self._warn_on_cache_thrash_enabled:
+                _warn_on_cache_thrash_fn(
+                    meta.provider_cache,
+                    on_warning=self._warn_on_cache_thrash_callback,
+                )
             try:
                 object.__setattr__(result, "tt", meta)
             except Exception:

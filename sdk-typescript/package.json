@@ -38,6 +38,10 @@
     "./vercel": {
       "import": "./dist/vercel.js",
       "types": "./dist/vercel.d.ts"
+    },
+    "./cache-health": {
+      "import": "./dist/cache-health.js",
+      "types": "./dist/cache-health.d.ts"
     }
   },
   "files": [

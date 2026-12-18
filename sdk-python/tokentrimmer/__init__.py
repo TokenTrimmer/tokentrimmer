@@ -36,6 +36,16 @@ from typing import TYPE_CHECKING, Any
 
 from tokentrimmer import semconv
 from tokentrimmer.agent import Agent, AgentOutcome, Run, RunUsage
+from tokentrimmer.cache_health import (
+    CacheThrashWarning,
+    ProviderCacheHealth,
+    ProviderCacheStatus,
+    canonicalize_tools,
+    classify_provider_cache_status,
+    extract_provider_cache_health,
+    provider_cache_health_from_stream,
+    warn_on_cache_thrash,
+)
 from tokentrimmer.client import StreamCost, TokenTrimmer, TokenTrimmerMeta
 from tokentrimmer.gateway_metadata import (
     GatewayCapabilitiesDocument,
@@ -72,6 +82,14 @@ __all__ = [
     "TokenTrimmer",
     "TokenTrimmerMeta",
     "StreamCost",
+    "ProviderCacheStatus",
+    "ProviderCacheHealth",
+    "CacheThrashWarning",
+    "classify_provider_cache_status",
+    "extract_provider_cache_health",
+    "provider_cache_health_from_stream",
+    "warn_on_cache_thrash",
+    "canonicalize_tools",
     "Agent",
     "AgentOutcome",
     "Run",

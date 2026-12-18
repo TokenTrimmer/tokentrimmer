@@ -14,6 +14,10 @@ function meta(overrides: Partial<TokenTrimmerMeta> = {}): TokenTrimmerMeta {
     savedUsd: 0.0166,
     cache: 'miss',
     route: 'cheap-route',
+    providerCacheReadTokens: null,
+    providerCacheWriteTokens: null,
+    providerCacheStatus: null,
+    providerCacheSavedUsd: null,
     ...overrides,
   };
 }
@@ -82,6 +86,10 @@ describe('costInfoToAttributes', () => {
       savedUsd: null,
       cache: null,
       route: null,
+      providerCacheReadTokens: null,
+      providerCacheWriteTokens: null,
+      providerCacheStatus: null,
+      providerCacheSavedUsd: null,
     });
     expect(empty).toEqual({});
 

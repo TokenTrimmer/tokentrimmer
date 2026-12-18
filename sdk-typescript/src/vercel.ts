@@ -320,7 +320,11 @@ function metaHasData(meta: TokenTrimmerMeta): boolean {
     meta.baselineCostUsd != null ||
     meta.savedUsd != null ||
     meta.cache != null ||
-    meta.route != null
+    meta.route != null ||
+    meta.providerCacheReadTokens != null ||
+    meta.providerCacheWriteTokens != null ||
+    meta.providerCacheStatus != null ||
+    meta.providerCacheSavedUsd != null
   );
 }
 

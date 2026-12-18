@@ -58,6 +58,20 @@ import type { ClientOptions } from 'openai';
  */
 export type TokenTrimmerClientOptions = ClientOptions & {
   defaultMaxTokens?: number;
+  /**
+   * Opt-in prompt-cache thrash warnings. When `true`, logs via `console.warn`
+   * whenever a non-streaming response header or streaming `tokentrimmer.usage`
+   * frame indicates provider prompt-cache thrashing (`status === 'thrash'`).
+   * Pass a {@link WarnOnCacheThrashOptions} object to customize the callback,
+   * context label, or cold-write threshold. Default: `false`.
+   */
+  warnOnCacheThrash?: boolean | WarnOnCacheThrashOptions;
+  /**
+   * Opt-in deterministic tool-schema canonicalization. When `true`,
+   * `chat.completions.create` automatically applies {@link canonicalizeTools}
+   * to `params.tools` without mutating the caller's input. Default: `false`.
+   */
+  canonicalizeTools?: boolean;
 };
 import { APIPromise } from 'openai/core/api-promise';
 import { Stream } from 'openai/core/streaming';
@@ -68,7 +82,27 @@ import type {
   ChatCompletionCreateParamsNonStreaming,
   ChatCompletionCreateParamsStreaming,
 } from 'openai/resources/chat/completions';
+import {
+  canonicalizeTools,
+  extractProviderCacheHealth,
+  providerCacheHealthFromStream,
+  warnOnCacheThrash,
+  type ProviderCacheStatus,
+  type WarnOnCacheThrashOptions,
+} from './cache-health.js';
 import { GatewayMetadata } from './gateway-metadata.js';
+
+export {
+  classifyProviderCacheStatus,
+  extractProviderCacheHealth,
+  providerCacheHealthFromStream,
+  warnOnCacheThrash,
+  canonicalizeTools,
+  type ProviderCacheStatus,
+  type ProviderCacheHealth,
+  type CacheThrashWarning,
+  type WarnOnCacheThrashOptions,
+} from './cache-health.js';
 
 export {
   GatewayMetadata,
@@ -119,6 +153,14 @@ export interface TokenTrimmerMeta {
   cache: string | null;
   /** Matched route name (`x-tokentrimmer-route-matched`), when routing applied. */
   route: string | null;
+  /** Provider prompt-cache read tokens (`x-tokentrimmer-provider-cache-read-tokens`). */
+  providerCacheReadTokens: number | null;
+  /** Provider prompt-cache write tokens (`x-tokentrimmer-provider-cache-write-tokens`). */
+  providerCacheWriteTokens: number | null;
+  /** Provider prompt-cache status (`x-tokentrimmer-provider-cache-status`). */
+  providerCacheStatus: ProviderCacheStatus | null;
+  /** Provider prompt-cache savings USD (`x-tokentrimmer-provider-cache-saved-usd`). */
+  providerCacheSavedUsd: number | null;
 }
 
 /**
@@ -136,6 +178,9 @@ export interface StreamCost {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  providerCacheReadTokens: number | null;
+  providerCacheWriteTokens: number | null;
+  providerCacheStatus: ProviderCacheStatus | null;
 }
 
 /** The raw JSON payload of the `tokentrimmer.usage` frame (snake_case wire). */
@@ -147,6 +192,9 @@ interface UsagePayload {
   input_tokens?: number;
   output_tokens?: number;
   cached_tokens?: number;
+  provider_cache_read_tokens?: number;
+  provider_cache_write_tokens?: number;
+  provider_cache_status?: string;
 }
 
 /** TokenTrimmer convenience fields accepted on `create`, lifted into headers. */
@@ -169,6 +217,7 @@ function parseFloatOrNull(s: string | null | undefined): number | null {
 }
 
 function parseMeta(headers: Headers): TokenTrimmerMeta {
+  const cacheHealth = extractProviderCacheHealth(headers);
   return {
     traceId: headers.get('x-tokentrimmer-trace-id'),
     provider: headers.get('x-tokentrimmer-provider'),
@@ -181,6 +230,10 @@ function parseMeta(headers: Headers): TokenTrimmerMeta {
     // stamps it via `stamp_route_matched_header`); surfacing it lets the OTel
     // semconv mapping populate `tokentrimmer.route`. Mirrors the Python client.
     route: headers.get('x-tokentrimmer-route-matched'),
+    providerCacheReadTokens: cacheHealth.readTokens,
+    providerCacheWriteTokens: cacheHealth.writeTokens,
+    providerCacheStatus: cacheHealth.status,
+    providerCacheSavedUsd: cacheHealth.savedUsd,
   };
 }
 
@@ -253,7 +306,10 @@ export class TokenTrimmerStream implements AsyncIterable<ChatCompletionChunk> {
   /** Streaming cost; `null` until the terminal usage frame is consumed. */
   public tt: StreamCost | null = null;
 
-  constructor(private readonly inner: Stream<ChatCompletionChunk>) {}
+  constructor(
+    private readonly inner: Stream<ChatCompletionChunk>,
+    private readonly onUsage?: (cost: StreamCost) => void,
+  ) {}
 
   /** Cancel the underlying request (forwards to the OpenAI stream controller). */
   get controller(): AbortController {
@@ -264,7 +320,9 @@ export class TokenTrimmerStream implements AsyncIterable<ChatCompletionChunk> {
     for await (const chunk of this.inner) {
       const usage = asUsagePayload(chunk);
       if (usage) {
-        this.tt = toStreamCost(usage);
+        const cost = toStreamCost(usage);
+        this.tt = cost;
+        this.onUsage?.(cost);
         continue; // strip: never hand the usage frame to the caller
       }
       yield chunk;
@@ -320,6 +378,12 @@ function num(v: number | undefined): number {
 }
 
 function toStreamCost(p: UsagePayload): StreamCost {
+  const cacheHealth = providerCacheHealthFromStream({
+    providerCacheReadTokens: p.provider_cache_read_tokens ?? null,
+    providerCacheWriteTokens: p.provider_cache_write_tokens ?? null,
+    providerCacheStatus: (p.provider_cache_status as ProviderCacheStatus | undefined) ?? null,
+    providerCacheSavedUsd: p.provider_cache_saved_usd ?? null,
+  });
   return {
     costUsd: num(p.cost_usd),
     baselineCostUsd: num(p.baseline_cost_usd),
@@ -328,6 +392,9 @@ function toStreamCost(p: UsagePayload): StreamCost {
     inputTokens: num(p.input_tokens),
     outputTokens: num(p.output_tokens),
     cachedTokens: num(p.cached_tokens),
+    providerCacheReadTokens: cacheHealth.readTokens,
+    providerCacheWriteTokens: cacheHealth.writeTokens,
+    providerCacheStatus: cacheHealth.status,
   };
 }
 
@@ -744,9 +811,18 @@ export class TokenTrimmer extends OpenAI {
   readonly gateway: GatewayMetadata;
   /** Optional opt-in default output cap for requests with no explicit limit. */
   private readonly defaultMaxTokens: number | undefined;
+  /** Optional opt-in cache-thrash warning configuration. */
+  private readonly warnOnCacheThrashConfig: WarnOnCacheThrashOptions | undefined;
+  /** Optional opt-in deterministic tool-schema canonicalization. */
+  private readonly canonicalizeToolsEnabled: boolean;
 
   constructor(options: TokenTrimmerClientOptions = {}) {
-    const { defaultMaxTokens, ...rest } = options;
+    const {
+      defaultMaxTokens,
+      warnOnCacheThrash: warnOnCacheThrashOption,
+      canonicalizeTools: canonicalizeToolsOption,
+      ...rest
+    } = options;
     if (defaultMaxTokens !== undefined && (!Number.isSafeInteger(defaultMaxTokens) || defaultMaxTokens <= 0)) {
       throw new Error('defaultMaxTokens must be a positive safe integer');
     }
@@ -757,6 +833,13 @@ export class TokenTrimmer extends OpenAI {
     });
 
     this.defaultMaxTokens = defaultMaxTokens;
+    this.warnOnCacheThrashConfig =
+      warnOnCacheThrashOption === true
+        ? {}
+        : warnOnCacheThrashOption && typeof warnOnCacheThrashOption === 'object'
+          ? warnOnCacheThrashOption
+          : undefined;
+    this.canonicalizeToolsEnabled = canonicalizeToolsOption === true;
     this.agent = new Agent(this);
     this.gateway = new GatewayMetadata(this.baseURL, this.apiKey ?? '');
 
@@ -783,6 +866,10 @@ export class TokenTrimmer extends OpenAI {
           params.max_completion_tokens === undefined
         ) {
           params.max_tokens = this.defaultMaxTokens;
+        }
+
+        if (this.canonicalizeToolsEnabled && Array.isArray(params.tools)) {
+          params.tools = canonicalizeTools(params.tools);
         }
 
         const headers = toHeaders(options.headers);
@@ -814,10 +901,22 @@ export class TokenTrimmer extends OpenAI {
         // only when awaited/withResponse'd; the raw response remains untouched.
         return originalCreate(params, callOpts)._thenUnwrap((data, { response }) => {
           if (params.stream === true) {
-            return new TokenTrimmerStream(data as Stream<ChatCompletionChunk>);
+            const warnConfig = this.warnOnCacheThrashConfig;
+            const onUsage = warnConfig
+              ? (cost: StreamCost) => {
+                  warnOnCacheThrash(providerCacheHealthFromStream(cost), warnConfig);
+                }
+              : undefined;
+            return new TokenTrimmerStream(data as Stream<ChatCompletionChunk>, onUsage);
           }
           const withMeta = data as ChatCompletionWithMeta;
           withMeta.tt = parseMeta(response.headers);
+          if (this.warnOnCacheThrashConfig !== undefined) {
+            warnOnCacheThrash(
+              extractProviderCacheHealth(response.headers),
+              this.warnOnCacheThrashConfig,
+            );
+          }
           return withMeta;
         });
       } catch (error) {
