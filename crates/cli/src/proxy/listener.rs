@@ -39,6 +39,7 @@ pub async fn run(config: Config) -> Result<(), ListenerError> {
             "/v1/chat/completions",
             axum::routing::post(openai::post_chat_completions),
         )
+        .route("/v1/responses", axum::routing::post(openai::post_responses))
         .route("/v1/models", get(models::get_models))
         .route("/health", get(|| async { "ok" }))
         .with_state(state);

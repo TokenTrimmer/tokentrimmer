@@ -471,9 +471,9 @@ enum Command {
         /// further requests locally once reached.
         #[arg(long, value_name = "USD")]
         session_budget_usd: Option<f64>,
-        /// Reject new `/v1/messages` and `/v1/chat/completions` calls locally
-        /// with HTTP 402 once cumulative session spend meets or exceeds
-        /// `--session-budget-usd` (before forwarding upstream).
+        /// Reject new `/v1/messages`, `/v1/chat/completions`, and `/v1/responses`
+        /// calls locally with HTTP 402 once cumulative session spend meets or
+        /// exceeds `--session-budget-usd` (before forwarding upstream).
         #[arg(long, requires = "session_budget_usd")]
         enforce_session_budget: bool,
     },
@@ -638,18 +638,18 @@ enum WorkflowAction {
 enum McpAction {
     /// Autowire an MCP client's config to launch the TokenTrimmer MCP server.
     ///
-    /// Locates the client's config JSON per-OS, injects (or overwrites just) an
-    /// `mcpServers.tokentrimmer` entry carrying your resolved API key, and backs
-    /// up the prior file. Merges into existing config — other servers and keys
-    /// are preserved.
+    /// Locates the client's config file per-OS (JSON or TOML), injects (or
+    /// overwrites just) the `tokentrimmer` server entry carrying your resolved
+    /// API key, and backs up the prior file. Merges into existing config —
+    /// other servers and keys are preserved.
     Install {
         /// Which client(s) to configure.
         #[arg(long, value_enum, default_value = "claude-desktop")]
         client: McpClientArg,
-        /// Show the merged JSON that would be written without touching any file.
+        /// Show the merged config that would be written without touching any file.
         #[arg(long)]
         dry_run: bool,
-        /// Print the full key in the on-screen summary / dry-run JSON (default: masked).
+        /// Print the full key in the on-screen summary / dry-run output (default: masked).
         #[arg(long)]
         reveal: bool,
         /// Write to this exact config file instead of auto-detecting per-OS.
@@ -669,6 +669,10 @@ enum McpClientArg {
     ClaudeDesktop,
     ClaudeCode,
     Cursor,
+    Codex,
+    #[value(alias = "vscode")]
+    VsCode,
+    Windsurf,
     All,
 }
 
@@ -680,13 +684,10 @@ impl McpClientArg {
             McpClientArg::ClaudeDesktop => vec![McpClient::ClaudeDesktop],
             McpClientArg::ClaudeCode => vec![McpClient::ClaudeCode],
             McpClientArg::Cursor => vec![McpClient::Cursor],
-            McpClientArg::All => {
-                vec![
-                    McpClient::ClaudeDesktop,
-                    McpClient::ClaudeCode,
-                    McpClient::Cursor,
-                ]
-            }
+            McpClientArg::Codex => vec![McpClient::Codex],
+            McpClientArg::VsCode => vec![McpClient::VsCode],
+            McpClientArg::Windsurf => vec![McpClient::Windsurf],
+            McpClientArg::All => McpClient::ALL.to_vec(),
         }
     }
 }
@@ -4335,5 +4336,55 @@ mod proxy_cli_flag_tests {
                 _ => panic!("expected Command::Proxy with Some(budget)"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_install_cli_flag_tests {
+    use super::*;
+    use tt_cli::mcp_install::McpClient;
+
+    fn parse_install_client(client_flag: &str) -> McpClientArg {
+        let cli = Cli::try_parse_from(["tt", "mcp", "install", "--client", client_flag])
+            .unwrap_or_else(|e| panic!("failed to parse --client {client_flag}: {e}"));
+        match cli.command {
+            Command::Mcp {
+                action: Some(McpAction::Install { client, .. }),
+                ..
+            } => client,
+            _ => panic!("expected Command::Mcp install"),
+        }
+    }
+
+    #[test]
+    fn mcp_install_parses_codex_vscode_windsurf_and_all() {
+        let codex = parse_install_client("codex");
+        assert_eq!(codex, McpClientArg::Codex);
+        assert_eq!(codex.expand(), vec![McpClient::Codex]);
+
+        let vscode_alias = parse_install_client("vscode");
+        assert_eq!(vscode_alias, McpClientArg::VsCode);
+        assert_eq!(vscode_alias.expand(), vec![McpClient::VsCode]);
+
+        let vscode_kebab = parse_install_client("vs-code");
+        assert_eq!(vscode_kebab, McpClientArg::VsCode);
+
+        let windsurf = parse_install_client("windsurf");
+        assert_eq!(windsurf, McpClientArg::Windsurf);
+        assert_eq!(windsurf.expand(), vec![McpClient::Windsurf]);
+
+        let all = parse_install_client("all");
+        assert_eq!(all, McpClientArg::All);
+        assert_eq!(
+            all.expand(),
+            vec![
+                McpClient::ClaudeDesktop,
+                McpClient::ClaudeCode,
+                McpClient::Cursor,
+                McpClient::Codex,
+                McpClient::VsCode,
+                McpClient::Windsurf,
+            ]
+        );
     }
 }

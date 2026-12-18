@@ -8,6 +8,8 @@ pub use rules::AgentRunawayLoopTripwireRule;
 pub use rules::CacheAnthropicBreakpointOverflowRule;
 pub use rules::CacheAnthropicPromptCacheMissingRule;
 pub use rules::CacheAnthropicToolsNotCachedRule;
+pub use rules::CacheAnthropicTtlOrderInvalidRule;
+pub use rules::CacheGeminiContextCacheMissingRule;
 pub use rules::CacheNonDeterministicToolsRule;
 pub use rules::CacheOpenaiPromptCacheEligibleRule;
 pub use rules::CacheOpenaiPromptCacheKeyMissingRule;
@@ -17,10 +19,12 @@ pub use rules::ConfigNoAgentsMdRule;
 pub use rules::ConversationUnboundedHistoryRule;
 pub use rules::InlineDataOffloadCandidateRule;
 pub use rules::LibAnthropicSdkNoCacheControlRule;
+pub use rules::McpToolSchemaBloatRule;
 pub use rules::ModelDeprecatedRule;
 pub use rules::ModelFlagshipForClassificationRule;
 pub use rules::ModelFlagshipForExtractionRule;
 pub use rules::ModelReasoningEffortDefaultHighRule;
+pub use rules::OpenaiResponsesStoreDefaultTrueRule;
 pub use rules::OutputNGreaterThanOneRule;
 pub use rules::OutputNoMaxTokensRule;
 pub use rules::PromptBloatedSystemRule;
@@ -70,6 +74,12 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(CacheNonDeterministicToolsRule::new()),
         // Phase-5 OpenAI prompt-cache shard locality rule.
         Box::new(CacheOpenaiPromptCacheKeyMissingRule::new()),
+        // Wave-3C rules (#27-#30): Anthropic TTL monotonicity, OpenAI Responses
+        // store default, Gemini context caching, and MCP tool schema bloat.
+        Box::new(CacheAnthropicTtlOrderInvalidRule::new()),
+        Box::new(OpenaiResponsesStoreDefaultTrueRule::new()),
+        Box::new(CacheGeminiContextCacheMissingRule::new()),
+        Box::new(McpToolSchemaBloatRule::new()),
     ]
 }
 

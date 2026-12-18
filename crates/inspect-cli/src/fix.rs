@@ -16,6 +16,23 @@
 //! 4. `output-n-greater-than-one`: replaces literal integer `n > 1` /
 //!    `candidate_count > 1` / `candidateCount > 1` arguments inside LLM calls
 //!    with `1`.
+//! 5. `cache-anthropic-ttl-order-invalid`: promotes earlier `cache_control`
+//!    breakpoints with `"5m"` or omitted `ttl` before a later `"1h"` block to
+//!    `"1h"`, preserving quote style and key syntax.
+//! 6. `cache-anthropic-tools-not-cached`: inserts `cache_control` ephemeral
+//!    breakpoint into the last inline object/dict literal of an inline `tools`
+//!    array literal in Anthropic calls.
+//! 7. `cache-anthropic-prompt-cache-missing`: wraps plain non-interpolated
+//!    string literal `system` arguments in Anthropic calls into a cached text
+//!    content block array.
+//! 8. `openai-responses-store-default-true`: replaces explicit `store=True` /
+//!    `store: true` with `False` / `false`, or inserts `store=False` /
+//!    `store: false` when omitted on `responses.create(...)` calls without
+//!    `previous_response_id`.
+//! 9. `model-reasoning-effort-default-high`: replaces explicit `"high"`
+//!    `reasoning_effort` / `reasoning.effort` with `"medium"` (preserving quote
+//!    style), or inserts `reasoning_effort="medium"` /
+//!    `reasoning={"effort": "medium"}` when omitted on `o1`/`o3`/`o4-mini`.
 //!
 //! Safety invariants:
 //! - Only patches unambiguous AST shapes; complex or uncertain expressions are
@@ -31,6 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use tt_inspect_core::ast::is_llm_create_callee;
 use tt_inspect_core::parse::parse_cached;
 use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Engine, Finding, Language};
@@ -41,12 +59,22 @@ pub const SUPPORTED_AUTOFIX_RULES: &[&str] = &[
     RULE_NON_DETERMINISTIC_TOOLS,
     RULE_ANTHROPIC_BREAKPOINT_OVERFLOW,
     RULE_OUTPUT_N_GT_ONE,
+    RULE_ANTHROPIC_TTL_ORDER,
+    RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+    RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+    RULE_OPENAI_RESPONSES_STORE_DEFAULT,
+    RULE_MODEL_REASONING_EFFORT_HIGH,
 ];
 
 const RULE_OPENAI_CACHE_KEY: &str = "cache-openai-prompt-cache-key-missing";
 const RULE_NON_DETERMINISTIC_TOOLS: &str = "cache-non-deterministic-tools";
 const RULE_ANTHROPIC_BREAKPOINT_OVERFLOW: &str = "cache-anthropic-breakpoint-overflow";
 const RULE_OUTPUT_N_GT_ONE: &str = "output-n-greater-than-one";
+const RULE_ANTHROPIC_TTL_ORDER: &str = "cache-anthropic-ttl-order-invalid";
+const RULE_ANTHROPIC_TOOLS_NOT_CACHED: &str = "cache-anthropic-tools-not-cached";
+const RULE_ANTHROPIC_PROMPT_CACHE_MISSING: &str = "cache-anthropic-prompt-cache-missing";
+const RULE_OPENAI_RESPONSES_STORE_DEFAULT: &str = "openai-responses-store-default-true";
+const RULE_MODEL_REASONING_EFFORT_HIGH: &str = "model-reasoning-effort-default-high";
 
 const MAX_ANTHROPIC_BREAKPOINTS: usize = 4;
 const DIFF_CONTEXT_LINES: usize = 3;
@@ -417,6 +445,91 @@ pub fn fix_source(
                     &mut handled_calls,
                 ) {
                     Ok(edits) => candidate_edits.extend(edits),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_ANTHROPIC_TTL_ORDER => {
+                match plan_anthropic_ttl_order_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edits) => candidate_edits.extend(edits),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_ANTHROPIC_TOOLS_NOT_CACHED => {
+                match plan_anthropic_tools_not_cached_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_ANTHROPIC_PROMPT_CACHE_MISSING => {
+                match plan_anthropic_prompt_cache_missing_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OPENAI_RESPONSES_STORE_DEFAULT => {
+                match plan_openai_responses_store_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_MODEL_REASONING_EFFORT_HIGH => {
+                match plan_model_reasoning_effort_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
                     Err(reason) => skipped_manual.push(SkippedFinding {
                         file: finding.file.clone(),
                         line: finding.line,
@@ -1791,6 +1904,1199 @@ fn plan_output_n_gt_one_fix<'a>(
 }
 
 // ---------------------------------------------------------------------------
+// Shared AST helpers for autofixers #5–#9
+// ---------------------------------------------------------------------------
+
+fn unwrap_ts_wrappers<'a>(mut node: Node<'a>) -> Node<'a> {
+    loop {
+        match node.kind() {
+            "as_expression"
+            | "satisfies_expression"
+            | "parenthesized_expression"
+            | "non_null_expression" => {
+                let children = non_comment_named_children(node);
+                let Some(first) = children.first().copied() else {
+                    return node;
+                };
+                node = first;
+            }
+            _ => return node,
+        }
+    }
+}
+
+fn has_descendant_kind(node: Node<'_>, kind: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == kind {
+            return true;
+        }
+        let mut cursor = cur.walk();
+        for child in cur.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn is_nullish_literal(node: Node<'_>, source: &str, language: Language) -> bool {
+    let node = unwrap_ts_wrappers(node);
+    let raw = node.utf8_text(source.as_bytes()).unwrap_or("").trim();
+    match language {
+        Language::Python => node.kind() == "none" || raw == "None",
+        Language::Typescript | Language::Javascript => {
+            matches!(node.kind(), "null" | "undefined") || matches!(raw, "null" | "undefined")
+        }
+        Language::Markdown => false,
+    }
+}
+
+fn unquote_any_string_literal(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\''))
+            || (s.starts_with('`') && s.ends_with('`')))
+    {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn plain_simple_string_value<'a>(
+    node: Node<'a>,
+    source: &'a str,
+    language: Language,
+) -> Option<&'a str> {
+    let node = unwrap_ts_wrappers(node);
+    let bytes = source.as_bytes();
+    match language {
+        Language::Python => {
+            if node.kind() != "string" || has_descendant_kind(node, "interpolation") {
+                return None;
+            }
+            let raw = node.utf8_text(bytes).ok()?.trim();
+            unquote_string_literal(raw)
+        }
+        Language::Typescript | Language::Javascript => match node.kind() {
+            "string" => unquote_string_literal(node.utf8_text(bytes).ok()?.trim()),
+            "template_string" => {
+                if has_descendant_kind(node, "template_substitution") {
+                    return None;
+                }
+                unquote_any_string_literal(node.utf8_text(bytes).ok()?.trim())
+            }
+            _ => None,
+        },
+        Language::Markdown => None,
+    }
+}
+
+fn replace_string_preserving_quotes(
+    source: &str,
+    node: Node<'_>,
+    new_inner: &str,
+) -> Result<String, String> {
+    let raw = node
+        .utf8_text(source.as_bytes())
+        .map_err(|_| "non-UTF-8 string literal".to_string())?
+        .trim();
+    if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+        Ok(format!("'{new_inner}'"))
+    } else if raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2 {
+        Ok(format!("`{new_inner}`"))
+    } else if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        Ok(format!("\"{new_inner}\""))
+    } else {
+        Err("target value is not a simple quoted string literal".to_string())
+    }
+}
+
+/// Find a key in a Python `dictionary` or JS/TS `object` literal, returning
+/// `(pair_or_shorthand_node, Option<value_node>)`.
+fn find_map_pair<'a>(
+    map: Node<'a>,
+    source: &'a str,
+    key: &str,
+) -> Option<(Node<'a>, Option<Node<'a>>)> {
+    let bytes = source.as_bytes();
+    for prop in non_comment_named_children(map) {
+        match prop.kind() {
+            "pair" if pair_key_name(prop, source) == Some(key) => {
+                return Some((prop, prop.child_by_field_name("value")));
+            }
+            "shorthand_property_identifier" if prop.utf8_text(bytes).ok() == Some(key) => {
+                return Some((prop, None));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Locate a named top-level argument inside a Python call (`keyword_argument`
+/// or inline `**{...}` dict splat) or JS/TS call (first-arg `object` literal).
+/// Returns `(container_node, entry_node, Option<value_node>)`.
+fn find_call_named_arg<'a>(
+    source: &'a str,
+    call: Node<'a>,
+    language: Language,
+    key: &str,
+) -> Option<(Node<'a>, Node<'a>, Option<Node<'a>>)> {
+    let args = call.child_by_field_name("arguments")?;
+    let bytes = source.as_bytes();
+
+    match language {
+        Language::Python => {
+            for child in non_comment_named_children(args) {
+                match child.kind() {
+                    "keyword_argument" => {
+                        let name = child.child_by_field_name("name")?;
+                        if name.utf8_text(bytes).ok() == Some(key) {
+                            return Some((args, child, child.child_by_field_name("value")));
+                        }
+                    }
+                    "dictionary_splat" => {
+                        if let Some(dict) = non_comment_named_children(child)
+                            .into_iter()
+                            .find(|n| n.kind() == "dictionary")
+                        {
+                            if let Some((pair, val)) = find_map_pair(dict, source, key) {
+                                return Some((dict, pair, val));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        Language::Typescript | Language::Javascript => {
+            let first_arg = non_comment_named_children(args).into_iter().next()?;
+            let first_arg = unwrap_ts_wrappers(first_arg);
+            if first_arg.kind() != "object" {
+                return None;
+            }
+            let (entry, val) = find_map_pair(first_arg, source, key)?;
+            Some((first_arg, entry, val))
+        }
+        Language::Markdown => None,
+    }
+}
+
+/// Resolve the inline argument container for inserting a new named argument into
+/// a call: returns `(container_node, is_map_container)`.
+/// Rejects calls with opaque `*args` / `**kwargs` / `...spread` or non-object
+/// JS/TS payloads.
+fn resolve_call_insert_container(
+    call: Node<'_>,
+    language: Language,
+) -> Result<(Node<'_>, bool), String> {
+    let args = call
+        .child_by_field_name("arguments")
+        .ok_or_else(|| "call missing arguments node".to_string())?;
+    let children = non_comment_named_children(args);
+    if children.is_empty() {
+        return Err("call has empty arguments; skipping for safety".to_string());
+    }
+
+    match language {
+        Language::Python => {
+            // Special case: single `**{...}` inline dict splat.
+            if children.len() == 1 && children[0].kind() == "dictionary_splat" {
+                let inner = non_comment_named_children(children[0]);
+                if let Some(dict) = inner.first().copied().filter(|n| n.kind() == "dictionary") {
+                    if non_comment_named_children(dict)
+                        .iter()
+                        .any(|c| c.kind() == "dictionary_splat")
+                    {
+                        return Err("inline dict contains opaque splat; skipping".to_string());
+                    }
+                    return Ok((dict, true));
+                }
+                return Err("opaque **kwargs splat; skipping for safety".to_string());
+            }
+
+            if children
+                .iter()
+                .any(|c| matches!(c.kind(), "dictionary_splat" | "list_splat"))
+            {
+                return Err("call contains splat argument; skipping for safety".to_string());
+            }
+            Ok((args, false))
+        }
+        Language::Typescript | Language::Javascript => {
+            let first_arg = unwrap_ts_wrappers(children[0]);
+            if first_arg.kind() != "object" {
+                return Err(
+                    "first argument is not an inline object literal; skipping for safety"
+                        .to_string(),
+                );
+            }
+            let props = non_comment_named_children(first_arg);
+            if props.iter().any(|p| p.kind() == "spread_element") {
+                return Err("object literal contains spread element; skipping".to_string());
+            }
+            Ok((first_arg, true))
+        }
+        Language::Markdown => Err("unsupported language".to_string()),
+    }
+}
+
+/// Returns `true` if `tail` (single line fragment up to `\n`) contains a `,`
+/// before any comment marker.
+fn line_tail_has_comma_before_comment(tail: &str, language: Language) -> bool {
+    let code_part = match language {
+        Language::Python => tail.split('#').next().unwrap_or(tail),
+        Language::Typescript | Language::Javascript => {
+            let no_line = tail.split("//").next().unwrap_or(tail);
+            no_line.split("/*").next().unwrap_or(no_line)
+        }
+        Language::Markdown => tail,
+    };
+    code_part.contains(',')
+}
+
+/// Insert `entry_text` at the end of a `dictionary`, `object`, or Python
+/// `argument_list` container, cleanly preserving single-line vs multi-line
+/// layout, indentation, and trailing comma style.
+fn insert_entry_at_container_end(
+    source: &str,
+    container: Node<'_>,
+    language: Language,
+    entry_text: &str,
+    rule_id: &str,
+    description: String,
+) -> Result<TextEdit, String> {
+    let bytes = source.as_bytes();
+    if container.end_byte() < 2 || container.end_byte() > bytes.len() {
+        return Err("invalid container span".to_string());
+    }
+    let close_pos = container.end_byte() - 1;
+    let children = non_comment_named_children(container);
+
+    let Some(last) = children.last().copied() else {
+        // Empty container `{}` or `()`.
+        let replacement = if language == Language::Python {
+            entry_text.to_string()
+        } else {
+            format!(" {entry_text} ")
+        };
+        return Ok(TextEdit {
+            start: close_pos,
+            end: close_pos,
+            replacement,
+            rule_id: rule_id.to_string(),
+            description,
+        });
+    };
+
+    let between = &source[last.end_byte()..close_pos];
+    if let Some(rel_nl) = between.find('\n') {
+        let after_nl = last.end_byte() + rel_nl + 1;
+        let nl = line_ending_at(source, last.end_byte());
+        let same_line_tail = &source[last.end_byte()..after_nl];
+
+        let last_line_start = line_start_byte(source, last.start_byte());
+        let container_line_start = line_start_byte(source, container.start_byte());
+        let indent = if last_line_start == container_line_start {
+            let step = if language == Language::Python {
+                "    "
+            } else {
+                "  "
+            };
+            format!("{}{step}", line_indent_at(source, container.start_byte()))
+        } else {
+            line_indent_at(source, last.start_byte()).to_string()
+        };
+
+        if line_tail_has_comma_before_comment(same_line_tail, language) {
+            Ok(TextEdit {
+                start: after_nl,
+                end: after_nl,
+                replacement: format!("{indent}{entry_text},{nl}"),
+                rule_id: rule_id.to_string(),
+                description,
+            })
+        } else {
+            Ok(TextEdit {
+                start: last.end_byte(),
+                end: after_nl,
+                replacement: format!(",{same_line_tail}{indent}{entry_text}{nl}"),
+                rule_id: rule_id.to_string(),
+                description,
+            })
+        }
+    } else if let Some(rel_comma) = between.find(',') {
+        let after_comma = last.end_byte() + rel_comma + 1;
+        Ok(TextEdit {
+            start: after_comma,
+            end: after_comma,
+            replacement: format!(" {entry_text},"),
+            rule_id: rule_id.to_string(),
+            description,
+        })
+    } else {
+        Ok(TextEdit {
+            start: last.end_byte(),
+            end: last.end_byte(),
+            replacement: format!(", {entry_text}"),
+            rule_id: rule_id.to_string(),
+            description,
+        })
+    }
+}
+
+/// Insert `entry_text` directly after `sibling` (and before `next_sibling`).
+fn insert_entry_after_sibling(
+    source: &str,
+    sibling: Node<'_>,
+    next_sibling: Node<'_>,
+    entry_text: &str,
+    rule_id: &str,
+    description: String,
+) -> Result<TextEdit, String> {
+    let between = &source[sibling.end_byte()..next_sibling.start_byte()];
+    if let Some(rel_nl) = between.find('\n') {
+        let after_nl = sibling.end_byte() + rel_nl + 1;
+        let nl = line_ending_at(source, sibling.end_byte());
+        let indent = line_indent_at(source, next_sibling.start_byte());
+        Ok(TextEdit {
+            start: after_nl,
+            end: after_nl,
+            replacement: format!("{indent}{entry_text},{nl}"),
+            rule_id: rule_id.to_string(),
+            description,
+        })
+    } else if let Some(rel_comma) = between.find(',') {
+        let after_comma = sibling.end_byte() + rel_comma + 1;
+        let replacement = if source.as_bytes().get(after_comma) == Some(&b' ') {
+            format!(" {entry_text},")
+        } else {
+            format!(" {entry_text}, ")
+        };
+        Ok(TextEdit {
+            start: after_comma,
+            end: after_comma,
+            replacement,
+            rule_id: rule_id.to_string(),
+            description,
+        })
+    } else {
+        Err("could not locate comma separator after sibling argument".to_string())
+    }
+}
+
+/// Insert `entry_text` directly before `sibling`.
+fn insert_entry_before_sibling(
+    source: &str,
+    sibling: Node<'_>,
+    entry_text: &str,
+    rule_id: &str,
+    description: String,
+) -> TextEdit {
+    let line_start = line_start_byte(source, sibling.start_byte());
+    let only_ws_before = source.as_bytes()[line_start..sibling.start_byte()]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t'));
+
+    if only_ws_before {
+        let indent = line_indent_at(source, sibling.start_byte());
+        let nl = line_ending_at(source, line_start);
+        TextEdit {
+            start: line_start,
+            end: line_start,
+            replacement: format!("{indent}{entry_text},{nl}"),
+            rule_id: rule_id.to_string(),
+            description,
+        }
+    } else {
+        TextEdit {
+            start: sibling.start_byte(),
+            end: sibling.start_byte(),
+            replacement: format!("{entry_text}, "),
+            rule_id: rule_id.to_string(),
+            description,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 5: cache-anthropic-ttl-order-invalid
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum FixBreakpointTtl<'a> {
+    OneHour,
+    FiveMinExplicit(Node<'a>),
+    OmittedTtl(Node<'a>),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FixBreakpointEntry<'a> {
+    section_rank: u8,
+    start_byte: usize,
+    ttl: FixBreakpointTtl<'a>,
+}
+
+fn ttl_section_rank(key: &str) -> Option<u8> {
+    match key {
+        "tools" => Some(0),
+        "system" => Some(1),
+        "messages" => Some(2),
+        _ => None,
+    }
+}
+
+fn inspect_fix_cache_control_ttl<'a>(
+    val_node: Node<'a>,
+    source: &'a str,
+    language: Language,
+) -> FixBreakpointTtl<'a> {
+    let inner = unwrap_ts_wrappers(val_node);
+    let is_map = match language {
+        Language::Python => inner.kind() == "dictionary",
+        Language::Typescript | Language::Javascript => inner.kind() == "object",
+        Language::Markdown => false,
+    };
+    if !is_map || inner.has_error() {
+        return FixBreakpointTtl::Unknown;
+    }
+
+    match find_map_pair(inner, source, "ttl") {
+        None => FixBreakpointTtl::OmittedTtl(inner),
+        Some((_, None)) => FixBreakpointTtl::Unknown,
+        Some((_, Some(ttl_val))) => {
+            let Some(text) = plain_simple_string_value(ttl_val, source, language) else {
+                return FixBreakpointTtl::Unknown;
+            };
+            if text.eq_ignore_ascii_case("1h") {
+                FixBreakpointTtl::OneHour
+            } else if text.eq_ignore_ascii_case("5m") {
+                FixBreakpointTtl::FiveMinExplicit(unwrap_ts_wrappers(ttl_val))
+            } else {
+                FixBreakpointTtl::Unknown
+            }
+        }
+    }
+}
+
+fn collect_fix_ttl_breakpoints<'a>(
+    root: Node<'a>,
+    source: &'a str,
+    language: Language,
+    out: &mut Vec<FixBreakpointEntry<'a>>,
+) {
+    let bytes = source.as_bytes();
+    let mut stack = vec![(root, 3u8)];
+
+    while let Some((node, section)) = stack.pop() {
+        let mut next_section = section;
+        let mut matched_cc = false;
+
+        match node.kind() {
+            "pair" => {
+                if let Some(key) = pair_key_name(node, source) {
+                    if key == "cache_control" {
+                        let ttl = node
+                            .child_by_field_name("value")
+                            .map_or(FixBreakpointTtl::Unknown, |v| {
+                                inspect_fix_cache_control_ttl(v, source, language)
+                            });
+                        out.push(FixBreakpointEntry {
+                            section_rank: section,
+                            start_byte: node.start_byte(),
+                            ttl,
+                        });
+                        matched_cc = true;
+                    } else if section == 3 {
+                        if let Some(rank) = ttl_section_rank(key) {
+                            next_section = rank;
+                        }
+                    }
+                }
+            }
+            "keyword_argument" if language == Language::Python => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    .map(str::trim)
+                {
+                    if name == "cache_control" {
+                        let ttl = node
+                            .child_by_field_name("value")
+                            .map_or(FixBreakpointTtl::Unknown, |v| {
+                                inspect_fix_cache_control_ttl(v, source, language)
+                            });
+                        out.push(FixBreakpointEntry {
+                            section_rank: section,
+                            start_byte: node.start_byte(),
+                            ttl,
+                        });
+                        matched_cc = true;
+                    } else if section == 3 {
+                        if let Some(rank) = ttl_section_rank(name) {
+                            next_section = rank;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if !matched_cc {
+            let children = non_comment_named_children(node);
+            for child in children.into_iter().rev() {
+                stack.push((child, next_section));
+            }
+        }
+    }
+}
+
+/// Format `"ttl": "1h"` / `'ttl': '1h'` / `ttl: "1h"` / `ttl: '1h'` matching
+/// the quote style and key syntax of existing properties in `map`.
+fn format_ttl_1h_property(map: Node<'_>, source: &str, language: Language) -> String {
+    let bytes = source.as_bytes();
+    let mut key_quote = '"';
+    let mut val_quote = '"';
+    let mut quote_key = language == Language::Python;
+
+    for prop in non_comment_named_children(map) {
+        if prop.kind() != "pair" {
+            continue;
+        }
+        if let Some(k) = prop.child_by_field_name("key") {
+            let raw_k = k.utf8_text(bytes).unwrap_or("").trim();
+            if language == Language::Python || k.kind() == "string" {
+                quote_key = true;
+                if raw_k.starts_with('\'') {
+                    key_quote = '\'';
+                }
+            } else {
+                quote_key = false;
+            }
+        }
+        if let Some(v) = prop.child_by_field_name("value") {
+            let raw_v = v.utf8_text(bytes).unwrap_or("").trim();
+            if raw_v.starts_with('\'') {
+                val_quote = '\'';
+            }
+        }
+        break;
+    }
+
+    if quote_key {
+        format!("{key_quote}ttl{key_quote}: {val_quote}1h{val_quote}")
+    } else {
+        format!("ttl: {val_quote}1h{val_quote}")
+    }
+}
+
+fn plan_anthropic_ttl_order_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<Vec<TextEdit>, String> {
+    let bytes = source.as_bytes();
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_anthropic_messages_call(c.callee, c.node.utf8_text(bytes).unwrap_or(""))
+                && !handled.contains(&(
+                    RULE_ANTHROPIC_TTL_ORDER,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
+
+    let args = call
+        .node
+        .child_by_field_name("arguments")
+        .ok_or_else(|| "Anthropic call missing arguments node".to_string())?;
+
+    let mut entries = Vec::new();
+    collect_fix_ttl_breakpoints(args, source, language, &mut entries);
+    entries.sort_by_key(|e| (e.section_rank, e.start_byte));
+
+    let Some(last_1h_idx) = entries
+        .iter()
+        .rposition(|e| matches!(e.ttl, FixBreakpointTtl::OneHour))
+    else {
+        return Err("no literal \"1h\" cache_control breakpoint found".to_string());
+    };
+
+    let mut edits = Vec::new();
+    for entry in &entries[..last_1h_idx] {
+        match entry.ttl {
+            FixBreakpointTtl::OneHour => {}
+            FixBreakpointTtl::FiveMinExplicit(val_node) => {
+                let replacement = replace_string_preserving_quotes(source, val_node, "1h")?;
+                edits.push(TextEdit {
+                    start: val_node.start_byte(),
+                    end: val_node.end_byte(),
+                    replacement,
+                    rule_id: RULE_ANTHROPIC_TTL_ORDER.to_string(),
+                    description: "promote earlier cache_control ttl from 5m to 1h".to_string(),
+                });
+            }
+            FixBreakpointTtl::OmittedTtl(map_node) => {
+                let prop = format_ttl_1h_property(map_node, source, language);
+                edits.push(insert_entry_at_container_end(
+                    source,
+                    map_node,
+                    language,
+                    &prop,
+                    RULE_ANTHROPIC_TTL_ORDER,
+                    "promote earlier cache_control breakpoint to ttl \"1h\"".to_string(),
+                )?);
+            }
+            FixBreakpointTtl::Unknown => {
+                return Err(
+                    "earlier cache_control uses non-literal value or dynamic ttl; skipping for safety"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return Err("no earlier shorter-TTL breakpoints required promotion".to_string());
+    }
+
+    handled.insert((
+        RULE_ANTHROPIC_TTL_ORDER,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edits)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 6: cache-anthropic-tools-not-cached
+// ---------------------------------------------------------------------------
+
+fn plan_anthropic_tools_not_cached_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && (c.callee.ends_with("messages.create") || c.callee.ends_with("messages.stream"))
+                && !handled.contains(&(
+                    RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
+
+    let tools_node = find_tools_value_node(source, call.node, language)
+        .ok_or_else(|| "could not locate `tools` argument in Anthropic call".to_string())?;
+    let tools_val = unwrap_ts_wrappers(tools_node);
+
+    let is_inline_array = match language {
+        Language::Python => tools_val.kind() == "list",
+        Language::Typescript | Language::Javascript => tools_val.kind() == "array",
+        Language::Markdown => false,
+    };
+    if !is_inline_array {
+        return Err(
+            "`tools` is not an inline array literal; skipping for manual review".to_string(),
+        );
+    }
+
+    let elems = non_comment_named_children(tools_val);
+    let last_raw = elems
+        .last()
+        .copied()
+        .ok_or_else(|| "`tools` array literal is empty; skipping".to_string())?;
+    let last_elem = unwrap_ts_wrappers(last_raw);
+
+    let is_inline_map = match language {
+        Language::Python => last_elem.kind() == "dictionary",
+        Language::Typescript | Language::Javascript => last_elem.kind() == "object",
+        Language::Markdown => false,
+    };
+    if !is_inline_map {
+        return Err(
+            "last element of `tools` is not an inline dict/object literal; skipping for manual review"
+                .to_string(),
+        );
+    }
+
+    if find_map_pair(last_elem, source, "cache_control").is_some() {
+        return Err("last tool already defines cache_control".to_string());
+    }
+
+    let prop_text = match language {
+        Language::Python => r#""cache_control": {"type": "ephemeral"}"#,
+        Language::Typescript | Language::Javascript => r#"cache_control: { type: "ephemeral" }"#,
+        Language::Markdown => return Err("unsupported language".to_string()),
+    };
+
+    let edit = insert_entry_at_container_end(
+        source,
+        last_elem,
+        language,
+        prop_text,
+        RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+        "add ephemeral cache_control breakpoint to last tool definition".to_string(),
+    )?;
+
+    handled.insert((
+        RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 7: cache-anthropic-prompt-cache-missing
+// ---------------------------------------------------------------------------
+
+fn is_plain_python_string_node(node: Node<'_>, source: &str) -> bool {
+    if node.has_error() {
+        return false;
+    }
+    match node.kind() {
+        "string" => {
+            if has_descendant_kind(node, "interpolation") {
+                return false;
+            }
+            let Ok(raw) = node.utf8_text(source.as_bytes()) else {
+                return false;
+            };
+            let trimmed = raw.trim();
+            // Reject f-strings (`f`, `F`, `rf`, `fr`) and byte literals (`b`, `B`).
+            let mut s = trimmed;
+            for _ in 0..2 {
+                let Some(first) = s.as_bytes().first().copied() else {
+                    return false;
+                };
+                if matches!(first, b'"' | b'\'') {
+                    return true;
+                }
+                if matches!(first, b'r' | b'R' | b'u' | b'U') {
+                    s = &s[1..];
+                } else {
+                    return false;
+                }
+            }
+            matches!(s.as_bytes().first(), Some(b'"' | b'\''))
+        }
+        "concatenated_string" => {
+            let parts = non_comment_named_children(node);
+            !parts.is_empty()
+                && parts
+                    .into_iter()
+                    .all(|p| is_plain_python_string_node(p, source))
+        }
+        "parenthesized_expression" => {
+            let inner = non_comment_named_children(node);
+            inner.len() == 1 && is_plain_python_string_node(inner[0], source)
+        }
+        _ => false,
+    }
+}
+
+fn is_plain_non_interpolated_string_literal(
+    node: Node<'_>,
+    source: &str,
+    language: Language,
+) -> bool {
+    if node.has_error() {
+        return false;
+    }
+    match language {
+        Language::Python => is_plain_python_string_node(node, source),
+        Language::Typescript | Language::Javascript => match node.kind() {
+            "string" => true,
+            "template_string" => !has_descendant_kind(node, "template_substitution"),
+            _ => false,
+        },
+        Language::Markdown => false,
+    }
+}
+
+fn plan_anthropic_prompt_cache_missing_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && (c.callee.ends_with("messages.create") || c.callee.ends_with("messages.stream"))
+                && !handled.contains(&(
+                    RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
+
+    let Some((_, _, Some(sys_val))) = find_call_named_arg(source, call.node, language, "system")
+    else {
+        return Err("could not locate inline `system` argument in Anthropic call".to_string());
+    };
+
+    if !is_plain_non_interpolated_string_literal(sys_val, source, language) {
+        return Err(
+            "`system` is not a plain non-interpolated string literal; skipping for manual review"
+                .to_string(),
+        );
+    }
+
+    let orig = sys_val
+        .utf8_text(source.as_bytes())
+        .map_err(|_| "non-UTF-8 system literal".to_string())?;
+    let replacement = match language {
+        Language::Python => {
+            format!(
+                r#"[{{"type": "text", "text": {orig}, "cache_control": {{"type": "ephemeral"}}}}]"#
+            )
+        }
+        Language::Typescript | Language::Javascript => {
+            format!(r#"[{{ type: "text", text: {orig}, cache_control: {{ type: "ephemeral" }} }}]"#)
+        }
+        Language::Markdown => return Err("unsupported language".to_string()),
+    };
+
+    handled.insert((
+        RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+
+    Ok(TextEdit {
+        start: sys_val.start_byte(),
+        end: sys_val.end_byte(),
+        replacement,
+        rule_id: RULE_ANTHROPIC_PROMPT_CACHE_MISSING.to_string(),
+        description: "wrap static system prompt literal in cached content block".to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 8: openai-responses-store-default-true
+// ---------------------------------------------------------------------------
+
+fn plan_openai_responses_store_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && c.callee.ends_with("responses.create")
+                && !handled.contains(&(
+                    RULE_OPENAI_RESPONSES_STORE_DEFAULT,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate OpenAI responses.create call node in AST".to_string())?;
+
+    // Guard: never alter calls resuming a thread via `previous_response_id`.
+    if let Some((_, _, prev_val_opt)) =
+        find_call_named_arg(source, call.node, language, "previous_response_id")
+    {
+        let is_null = prev_val_opt.is_some_and(|v| is_nullish_literal(v, source, language));
+        if !is_null {
+            return Err("call specifies previous_response_id; skipping".to_string());
+        }
+    }
+
+    let edit = if let Some((_, _, store_val_opt)) =
+        find_call_named_arg(source, call.node, language, "store")
+    {
+        let Some(store_val) = store_val_opt else {
+            return Err("shorthand `store` property is dynamic; skipping".to_string());
+        };
+        let inner = unwrap_ts_wrappers(store_val);
+        let raw = inner.utf8_text(source.as_bytes()).unwrap_or("").trim();
+        let is_true = match language {
+            Language::Python => inner.kind() == "true" || raw == "True",
+            Language::Typescript | Language::Javascript => inner.kind() == "true" || raw == "true",
+            Language::Markdown => false,
+        };
+        if !is_true {
+            return Err("`store` is not literal true; skipping for safety".to_string());
+        }
+        let replacement = if language == Language::Python {
+            "False".to_string()
+        } else {
+            "false".to_string()
+        };
+        TextEdit {
+            start: inner.start_byte(),
+            end: inner.end_byte(),
+            replacement,
+            rule_id: RULE_OPENAI_RESPONSES_STORE_DEFAULT.to_string(),
+            description: "set `store` to false on stateless responses.create() call".to_string(),
+        }
+    } else {
+        let (container, is_map) = resolve_call_insert_container(call.node, language)?;
+        let entry_text = match (language, is_map) {
+            (Language::Python, false) => "store=False",
+            (Language::Python, true) => "\"store\": False",
+            (Language::Typescript | Language::Javascript, _) => "store: false",
+            (Language::Markdown, _) => return Err("unsupported language".to_string()),
+        };
+        insert_entry_at_container_end(
+            source,
+            container,
+            language,
+            entry_text,
+            RULE_OPENAI_RESPONSES_STORE_DEFAULT,
+            "add `store` false to stateless responses.create() call".to_string(),
+        )?
+    };
+
+    handled.insert((
+        RULE_OPENAI_RESPONSES_STORE_DEFAULT,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 9: model-reasoning-effort-default-high
+// ---------------------------------------------------------------------------
+
+fn is_default_high_reasoning_model_id(model: &str) -> bool {
+    model == "o1"
+        || model.starts_with("o1-")
+        || model == "o3"
+        || model.starts_with("o3-")
+        || model == "o4-mini"
+        || model.starts_with("o4-mini-")
+}
+
+fn plan_model_reasoning_effort_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_llm_create_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_MODEL_REASONING_EFFORT_HIGH,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate LLM call node for reasoning effort fix".to_string())?;
+
+    // Case 1: explicit `reasoning_effort="high"` / `reasoning_effort: "high"`
+    if let Some((_, _, eff_val_opt)) =
+        find_call_named_arg(source, call.node, language, "reasoning_effort")
+    {
+        let Some(eff_val) = eff_val_opt else {
+            return Err("dynamic shorthand `reasoning_effort`; skipping".to_string());
+        };
+        let inner = unwrap_ts_wrappers(eff_val);
+        let Some(val_str) = plain_simple_string_value(inner, source, language) else {
+            return Err("non-literal `reasoning_effort` value; skipping".to_string());
+        };
+        if !val_str.eq_ignore_ascii_case("high") {
+            return Err("`reasoning_effort` is not \"high\"".to_string());
+        }
+        let replacement = replace_string_preserving_quotes(source, inner, "medium")?;
+        handled.insert((
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+            call.node.start_byte(),
+            call.node.end_byte(),
+        ));
+        return Ok(TextEdit {
+            start: inner.start_byte(),
+            end: inner.end_byte(),
+            replacement,
+            rule_id: RULE_MODEL_REASONING_EFFORT_HIGH.to_string(),
+            description: "lower reasoning_effort from high to medium".to_string(),
+        });
+    }
+
+    // Case 2: Responses API `reasoning={"effort": "high"}` / `reasoning: { effort: "high" }`
+    if let Some((_, _, reasoning_val_opt)) =
+        find_call_named_arg(source, call.node, language, "reasoning")
+    {
+        let Some(reasoning_val) = reasoning_val_opt else {
+            return Err("dynamic shorthand `reasoning`; skipping".to_string());
+        };
+        let map_node = unwrap_ts_wrappers(reasoning_val);
+        let is_map = match language {
+            Language::Python => map_node.kind() == "dictionary",
+            Language::Typescript | Language::Javascript => map_node.kind() == "object",
+            Language::Markdown => false,
+        };
+        if !is_map {
+            return Err("non-literal `reasoning` argument; skipping for safety".to_string());
+        }
+
+        let edit = match find_map_pair(map_node, source, "effort") {
+            Some((_, Some(eff_val))) => {
+                let inner = unwrap_ts_wrappers(eff_val);
+                let Some(val_str) = plain_simple_string_value(inner, source, language) else {
+                    return Err("non-literal `reasoning.effort` value; skipping".to_string());
+                };
+                if !val_str.eq_ignore_ascii_case("high") {
+                    return Err("`reasoning.effort` is not \"high\"".to_string());
+                }
+                let replacement = replace_string_preserving_quotes(source, inner, "medium")?;
+                TextEdit {
+                    start: inner.start_byte(),
+                    end: inner.end_byte(),
+                    replacement,
+                    rule_id: RULE_MODEL_REASONING_EFFORT_HIGH.to_string(),
+                    description: "lower reasoning.effort from high to medium".to_string(),
+                }
+            }
+            Some((_, None)) => {
+                return Err("dynamic shorthand `effort` in reasoning; skipping".to_string());
+            }
+            None => {
+                let prop_text = match language {
+                    Language::Python => r#""effort": "medium""#,
+                    Language::Typescript | Language::Javascript => r#"effort: "medium""#,
+                    Language::Markdown => return Err("unsupported language".to_string()),
+                };
+                insert_entry_at_container_end(
+                    source,
+                    map_node,
+                    language,
+                    prop_text,
+                    RULE_MODEL_REASONING_EFFORT_HIGH,
+                    "set reasoning.effort to medium".to_string(),
+                )?
+            }
+        };
+
+        handled.insert((
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+            call.node.start_byte(),
+            call.node.end_byte(),
+        ));
+        return Ok(edit);
+    }
+
+    // Case 3: Omitted effort on `o1`/`o3`/`o4-mini` -> insert right after `model`.
+    let Some((container, model_entry, Some(model_val))) =
+        find_call_named_arg(source, call.node, language, "model")
+    else {
+        return Err(
+            "could not locate inline `model` argument to anchor reasoning_effort".to_string(),
+        );
+    };
+    let Some(model_id) = plain_simple_string_value(model_val, source, language) else {
+        return Err("non-literal `model` argument; skipping for safety".to_string());
+    };
+    if !is_default_high_reasoning_model_id(model_id) {
+        return Err(format!(
+            "model `{model_id}` does not default to high reasoning effort"
+        ));
+    }
+
+    let (_, is_map) = resolve_call_insert_container(call.node, language)?;
+    let is_responses = call.callee.ends_with("responses.create");
+    let (entry_text, desc) = match (is_responses, language, is_map) {
+        (true, Language::Python, false) => (
+            r#"reasoning={"effort": "medium"}"#,
+            "add reasoning={\"effort\": \"medium\"}",
+        ),
+        (true, Language::Python, true) => (
+            r#""reasoning": {"effort": "medium"}"#,
+            "add \"reasoning\": {\"effort\": \"medium\"}",
+        ),
+        (true, Language::Typescript | Language::Javascript, _) => (
+            r#"reasoning: { effort: "medium" }"#,
+            "add reasoning: { effort: \"medium\" }",
+        ),
+        (false, Language::Python, false) => (
+            r#"reasoning_effort="medium""#,
+            "add reasoning_effort=\"medium\"",
+        ),
+        (false, Language::Python, true) => (
+            r#""reasoning_effort": "medium""#,
+            "add \"reasoning_effort\": \"medium\"",
+        ),
+        (false, Language::Typescript | Language::Javascript, _) => (
+            r#"reasoning_effort: "medium""#,
+            "add reasoning_effort: \"medium\"",
+        ),
+        (_, Language::Markdown, _) => return Err("unsupported language".to_string()),
+    };
+
+    let siblings = non_comment_named_children(container);
+    let model_idx = siblings
+        .iter()
+        .position(|s| {
+            s.start_byte() == model_entry.start_byte() && s.end_byte() == model_entry.end_byte()
+        })
+        .ok_or_else(|| "could not locate model entry inside argument container".to_string())?;
+
+    let edit = if model_idx + 1 < siblings.len() {
+        insert_entry_after_sibling(
+            source,
+            model_entry,
+            siblings[model_idx + 1],
+            entry_text,
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+            desc.to_string(),
+        )?
+    } else if model_idx > 0 {
+        insert_entry_before_sibling(
+            source,
+            model_entry,
+            entry_text,
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+            desc.to_string(),
+        )
+    } else {
+        insert_entry_at_container_end(
+            source,
+            container,
+            language,
+            entry_text,
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+            desc.to_string(),
+        )?
+    };
+
+    handled.insert((
+        RULE_MODEL_REASONING_EFFORT_HIGH,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
 // Unified-style diff preview & summary formatting (zero external deps)
 // ---------------------------------------------------------------------------
 
@@ -2457,6 +3763,7 @@ client = OpenAI()
 client.responses.create(
     model="gpt-5.4",
     prompt_cache_key="agent-v1",
+    store=False,
     tools=[t for t in ALL_TOOLS if t["enabled"]],
     input="hi",
 )
@@ -2831,7 +4138,609 @@ resp = client.chat.completions.create(
     }
 
     // -----------------------------------------------------------------------
-    // Existing should-detect fixtures round-trip verification
+    // 5. cache-anthropic-ttl-order-invalid (Python & TS/JS + manual skip)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn supported_autofix_rules_has_9_entries() {
+        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 9);
+    }
+
+    #[test]
+    fn autofix_anthropic_ttl_order_python_explicit_omitted_and_quotes() {
+        let py_double = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    tools=[{"name": "search", "input_schema": {}, "cache_control": {"type": "ephemeral", "ttl": "5m"}}],
+    system=[{"type": "text", "text": "Policy", "cache_control": {"type": "ephemeral"}}],
+    messages=[{"role": "user", "content": [{"type": "text", "text": "doc", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}],
+)
+"#;
+        let fixed = assert_round_trip(
+            py_double,
+            Language::Python,
+            "src/agent.py",
+            RULE_ANTHROPIC_TTL_ORDER,
+        );
+        assert!(fixed.contains(r#""cache_control": {"type": "ephemeral", "ttl": "1h"}"#));
+        assert_eq!(fixed.matches(r#""ttl": "1h""#).count(), 3);
+
+        // Single-quoted Python dicts preserve single quotes on both explicit and omitted ttl.
+        let py_single = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.beta.messages.create(
+    model='claude-sonnet-4-6',
+    max_tokens=1024,
+    tools=[{'name': 't1', 'input_schema': {}, 'cache_control': {'type': 'ephemeral', 'ttl': '5m'}}],
+    system=[{'type': 'text', 'text': 'Policy', 'cache_control': {'type': 'ephemeral'}}],
+    messages=[{'role': 'user', 'content': [{'type': 'text', 'text': 'doc', 'cache_control': {'type': 'ephemeral', 'ttl': '1h'}}]}],
+)
+"#;
+        let fixed_single = assert_round_trip(
+            py_single,
+            Language::Python,
+            "src/agent.py",
+            RULE_ANTHROPIC_TTL_ORDER,
+        );
+        assert_eq!(fixed_single.matches("'ttl': '1h'").count(), 3);
+    }
+
+    #[test]
+    fn autofix_anthropic_ttl_order_ts_js_and_manual_skip() {
+        // Unquoted keys + single quotes in TypeScript stream.
+        let ts = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+client.messages.stream({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  tools: [{ name: "t1", input_schema: {}, cache_control: { type: 'ephemeral' } }],
+  system: [
+    { type: "text", text: "S1", cache_control: { type: 'ephemeral', ttl: '5m' } },
+    { type: "text", text: "S2", cache_control: { type: "ephemeral", ttl: "1h" } },
+  ],
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let fixed_ts = assert_round_trip(
+            ts,
+            Language::Typescript,
+            "src/agent.ts",
+            RULE_ANTHROPIC_TTL_ORDER,
+        );
+        assert!(fixed_ts.contains("cache_control: { type: 'ephemeral', ttl: '1h' }"));
+        assert!(fixed_ts.contains("ttl: '1h'"));
+
+        // Quoted JSON-style keys in JavaScript.
+        let js = r#"const Anthropic = require("@anthropic-ai/sdk");
+const client = new Anthropic();
+client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  system: [
+    { "type": "text", "text": "S1", "cache_control": { "type": "ephemeral" } },
+    { "type": "text", "text": "S2", "cache_control": { "type": "ephemeral", "ttl": "1h" } },
+  ],
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let fixed_js = assert_round_trip(
+            js,
+            Language::Javascript,
+            "src/agent.js",
+            RULE_ANTHROPIC_TTL_ORDER,
+        );
+        assert!(fixed_js.contains(r#""cache_control": { "type": "ephemeral", "ttl": "1h" }"#));
+
+        // Manual skip when an earlier cache_control is a variable reference.
+        let ts_var = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+const cc = { type: "ephemeral" };
+client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 512,
+  tools: [{ name: "t1", input_schema: {}, cache_control: cc }],
+  system: [
+    { type: "text", text: "S1", cache_control: { type: "ephemeral", ttl: "5m" } },
+    { type: "text", text: "S2", cache_control: { type: "ephemeral", ttl: "1h" } },
+  ],
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let findings = run_all_rules(ts_var, Language::Typescript, "src/agent.ts");
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == RULE_ANTHROPIC_TTL_ORDER));
+        let out = fix_source(ts_var, Language::Typescript, "src/agent.ts", &findings);
+        assert!(!out
+            .applied_edits
+            .iter()
+            .any(|e| e.rule_id == RULE_ANTHROPIC_TTL_ORDER));
+        assert!(out
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_ANTHROPIC_TTL_ORDER));
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. cache-anthropic-tools-not-cached (Python & TS/JS + manual skip)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_anthropic_tools_not_cached_python_ts_js_and_skip_dynamic() {
+        let py = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    tools=[
+        {"name": "search", "description": "Search", "input_schema": {"type": "object"}},
+        {
+            "name": "calc",
+            "description": "Math",
+            "input_schema": {"type": "object"},
+        },
+    ],
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let fixed_py = assert_round_trip(
+            py,
+            Language::Python,
+            "src/tools.py",
+            RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+        );
+        assert!(fixed_py.contains(r#"            "cache_control": {"type": "ephemeral"},"#));
+        assert_eq!(fixed_py.matches("cache_control").count(), 1);
+
+        let ts = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+const resp = await client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  tools: [
+    { name: "a", input_schema: { type: "object" } },
+    { name: "b", input_schema: { type: "object" } },
+  ],
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let fixed_ts = assert_round_trip(
+            ts,
+            Language::Typescript,
+            "src/tools.ts",
+            RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+        );
+        assert!(
+            fixed_ts.contains(
+                r#"{ name: "b", input_schema: { type: "object" }, cache_control: { type: "ephemeral" } }"#
+            ),
+            "unexpected TS tools patch:\n{fixed_ts}"
+        );
+
+        let js = r#"const Anthropic = require("@anthropic-ai/sdk");
+const client = new Anthropic();
+client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  tools: [{ name: "lookup", input_schema: { type: "object" } }],
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let fixed_js = assert_round_trip(
+            js,
+            Language::Javascript,
+            "src/tools.js",
+            RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+        );
+        assert!(fixed_js.contains(r#"cache_control: { type: "ephemeral" }"#));
+
+        // Dynamic tools variable -> skipped_manual!
+        let py_var = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    tools=MY_TOOLS,
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let f_var = run_all_rules(py_var, Language::Python, "src/tools.py");
+        assert!(f_var
+            .iter()
+            .any(|f| f.rule_id == RULE_ANTHROPIC_TOOLS_NOT_CACHED));
+        let out_var = fix_source(py_var, Language::Python, "src/tools.py", &f_var);
+        assert!(out_var.applied_edits.is_empty());
+        assert_eq!(out_var.fixed, py_var);
+        assert!(out_var
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_ANTHROPIC_TOOLS_NOT_CACHED));
+
+        // Array whose last element is a variable -> skipped_manual!
+        let ts_var_elem = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  tools: [searchTool],
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let f_ts_var = run_all_rules(ts_var_elem, Language::Typescript, "src/tools.ts");
+        assert!(f_ts_var
+            .iter()
+            .any(|f| f.rule_id == RULE_ANTHROPIC_TOOLS_NOT_CACHED));
+        let out_ts_var = fix_source(ts_var_elem, Language::Typescript, "src/tools.ts", &f_ts_var);
+        assert!(out_ts_var.applied_edits.is_empty());
+        assert!(out_ts_var
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_ANTHROPIC_TOOLS_NOT_CACHED));
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. cache-anthropic-prompt-cache-missing (Python & TS/JS + manual skip)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_anthropic_prompt_cache_missing_python_ts_js_and_skip_interpolated() {
+        let long_sys = "You are a principal distributed systems architect. ".repeat(90);
+        assert!(long_sys.len() >= 4096);
+
+        let py = format!(
+            r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    system="{long_sys}",
+    messages=[{{"role": "user", "content": "Review."}}],
+)
+"#
+        );
+        let fixed_py = assert_round_trip(
+            &py,
+            Language::Python,
+            "src/review.py",
+            RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+        );
+        assert!(fixed_py.contains(r#"system=[{"type": "text", "text": "You are a principal"#));
+        assert!(fixed_py.contains(r#""cache_control": {"type": "ephemeral"}}]"#));
+
+        // Triple-quoted Python literal wraps cleanly too.
+        let py_triple = format!(
+            "import anthropic\nclient = anthropic.Anthropic()\nclient.messages.create(\n    model=\"claude-sonnet-4-6\",\n    max_tokens=512,\n    system=\"\"\"{long_sys}\"\"\",\n    messages=[{{\"role\": \"user\", \"content\": \"hi\"}}],\n)\n"
+        );
+        let fixed_triple = assert_round_trip(
+            &py_triple,
+            Language::Python,
+            "src/review.py",
+            RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+        );
+        assert!(fixed_triple.contains(r#""cache_control": {"type": "ephemeral"}}]"#));
+
+        let ts = format!(
+            r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+await client.messages.create({{
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  system: "{long_sys}",
+  messages: [{{ role: "user", content: "Review." }}],
+}});
+"#
+        );
+        let fixed_ts = assert_round_trip(
+            &ts,
+            Language::Typescript,
+            "src/review.ts",
+            RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+        );
+        assert!(fixed_ts.contains(r#"system: [{ type: "text", text: "You are a principal"#));
+        assert!(fixed_ts.contains(r#"cache_control: { type: "ephemeral" } }]"#));
+
+        // Python f-string with interpolation -> skipped_manual!
+        let py_fstr = format!(
+            r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    system=f"{long_sys} tenant={{tenant_id}}",
+    messages=[{{"role": "user", "content": "Review."}}],
+)
+"#
+        );
+        let f_fstr = run_all_rules(&py_fstr, Language::Python, "src/review.py");
+        assert!(f_fstr
+            .iter()
+            .any(|f| f.rule_id == RULE_ANTHROPIC_PROMPT_CACHE_MISSING));
+        let out_fstr = fix_source(&py_fstr, Language::Python, "src/review.py", &f_fstr);
+        assert!(out_fstr.applied_edits.is_empty());
+        assert_eq!(out_fstr.fixed, py_fstr);
+        assert!(out_fstr
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_ANTHROPIC_PROMPT_CACHE_MISSING));
+
+        // JS/TS interpolated template literal -> skipped_manual!
+        let js_interp = format!(
+            r#"const Anthropic = require("@anthropic-ai/sdk");
+const client = new Anthropic();
+client.messages.create({{
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  system: `{long_sys} tenant=${{tenantId}}`,
+  messages: [{{ role: "user", content: "Review." }}],
+}});
+"#
+        );
+        let synthetic_finding = Finding {
+            rule_id: RULE_ANTHROPIC_PROMPT_CACHE_MISSING.to_string(),
+            severity: tt_inspect_core::Severity::High,
+            file: "src/review.js".to_string(),
+            line: 3,
+            message: "synthetic".to_string(),
+            confidence: 0.9,
+            fix_hint: None,
+        };
+        let out_js = fix_source(
+            &js_interp,
+            Language::Javascript,
+            "src/review.js",
+            &[synthetic_finding],
+        );
+        assert!(out_js.applied_edits.is_empty());
+        assert!(out_js
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_ANTHROPIC_PROMPT_CACHE_MISSING));
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. openai-responses-store-default-true (Python & TS/JS + manual skip)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_openai_responses_store_default_true_python_ts_js_and_skip_dynamic() {
+        let py_omitted = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.responses.create(
+    model="gpt-5.4",
+    input="Summarize this invoice.",
+)
+"#;
+        let fixed_py_omitted = assert_round_trip(
+            py_omitted,
+            Language::Python,
+            "src/billing.py",
+            RULE_OPENAI_RESPONSES_STORE_DEFAULT,
+        );
+        assert!(fixed_py_omitted.contains("    store=False,\n"));
+
+        let py_true = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.responses.create(
+    model="gpt-5.4",
+    store=True,
+    input="Summarize this invoice.",
+)
+"#;
+        let fixed_py_true = assert_round_trip(
+            py_true,
+            Language::Python,
+            "src/billing.py",
+            RULE_OPENAI_RESPONSES_STORE_DEFAULT,
+        );
+        assert!(fixed_py_true.contains("    store=False,\n"));
+
+        let ts_omitted_no_comma = r#"import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-5.4",
+  input: "Classify ticket"
+});
+"#;
+        let fixed_ts_omitted = assert_round_trip(
+            ts_omitted_no_comma,
+            Language::Typescript,
+            "src/triage.ts",
+            RULE_OPENAI_RESPONSES_STORE_DEFAULT,
+        );
+        assert!(fixed_ts_omitted.contains("  input: \"Classify ticket\",\n  store: false\n"));
+
+        let js_true = r#"const OpenAI = require("openai");
+const client = new OpenAI();
+client.responses.create({ model: "gpt-5.4", store: true, input: "hi" });
+"#;
+        let fixed_js_true = assert_round_trip(
+            js_true,
+            Language::Javascript,
+            "src/triage.js",
+            RULE_OPENAI_RESPONSES_STORE_DEFAULT,
+        );
+        assert!(fixed_js_true.contains("store: false"));
+
+        // Non-object variable payload -> skipped_manual when finding provided.
+        let ts_dynamic = r#"import OpenAI from "openai";
+const client = new OpenAI();
+client.responses.create(payload);
+"#;
+        let synthetic = Finding {
+            rule_id: RULE_OPENAI_RESPONSES_STORE_DEFAULT.to_string(),
+            severity: tt_inspect_core::Severity::Medium,
+            file: "src/triage.ts".to_string(),
+            line: 3,
+            message: "synthetic".to_string(),
+            confidence: 0.9,
+            fix_hint: None,
+        };
+        let out_dyn = fix_source(
+            ts_dynamic,
+            Language::Typescript,
+            "src/triage.ts",
+            &[synthetic],
+        );
+        assert!(out_dyn.applied_edits.is_empty());
+        assert!(out_dyn
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_OPENAI_RESPONSES_STORE_DEFAULT));
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. model-reasoning-effort-default-high (Chat + Responses, Py & TS/JS)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_model_reasoning_effort_chat_and_responses_python_ts_js() {
+        // Python Chat Completions explicit single-quoted 'high' -> 'medium'.
+        let py_chat_high = r#"import openai
+client = openai.OpenAI()
+resp = client.chat.completions.create(
+    model='o4-mini',
+    reasoning_effort='high',
+    messages=[{"role": "user", "content": "Hard problem."}],
+)
+"#;
+        let fixed_py_high = assert_round_trip(
+            py_chat_high,
+            Language::Python,
+            "src/solve.py",
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+        );
+        assert!(fixed_py_high.contains("reasoning_effort='medium',"));
+
+        // Python Chat Completions omitted on o3 -> inserts reasoning_effort="medium".
+        let py_chat_omitted = r#"import openai
+client = openai.OpenAI()
+resp = client.chat.completions.create(
+    model="o3",
+    messages=[{"role": "user", "content": "Solve."}],
+)
+"#;
+        let fixed_py_omitted = assert_round_trip(
+            py_chat_omitted,
+            Language::Python,
+            "src/solve.py",
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+        );
+        assert!(fixed_py_omitted.contains("    reasoning_effort=\"medium\",\n"));
+
+        // Python Responses API explicit reasoning={"effort": "high"} on gpt-5.4.
+        let py_resp_high = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.responses.create(
+    model="gpt-5.4",
+    reasoning={"effort": "high"},
+    store=False,
+    input="Audit this diff.",
+)
+"#;
+        let fixed_py_resp_high = assert_round_trip(
+            py_resp_high,
+            Language::Python,
+            "src/solve.py",
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+        );
+        assert!(fixed_py_resp_high.contains(r#"reasoning={"effort": "medium"}"#));
+
+        // Python Responses API omitted on o3 -> inserts reasoning={"effort": "medium"} AND store=False!
+        let py_resp_omitted = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.responses.create(
+    model="o3",
+    tools=MY_TOOLS,
+    input="Solve.",
+)
+"#;
+        let fixed_py_resp_omitted = assert_round_trip(
+            py_resp_omitted,
+            Language::Python,
+            "src/solve.py",
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+        );
+        assert!(fixed_py_resp_omitted.contains(r#"prompt_cache_key="solve-v1""#));
+        assert!(fixed_py_resp_omitted.contains(r#"reasoning={"effort": "medium"}"#));
+        assert!(fixed_py_resp_omitted.contains("store=False"));
+
+        // TypeScript Responses API explicit reasoning: { effort: 'high' } on gpt-5.4 -> preserves single quotes.
+        let ts_resp_high = r#"import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-5.4",
+  reasoning: { effort: 'high' },
+  store: false,
+  input: "Audit PR.",
+});
+"#;
+        let fixed_ts_resp_high = assert_round_trip(
+            ts_resp_high,
+            Language::Typescript,
+            "src/solve.ts",
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+        );
+        assert!(fixed_ts_resp_high.contains("reasoning: { effort: 'medium' }"));
+
+        // JavaScript Responses API omitted on o4-mini -> inserts reasoning: { effort: "medium" }.
+        let js_resp_omitted = r#"const OpenAI = require("openai");
+const client = new OpenAI();
+await client.responses.create({
+  model: "o4-mini",
+  input: "Reason about this.",
+});
+"#;
+        let fixed_js_resp_omitted = assert_round_trip(
+            js_resp_omitted,
+            Language::Javascript,
+            "src/solve.js",
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+        );
+        assert!(fixed_js_resp_omitted.contains(r#"  reasoning: { effort: "medium" },"#));
+        assert!(fixed_js_resp_omitted.contains("  store: false,"));
+
+        // TypeScript Chat Completions omitted on o3-mini -> inserts reasoning_effort: "medium".
+        let ts_chat_omitted = r#"import OpenAI from "openai";
+const client = new OpenAI();
+await client.chat.completions.create({
+  model: "o3-mini",
+  messages: [{ role: "user", content: "reason" }],
+});
+"#;
+        let fixed_ts_chat = assert_round_trip(
+            ts_chat_omitted,
+            Language::Typescript,
+            "src/solve.ts",
+            RULE_MODEL_REASONING_EFFORT_HIGH,
+        );
+        assert!(fixed_ts_chat.contains(r#"  reasoning_effort: "medium","#));
+
+        // Dynamic reasoning object variable -> skipped_manual!
+        let py_dyn = r#"from openai import OpenAI
+client = OpenAI()
+client.responses.create(model="o3", reasoning=cfg, store=False, input="hi")
+"#;
+        let synthetic = Finding {
+            rule_id: RULE_MODEL_REASONING_EFFORT_HIGH.to_string(),
+            severity: tt_inspect_core::Severity::Medium,
+            file: "src/solve.py".to_string(),
+            line: 3,
+            message: "synthetic".to_string(),
+            confidence: 0.9,
+            fix_hint: None,
+        };
+        let out_dyn = fix_source(py_dyn, Language::Python, "src/solve.py", &[synthetic]);
+        assert!(out_dyn.applied_edits.is_empty());
+        assert!(out_dyn
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_MODEL_REASONING_EFFORT_HIGH));
+    }
+
+    // -----------------------------------------------------------------------
+    // Existing should-detect fixtures round-trip verification (all 9 rules)
     // -----------------------------------------------------------------------
 
     #[test]
@@ -2850,6 +4759,11 @@ resp = client.chat.completions.create(
             ),
             (RULE_ANTHROPIC_BREAKPOINT_OVERFLOW, &[]),
             (RULE_OUTPUT_N_GT_ONE, &[]),
+            (RULE_ANTHROPIC_TTL_ORDER, &[]),
+            (RULE_ANTHROPIC_TOOLS_NOT_CACHED, &[]),
+            (RULE_ANTHROPIC_PROMPT_CACHE_MISSING, &[]),
+            (RULE_OPENAI_RESPONSES_STORE_DEFAULT, &[]),
+            (RULE_MODEL_REASONING_EFFORT_HIGH, &[]),
         ];
 
         let mut total_fixed = 0usize;
@@ -2901,8 +4815,8 @@ resp = client.chat.completions.create(
         }
 
         assert!(
-            total_fixed >= 24,
-            "expected at least 24 fixtures fixed cleanly, got {total_fixed}"
+            total_fixed >= 50,
+            "expected at least 50 fixtures fixed cleanly across all 9 autofixers, got {total_fixed}"
         );
         assert_eq!(total_expected_manual, 2);
     }

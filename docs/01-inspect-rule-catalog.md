@@ -82,9 +82,15 @@ Every rule has the following fields:
 
 ### `model-deprecated`
 - **Tier:** 1 · **Severity:** medium · **Priority:** **P0**
-- **Detect:** Use of deprecated or legacy model identifiers (e.g., `gpt-3.5-turbo-0301`, `claude-1.x`, `text-davinci-003`).
+- **Detect:** Use of deprecated or legacy model identifiers inside LLM calls (e.g., `gpt-3.5-turbo-0301`, `gpt-4-turbo-preview`, `gpt-4-1106-preview`, `gpt-4-0125-preview`, `gpt-4-vision-preview`, `text-davinci-003`, `claude-1.x`, `claude-2.x`, `claude-3-opus-20240229`, `claude-3-sonnet-20240229`, `claude-3-haiku-20240307`, `claude-3-5-sonnet-20240620`, `gemini-1.0-pro`, `gemini-1.5-pro-001`, `gemini-1.5-flash-001`). Ships in the Tier-1 rule pack (`all_rules()`).
 - **Why it costs:** Older models are often more expensive per quality unit and may be sunset.
-- **Fix:** Recommend current equivalent with pricing comparison.
+- **Fix:** Recommend current catalog equivalents (`gpt-5.4` / `gpt-5.4-mini`, `claude-sonnet-4-6` / `claude-haiku-4-5`, `gemini-3.5-flash` / `gemini-3.1-pro`).
+
+### `model-reasoning-effort-default-high`
+- **Tier:** 1 · **Severity:** medium · **Priority:** **P1** · **Autofix:** `--fix` supported
+- **Detect:** AST-backed detection of reasoning-model calls (`o1`, `o3`, `o4-mini`, `gpt-5*`) that either set explicit `"high"` reasoning effort (Chat Completions `reasoning_effort="high"` or Responses API `reasoning={"effort": "high"}` / `reasoning: { effort: "high" }`) or omit reasoning effort on models that default high (`o1`, `o3`, `o4-mini`). Ships in the Tier-1 rule pack (`all_rules()`).
+- **Why it costs:** High reasoning effort spends many billed reasoning tokens; most tasks do well at `"low"` or `"medium"`.
+- **Fix:** Lower explicit `"high"` to `"medium"` (or `"low"`), or explicitly set `reasoning_effort="medium"` (Chat Completions) / `reasoning={"effort": "medium"}` (Responses API).
 
 ### `model-mismatch-vision-text-only`
 - **Tier:** 1 · **Severity:** medium · **Priority:** **P2**
@@ -249,10 +255,22 @@ Every rule has the following fields:
 - **Fix:** Sort tools deterministically by tool name and keep the tool array stable across turns, or enable lossless gateway canonicalization via `X-TokenTrimmer-Canonicalize-Tools: 1`.
 
 ### `cache-openai-prompt-cache-key-missing`
-- **Tier:** 1 · **Severity:** low · **Priority:** **P1**
+- **Tier:** 1 · **Severity:** low · **Priority:** **P1** · **Autofix:** `--fix` supported
 - **Detect:** OpenAI SDK `chat.completions.create` or `responses.create` calls carrying a cache-worthy repeated prefix (non-empty `tools` or substantial static `system`/`developer` `instructions`) without specifying `prompt_cache_key`. Ships in the Tier-1 rule pack (`all_rules()`).
 - **Why it costs:** OpenAI's automatic prompt cache routes requests by prefix hash; under concurrent traffic, identical prefixes can spill across cache shards and suffer unnecessary cache misses unless pinned to a shared shard key.
 - **Fix:** Add `prompt_cache_key="<workload-id>"` (e.g. `"support-triage-v1"`) to keep concurrent requests pinned to the same cache shard.
+
+### `cache-anthropic-ttl-order-invalid`
+- **Tier:** 1 · **Severity:** critical · **Priority:** **P1** · **Autofix:** `--fix` supported
+- **Detect:** Anthropic `messages.create()` / `messages.stream()` / `beta.messages.create()` calls with ≥ 2 `cache_control` blocks where a shorter TTL (`"5m"` or omitted `ttl`, which defaults to 5 minutes) appears before a `"1h"` `cache_control` block in prefix evaluation order (`tools` → `system` → `messages`, then source offset order). Ships in the Tier-1 rule pack (`all_rules()`).
+- **Why it costs:** Anthropic enforces monotonically non-increasing cache TTLs (`1h` before `5m`) and rejects out-of-order TTLs with HTTP 400.
+- **Fix:** Promote earlier `cache_control` breakpoints to `"ttl": "1h"`, or use `"5m"` consistently across all breakpoints.
+
+### `cache-gemini-context-cache-missing`
+- **Tier:** 1 · **Severity:** medium · **Priority:** **P1**
+- **Detect:** Gemini SDK generate/chat calls (`generate_content`, `generateContent`, `models.generate_content`, `models.generateContent`, `chats.create`) sending a large inline `system_instruction` / `systemInstruction` or inline prompt string (≥ 2,000 chars) without passing `cached_content` / `cachedContent`. Ships in the Tier-1 rule pack (`all_rules()`).
+- **Why it costs:** Re-sending large static instructions or reference documents inline bills full input token rates on every request instead of discounted cached-context rates.
+- **Fix:** Create a Gemini `CachedContent` resource and pass `cached_content` (Python) / `cachedContent` (TS/JS).
 
 ---
 
@@ -588,6 +606,12 @@ Every rule has the following fields:
 
 **Theme:** Patterns in code that suggest extracting to an MCP server would reduce context bloat and improve reuse.
 
+### `mcp-tool-schema-bloat`
+- **Tier:** 1 · **Severity:** medium · **Priority:** **P1**
+- **Detect:** LLM create/stream calls whose inline `tools` array literal contains ≥ 12 inline tool definitions or exceeds 8,000 characters without caching/filtering signals (`cache_control` on Anthropic tools or compact dynamic tool selection). Ships in the Tier-1 rule pack (`all_rules()`).
+- **Why it costs:** Sending bloated inline MCP/tool schemas on every turn inflates prompt input tokens and time-to-first-token across the entire conversation.
+- **Fix:** Filter active tools dynamically per step (compact tool selection) or add a `cache_control: {"type": "ephemeral"}` breakpoint on `tools[last]` for Anthropic calls.
+
 ### `mcp-docs-stuffed-in-prompts`
 - **Tier:** 2 · **Severity:** high · **Priority:** **P1**
 - **Detect:** Static documentation injected into prompts repeatedly across files (detected by content similarity).
@@ -671,6 +695,12 @@ Every rule has the following fields:
 ## 12. Provider-specific optimizations
 
 **Theme:** Each provider has unique features that, if unused, leave money on the table.
+
+### `openai-responses-store-default-true`
+- **Tier:** 1 · **Severity:** medium · **Priority:** **P1** · **Autofix:** `--fix` supported
+- **Detect:** OpenAI `responses.create(...)` calls that omit `store` (defaulting to `store=true`) or explicitly set `store=True` / `store: true` without also passing `previous_response_id`. Ships in the Tier-1 rule pack (`all_rules()`).
+- **Why it costs:** Unintentionally persists prompts and responses server-side on OpenAI for stateless calls, creating unnecessary retention and privacy exposure.
+- **Fix:** Set `store=False` (Python) or `store: false` (TS/JS) unless server-side storage or `previous_response_id` thread chaining is explicitly required.
 
 ### `provider-anthropic-no-batch`
 - **Tier:** 1 · **Severity:** medium · **Priority:** **P1**
@@ -828,6 +858,45 @@ Every rule has the following fields:
 - **Detect:** Tools that make LLM calls during initialization on every agent instantiation.
 - **Why it costs:** Each agent spawn pays init cost.
 - **Fix:** Recommend caching init results.
+
+---
+
+## Shipped Tier-1 rule pack (`all_rules()` — 30 rules) & `--fix` autofixers (9 rules)
+
+As of `inspect-v0.6.0`, `tt_inspect_rules_tier1::all_rules()` ships **30** deterministic Tier-1 rules and `tt-inspect --fix` (`SUPPORTED_AUTOFIX_RULES`) ships **9** AST-verified, syntax-error-rollback-protected deterministic autofixers:
+
+| # | Rule ID | Severity | `--fix` Autofix |
+|---:|---|---|---|
+| 1 | `cache-anthropic-prompt-cache-missing` | high | Yes (wraps plain static `system` string literal) |
+| 2 | `cache-openai-prompt-cache-eligible` | medium | Manual |
+| 3 | `lib-anthropic-sdk-no-cache-control` | high | Manual |
+| 4 | `model-flagship-for-classification` | medium | Manual |
+| 5 | `model-flagship-for-extraction` | medium | Manual |
+| 6 | `model-deprecated` | medium | Manual |
+| 7 | `output-no-max-tokens` | high | Manual |
+| 8 | `prompt-no-output-constraint` | medium | Manual |
+| 9 | `prompt-bloated-system` | high | Manual |
+| 10 | `prompt-verbose-few-shot` | medium | Manual |
+| 11 | `conversation-unbounded-history` | high | Manual |
+| 12 | `agent-no-termination-condition` | critical | Manual |
+| 13 | `agent-runaway-loop-tripwire` | high | Manual |
+| 14 | `config-no-agents-md` | medium | Manual |
+| 15 | `config-agents-md-contains-secrets` | critical | Manual |
+| 16 | `config-agents-md-too-long` | high | Manual |
+| 17 | `cache-anthropic-tools-not-cached` | medium | Yes (adds `cache_control` to last inline tool literal) |
+| 18 | `output-n-greater-than-one` | medium | Yes (sets literal `n` / `candidate_count` to `1`) |
+| 19 | `model-reasoning-effort-default-high` | medium | Yes (sets explicit `"high"` / omitted `o1`/`o3`/`o4-mini` to `"medium"`) |
+| 20 | `prompt-dynamic-prefix-breaks-cache` | medium | Manual |
+| 21 | `prompt-volatile-in-system-prompt` | medium | Manual |
+| 22 | `inline-data-offload-candidate` | medium | Manual |
+| 23 | `raw-document-to-vision-model` | medium | Manual |
+| 24 | `cache-anthropic-breakpoint-overflow` | high | Yes (keeps first 2 + last 2 breakpoints, trims middle) |
+| 25 | `cache-non-deterministic-tools` | medium | Yes (wraps unambiguous unordered `tools` with deterministic sort) |
+| 26 | `cache-openai-prompt-cache-key-missing` | low | Yes (inserts deterministic kebab-case `prompt_cache_key`) |
+| 27 | `cache-anthropic-ttl-order-invalid` | critical | Yes (promotes earlier shorter-TTL breakpoints to `"1h"`) |
+| 28 | `openai-responses-store-default-true` | medium | Yes (sets `store=False` / `store: false` on stateless calls) |
+| 29 | `cache-gemini-context-cache-missing` | medium | Manual |
+| 30 | `mcp-tool-schema-bloat` | medium | Manual |
 
 ---
 

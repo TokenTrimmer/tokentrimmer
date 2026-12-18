@@ -230,3 +230,105 @@ def loop_agent():
         "expected n=3 to be patched to n=1"
     );
 }
+
+#[test]
+fn cli_fix_resolves_wave3c_autofixers_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let long_sys = "You are a principal security architect reviewing backend services. ".repeat(70);
+
+    let anthropic_py = src.join("anthropic_agent.py");
+    let anthropic_py_src = format!(
+        r#"import anthropic
+
+client = anthropic.Anthropic()
+
+def review_tools(q: str):
+    return client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=1024,
+        tools=[
+            {{"name": "search", "description": "Search docs", "input_schema": {{"type": "object"}}}},
+        ],
+        system="{long_sys}",
+        messages=[{{"role": "user", "content": q}}],
+    )
+
+def review_ttl(q: str):
+    return client.beta.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=1024,
+        tools=[{{"name": "t1", "input_schema": {{}}, "cache_control": {{"type": "ephemeral", "ttl": "5m"}}}}],
+        system=[{{"type": "text", "text": "Static policy", "cache_control": {{"type": "ephemeral", "ttl": "1h"}}}}],
+        messages=[{{"role": "user", "content": q}}],
+    )
+"#
+    );
+
+    let openai_ts = src.join("responses_agent.ts");
+    let openai_ts_src = r#"import OpenAI from "openai";
+
+const client = new OpenAI();
+
+export async function analyzeDiff(diff: string) {
+  return client.responses.create({
+    model: "gpt-5.4",
+    max_output_tokens: 1024,
+    reasoning: { effort: "high" },
+    input: diff,
+  });
+}
+"#;
+
+    write_file(&anthropic_py, &anthropic_py_src);
+    write_file(&openai_ts, openai_ts_src);
+
+    let (ok_fix, stdout_fix, stderr_fix) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--fix",
+        "--fail-on",
+        "high",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ok_fix,
+        "expected --fix to resolve Critical/High findings; stdout:\n{stdout_fix}\nstderr:\n{stderr_fix}"
+    );
+    let remaining: serde_json::Value = serde_json::from_str(&stdout_fix).unwrap();
+    let remaining_ids: Vec<&str> = remaining
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["rule_id"].as_str())
+        .collect();
+    for fixed_rule in [
+        "cache-anthropic-ttl-order-invalid",
+        "cache-anthropic-tools-not-cached",
+        "cache-anthropic-prompt-cache-missing",
+        "openai-responses-store-default-true",
+        "model-reasoning-effort-default-high",
+    ] {
+        assert!(
+            !remaining_ids.contains(&fixed_rule),
+            "expected 0 remaining findings for {fixed_rule}, got {remaining_ids:?}"
+        );
+    }
+
+    let fixed_py = std::fs::read_to_string(&anthropic_py).unwrap();
+    let fixed_ts = std::fs::read_to_string(&openai_ts).unwrap();
+    assert!(fixed_py.contains(r#""cache_control": {"type": "ephemeral"}"#));
+    assert!(fixed_py.contains(r#""ttl": "1h""#));
+    assert!(!fixed_py.contains(r#""ttl": "5m""#));
+    assert!(fixed_ts.contains(r#"reasoning: { effort: "medium" }"#));
+    assert!(fixed_ts.contains("store: false"));
+
+    // Second pass must be idempotent (0 edits).
+    let (ok_again, _stdout_again, stderr_again) =
+        run_tt_inspect(&[src.to_str().unwrap(), "--fix", "--fail-on", "high"]);
+    assert!(ok_again, "second --fix failed; stderr:\n{stderr_again}");
+    assert!(
+        stderr_again.contains("Applied 0 deterministic fix(es)"),
+        "expected 0 edits on second pass; stderr:\n{stderr_again}"
+    );
+}

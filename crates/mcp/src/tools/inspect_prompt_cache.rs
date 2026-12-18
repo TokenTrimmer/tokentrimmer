@@ -30,6 +30,9 @@ use crate::tools::Tool;
 const DEFAULT_TURNS: u32 = 10;
 const MIN_TURNS: u32 = 1;
 const MAX_TURNS: u32 = 200;
+const DEFAULT_AVG_TURN_GAP_MINUTES: f64 = 1.0;
+const MIN_AVG_TURN_GAP_MINUTES: f64 = 0.0;
+const MAX_AVG_TURN_GAP_MINUTES: f64 = 1440.0;
 
 /// Read-only MCP tool: inspect a prompt payload for cache-busting patterns and
 /// simulate multi-turn prompt-cache economics.
@@ -54,6 +57,8 @@ struct Input {
     turns: Option<u32>,
     #[serde(default)]
     has_cache_control: Option<bool>,
+    #[serde(default)]
+    avg_turn_gap_minutes: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -106,6 +111,14 @@ pub struct CacheCostProjection {
     pub savings_1h_pct: f64,
     pub break_even_turns_5m: Option<u32>,
     pub break_even_turns_1h: Option<u32>,
+    #[serde(default)]
+    pub avg_turn_gap_minutes: f64,
+    #[serde(default)]
+    pub cache_5m_expirations: u32,
+    #[serde(default)]
+    pub cache_1h_expirations: u32,
+    #[serde(default)]
+    pub recommended_ttl: String,
     pub note: String,
 }
 
@@ -114,6 +127,7 @@ struct ParsedPayload {
     has_openai_signal: bool,
     model: Option<String>,
     system: Option<String>,
+    system_cached_prefix: Option<String>,
     tools_val: Option<Value>,
     tools_raw_unsorted_keys: bool,
     user_message: Option<String>,
@@ -163,31 +177,53 @@ fn tools_provider_signals(tools_val: &Value) -> (bool, bool) {
     (looks_anthropic, looks_openai)
 }
 
+fn extract_text_from_slice(items: &[Value]) -> String {
+    items
+        .iter()
+        .filter_map(|item| {
+            if let Some(s) = item.as_str() {
+                Some(s.to_string())
+            } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                Some(t.to_string())
+            } else if let Some(c) = item.get("content") {
+                let inner = extract_text_from_value(c);
+                (!inner.is_empty()).then_some(inner)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn extract_text_from_value(val: &Value) -> String {
     match val {
         Value::String(s) => s.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| {
-                if let Some(s) = item.as_str() {
-                    Some(s.to_string())
-                } else if let Some(t) = item.get("text").and_then(Value::as_str) {
-                    Some(t.to_string())
-                } else if let Some(c) = item.get("content") {
-                    let inner = extract_text_from_value(c);
-                    (!inner.is_empty()).then_some(inner)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Value::Array(items) => extract_text_from_slice(items),
         Value::Object(obj) => obj
             .get("text")
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_default(),
         _ => String::new(),
+    }
+}
+
+/// Extract text from an Anthropic `system` value up to and including the last
+/// block carrying a non-null `cache_control` marker (or all blocks if none
+/// have `cache_control`).
+fn extract_cached_system_text(sys_val: &Value) -> String {
+    if let Some(items) = sys_val.as_array() {
+        let last_cc_idx = items
+            .iter()
+            .rposition(|item| count_cache_control_markers(item) > 0);
+        let slice = match last_cc_idx {
+            Some(idx) => &items[..=idx],
+            None => items.as_slice(),
+        };
+        extract_text_from_slice(slice)
+    } else {
+        extract_text_from_value(sys_val)
     }
 }
 
@@ -280,10 +316,15 @@ fn parse_payload(payload: Value) -> Result<ParsedPayload, McpError> {
 
     // Extract system text (Anthropic top-level `system` or OpenAI `messages[role=system|developer]`).
     let mut system_parts: Vec<String> = Vec::new();
+    let mut cached_system_parts: Vec<String> = Vec::new();
     if let Some(sys_val) = obj.get("system") {
         let s = extract_text_from_value(sys_val);
         if !s.is_empty() {
             system_parts.push(s);
+        }
+        let cached_s = extract_cached_system_text(sys_val);
+        if !cached_s.is_empty() {
+            cached_system_parts.push(cached_s);
         }
     }
     let mut non_system_parts: Vec<String> = Vec::new();
@@ -296,7 +337,8 @@ fn parse_payload(payload: Value) -> Result<ParsedPayload, McpError> {
                 .unwrap_or_default();
             if matches!(role, "system" | "developer") {
                 if !content_text.is_empty() {
-                    system_parts.push(content_text);
+                    system_parts.push(content_text.clone());
+                    cached_system_parts.push(content_text);
                 }
             } else if !content_text.is_empty() {
                 non_system_parts.push(content_text);
@@ -309,6 +351,11 @@ fn parse_payload(payload: Value) -> Result<ParsedPayload, McpError> {
     } else {
         Some(system_parts.join("\n"))
     };
+    let system_cached_prefix = if cached_system_parts.is_empty() {
+        None
+    } else {
+        Some(cached_system_parts.join("\n"))
+    };
     let user_message = if non_system_parts.is_empty() {
         None
     } else {
@@ -320,6 +367,7 @@ fn parse_payload(payload: Value) -> Result<ParsedPayload, McpError> {
         has_openai_signal,
         model,
         system,
+        system_cached_prefix,
         tools_val,
         tools_raw_unsorted_keys,
         user_message,
@@ -631,9 +679,12 @@ fn build_cost_projection(
     min_cacheable_threshold: u32,
     meets_threshold: bool,
     turns: u32,
+    avg_turn_gap_minutes: f64,
 ) -> CacheCostProjection {
     let Some(pricing) = pricing else {
         return CacheCostProjection {
+            avg_turn_gap_minutes,
+            recommended_ttl: "none".to_string(),
             note: format!(
                 "Model '{model}' is not in the embedded pricing catalog; token counts and \
                  threshold ({min_cacheable_threshold} tokens) are estimated, but USD projection is unavailable."
@@ -659,6 +710,10 @@ fn build_cost_projection(
             savings_1h_pct: 0.0,
             break_even_turns_5m: None,
             break_even_turns_1h: None,
+            avg_turn_gap_minutes,
+            cache_5m_expirations: 0,
+            cache_1h_expirations: 0,
+            recommended_ttl: "none".to_string(),
             note: format!(
                 "Model '{model}' has no published cached-input read rate in pricing.toml \
                  (base input ${r_in:.3}/1M); simulated {turns}-turn input cost shown without cache discounts."
@@ -677,6 +732,10 @@ fn build_cost_projection(
             savings_1h_pct: 0.0,
             break_even_turns_5m: None,
             break_even_turns_1h: None,
+            avg_turn_gap_minutes,
+            cache_5m_expirations: 0,
+            cache_1h_expirations: 0,
+            recommended_ttl: "none".to_string(),
             note: format!(
                 "Simulated {turns}-turn input math using {min_cacheable_threshold}-token minimum \
                  threshold for {model}: static prefix ({static_prefix} tokens) is below minimum, \
@@ -712,8 +771,46 @@ fn build_cost_projection(
         )
     };
 
-    let cache_5m_usd = (p * r_write_5m + (n - 1.0) * p * r_read + n * d * r_in) / 1_000_000.0;
-    let cache_1h_usd = (p * r_write_1h + (n - 1.0) * p * r_read + n * d * r_in) / 1_000_000.0;
+    let subsequent_turns = turns.saturating_sub(1);
+    let (cache_5m_expirations, cache_1h_expirations) = if provider == "anthropic" {
+        (
+            if avg_turn_gap_minutes >= 5.0 {
+                subsequent_turns
+            } else {
+                0
+            },
+            if avg_turn_gap_minutes >= 60.0 {
+                subsequent_turns
+            } else {
+                0
+            },
+        )
+    } else {
+        (
+            if avg_turn_gap_minutes >= 10.0 {
+                subsequent_turns
+            } else {
+                0
+            },
+            if avg_turn_gap_minutes >= 1440.0 {
+                subsequent_turns
+            } else {
+                0
+            },
+        )
+    };
+
+    let writes_5m = 1u32.saturating_add(cache_5m_expirations);
+    let hits_5m = turns.saturating_sub(writes_5m);
+    let writes_1h = 1u32.saturating_add(cache_1h_expirations);
+    let hits_1h = turns.saturating_sub(writes_1h);
+
+    let cache_5m_usd =
+        (f64::from(writes_5m) * p * r_write_5m + f64::from(hits_5m) * p * r_read + n * d * r_in)
+            / 1_000_000.0;
+    let cache_1h_usd =
+        (f64::from(writes_1h) * p * r_write_1h + f64::from(hits_1h) * p * r_read + n * d * r_in)
+            / 1_000_000.0;
 
     let savings_5m_usd = no_cache_usd - cache_5m_usd;
     let savings_1h_usd = no_cache_usd - cache_1h_usd;
@@ -731,11 +828,48 @@ fn build_cost_projection(
     let break_even_turns_5m = break_even_turns(r_in, r_write_5m, r_read);
     let break_even_turns_1h = break_even_turns(r_in, r_write_1h, r_read);
 
-    let note = format!(
-        "Simulated {turns}-turn input-only projection assuming static prefix ({static_prefix} tokens, \
-         threshold {min_cacheable_threshold}) writes on turn 1 and hits cache on turns 2..{turns}. \
-         {tier_note}"
-    );
+    let recommended_ttl = if provider == "anthropic" {
+        if cache_1h_usd < cache_5m_usd
+            || (turns >= 6
+                && (4.0..60.0).contains(&avg_turn_gap_minutes)
+                && break_even_turns_1h.is_some())
+        {
+            "1h"
+        } else {
+            "5m"
+        }
+    } else if cache_1h_usd < cache_5m_usd || (10.0..1440.0).contains(&avg_turn_gap_minutes) {
+        "24h"
+    } else {
+        "in_memory"
+    }
+    .to_string();
+
+    let note = if cache_5m_expirations > 0 || cache_1h_expirations > 0 {
+        if provider == "anthropic" {
+            format!(
+                "Simulated {turns}-turn input-only projection at {avg_turn_gap_minutes:.1}m avg turn gap \
+                 (static prefix {static_prefix} tokens, threshold {min_cacheable_threshold}): \
+                 5m TTL expires {cache_5m_expirations} time(s) ({writes_5m} writes, {hits_5m} hits); \
+                 1h TTL expires {cache_1h_expirations} time(s) ({writes_1h} writes, {hits_1h} hits). \
+                 Recommended TTL: {recommended_ttl}. {tier_note}"
+            )
+        } else {
+            format!(
+                "Simulated {turns}-turn input-only projection at {avg_turn_gap_minutes:.1}m avg turn gap \
+                 (static prefix {static_prefix} tokens, threshold {min_cacheable_threshold}): \
+                 in_memory retention expires {cache_5m_expirations} time(s) ({writes_5m} uncached writes, {hits_5m} hits); \
+                 24h retention expires {cache_1h_expirations} time(s) ({writes_1h} uncached writes, {hits_1h} hits). \
+                 Recommended retention: {recommended_ttl}. {tier_note}"
+            )
+        }
+    } else {
+        format!(
+            "Simulated {turns}-turn input-only projection assuming static prefix ({static_prefix} tokens, \
+             threshold {min_cacheable_threshold}) writes on turn 1 and hits cache on turns 2..{turns}. \
+             {tier_note}"
+        )
+    };
 
     CacheCostProjection {
         no_cache_usd,
@@ -747,6 +881,10 @@ fn build_cost_projection(
         savings_1h_pct,
         break_even_turns_5m,
         break_even_turns_1h,
+        avg_turn_gap_minutes,
+        cache_5m_expirations,
+        cache_1h_expirations,
+        recommended_ttl,
         note,
     }
 }
@@ -776,6 +914,21 @@ fn inspect_input(inp: Input) -> Result<InspectPromptCacheOutput, McpError> {
         Some(t) => {
             return Err(McpError::InvalidParams(format!(
                 "turns must be an integer between {MIN_TURNS} and {MAX_TURNS} (got {t})"
+            )));
+        }
+    };
+
+    let avg_turn_gap_minutes = match inp.avg_turn_gap_minutes {
+        None => DEFAULT_AVG_TURN_GAP_MINUTES,
+        Some(gap)
+            if gap.is_finite()
+                && (MIN_AVG_TURN_GAP_MINUTES..=MAX_AVG_TURN_GAP_MINUTES).contains(&gap) =>
+        {
+            gap
+        }
+        Some(gap) => {
+            return Err(McpError::InvalidParams(format!(
+                "avg_turn_gap_minutes must be a finite number between {MIN_AVG_TURN_GAP_MINUTES} and {MAX_AVG_TURN_GAP_MINUTES} (got {gap})"
             )));
         }
     };
@@ -858,12 +1011,21 @@ fn inspect_input(inp: Input) -> Result<InspectPromptCacheOutput, McpError> {
         }
     });
 
-    let system_text = inp
+    let explicit_system = inp
         .system
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
+        .map(str::to_string);
+    let system_text = explicit_system
+        .clone()
         .or_else(|| parsed_payload.as_ref().and_then(|p| p.system.clone()))
+        .unwrap_or_default();
+    let system_volatile_text = explicit_system
+        .or_else(|| {
+            parsed_payload
+                .as_ref()
+                .and_then(|p| p.system_cached_prefix.clone())
+        })
         .unwrap_or_default();
 
     let user_text = inp
@@ -927,7 +1089,7 @@ fn inspect_input(inp: Input) -> Result<InspectPromptCacheOutput, McpError> {
     let mut findings: Vec<CacheFinding> = Vec::new();
 
     // 1. volatile-system-prefix (high)
-    let volatile_hits = detect_volatile_markers(&system_text);
+    let volatile_hits = detect_volatile_markers(&system_volatile_text);
     if !volatile_hits.is_empty() {
         findings.push(CacheFinding {
             id: "volatile-system-prefix".to_string(),
@@ -1057,12 +1219,13 @@ fn inspect_input(inp: Input) -> Result<InspectPromptCacheOutput, McpError> {
         min_cacheable_threshold,
         meets_threshold,
         turns,
+        avg_turn_gap_minutes,
     );
 
     // Recommended breakpoints.
     let mut recommended_breakpoints = Vec::new();
     if provider == "anthropic" {
-        let preferred_ttl = if turns >= 6 && cost_projection.break_even_turns_1h.is_some() {
+        let preferred_ttl = if cost_projection.recommended_ttl == "1h" {
             "1h"
         } else {
             "5m"
@@ -1097,9 +1260,14 @@ fn inspect_input(inp: Input) -> Result<InspectPromptCacheOutput, McpError> {
             });
         }
     } else if static_prefix > 0 {
+        let preferred_ttl = match cost_projection.recommended_ttl.as_str() {
+            "24h" => "24h",
+            "in_memory" => "in_memory",
+            _ => "in_memory / 24h",
+        };
         recommended_breakpoints.push(RecommendedBreakpoint {
             target: "prompt_cache_key".to_string(),
-            ttl: "in_memory / 24h".to_string(),
+            ttl: preferred_ttl.to_string(),
             reason: format!(
                 "OpenAI caches static prefixes >= {min_cacheable_threshold} tokens automatically; \
                  set a stable `prompt_cache_key` (and optional `prompt_cache_retention: \"24h\"`) \
@@ -1175,6 +1343,13 @@ impl Tool for InspectPromptCacheTool {
                     "has_cache_control": {
                         "type": "boolean",
                         "description": "Optional flag indicating whether Anthropic cache_control breakpoints are already configured."
+                    },
+                    "avg_turn_gap_minutes": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1440,
+                        "default": 1.0,
+                        "description": "Optional average elapsed minutes between consecutive turns (0..=1440, default 1.0). Simulates TTL expirations (Anthropic 5m vs 1h; OpenAI in_memory 10m vs 24h)."
                     }
                 },
                 "additionalProperties": false
@@ -1217,6 +1392,7 @@ mod tests {
             "user_message",
             "turns",
             "has_cache_control",
+            "avg_turn_gap_minutes",
         ] {
             assert!(props.contains_key(key), "schema missing property {key}");
         }
@@ -1672,5 +1848,210 @@ mod tests {
         assert_eq!(call_val["result"]["provider"], "openai");
         assert_eq!(call_val["result"]["healthy"], true);
         assert_eq!(call_val["result"]["turns"], 5);
+    }
+
+    #[tokio::test]
+    async fn turn_gap_15m_crossover_recommends_1h_for_anthropic_and_24h_for_openai() {
+        // Anthropic 15m gap across 10 turns: 5m expires 9 times, 1h stays warm (0 expirations).
+        let anth = InspectPromptCacheTool
+            .call(json!({
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "system": long_text(2500),
+                "user_message": "Next turn.",
+                "has_cache_control": true,
+                "turns": 10,
+                "avg_turn_gap_minutes": 15.0
+            }))
+            .await
+            .unwrap();
+        let aproj = &anth["cost_projection"];
+        assert_eq!(aproj["avg_turn_gap_minutes"], 15.0);
+        assert_eq!(aproj["cache_5m_expirations"], 9);
+        assert_eq!(aproj["cache_1h_expirations"], 0);
+        assert!(
+            aproj["cache_1h_usd"].as_f64().unwrap() < aproj["cache_5m_usd"].as_f64().unwrap(),
+            "Anthropic 1h must beat 5m at 15m turn gap: {aproj}"
+        );
+        assert_eq!(aproj["recommended_ttl"], "1h");
+        assert!(aproj["note"]
+            .as_str()
+            .unwrap()
+            .contains("expires 9 time(s)"));
+        assert!(anth["recommended_breakpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["target"] == "system[last]" && b["ttl"] == "1h"));
+
+        // OpenAI 15m gap across 10 turns: in_memory expires 9 times, 24h stays warm (0 expirations).
+        let oai = InspectPromptCacheTool
+            .call(json!({
+                "provider": "openai",
+                "model": "gpt-5.4",
+                "system": long_text(1400),
+                "user_message": "Next turn.",
+                "turns": 10,
+                "avg_turn_gap_minutes": 15.0
+            }))
+            .await
+            .unwrap();
+        let oproj = &oai["cost_projection"];
+        assert_eq!(oproj["avg_turn_gap_minutes"], 15.0);
+        assert_eq!(oproj["cache_5m_expirations"], 9);
+        assert_eq!(oproj["cache_1h_expirations"], 0);
+        assert!(
+            oproj["cache_1h_usd"].as_f64().unwrap() < oproj["cache_5m_usd"].as_f64().unwrap(),
+            "OpenAI 24h must beat in_memory at 15m turn gap: {oproj}"
+        );
+        assert_eq!(oproj["recommended_ttl"], "24h");
+        assert!(oproj["note"]
+            .as_str()
+            .unwrap()
+            .contains("in_memory retention expires 9 time(s)"));
+        assert!(oai["recommended_breakpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["target"] == "prompt_cache_key" && b["ttl"] == "24h"));
+    }
+
+    #[tokio::test]
+    async fn omitted_turn_gap_preserves_backward_compatible_zero_expiry_math() {
+        let anth = InspectPromptCacheTool
+            .call(json!({
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "system": long_text(2500),
+                "user_message": "Hello.",
+                "has_cache_control": true,
+                "turns": 10
+            }))
+            .await
+            .unwrap();
+        let aproj = &anth["cost_projection"];
+        assert_eq!(aproj["avg_turn_gap_minutes"], 1.0);
+        assert_eq!(aproj["cache_5m_expirations"], 0);
+        assert_eq!(aproj["cache_1h_expirations"], 0);
+        assert_eq!(aproj["recommended_ttl"], "5m");
+        assert!(aproj["cache_5m_usd"].as_f64().unwrap() < aproj["cache_1h_usd"].as_f64().unwrap());
+
+        let oai = InspectPromptCacheTool
+            .call(json!({
+                "provider": "openai",
+                "model": "gpt-5.4",
+                "system": long_text(1400),
+                "user_message": "Hello.",
+                "turns": 10
+            }))
+            .await
+            .unwrap();
+        let oproj = &oai["cost_projection"];
+        assert_eq!(oproj["avg_turn_gap_minutes"], 1.0);
+        assert_eq!(oproj["cache_5m_expirations"], 0);
+        assert_eq!(oproj["cache_1h_expirations"], 0);
+        assert_eq!(oproj["recommended_ttl"], "in_memory");
+        assert!(
+            (oproj["cache_5m_usd"].as_f64().unwrap() - oproj["cache_1h_usd"].as_f64().unwrap())
+                .abs()
+                < 1e-12
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_avg_turn_gap_minutes_rejected() {
+        for bad in [
+            json!({ "system": "hello", "avg_turn_gap_minutes": -0.1 }),
+            json!({ "system": "hello", "avg_turn_gap_minutes": 1440.1 }),
+            json!({ "system": "hello", "avg_turn_gap_minutes": "fast" }),
+        ] {
+            let err = InspectPromptCacheTool
+                .call(bad.clone())
+                .await
+                .expect_err(&format!("expected InvalidParams for {bad}"));
+            assert!(
+                matches!(err, McpError::InvalidParams(_)),
+                "expected InvalidParams for {bad}, got {err:?}"
+            );
+        }
+
+        // Non-finite floats rejected directly in `inspect_input`.
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = inspect_input(Input {
+                payload: None,
+                provider: Some("anthropic".to_string()),
+                model: None,
+                system: Some("hello".to_string()),
+                tools: None,
+                user_message: None,
+                turns: None,
+                has_cache_control: None,
+                avg_turn_gap_minutes: Some(non_finite),
+            })
+            .expect_err("non-finite avg_turn_gap_minutes must fail");
+            assert!(matches!(err, McpError::InvalidParams(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_trailing_uncached_system_block_excluded_from_volatile_check() {
+        let sys = long_text(2500);
+        let clean = InspectPromptCacheTool
+            .call(json!({
+                "payload": {
+                    "model": "claude-sonnet-4-6",
+                    "system": [
+                        {
+                            "type": "text",
+                            "text": sys,
+                            "cache_control": { "type": "ephemeral" }
+                        },
+                        {
+                            "type": "text",
+                            "text": "Today is 2026-12-18 and request_id=550e8400-e29b-41d4-a716-446655440000."
+                        }
+                    ],
+                    "messages": [{ "role": "user", "content": "Hello." }]
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(clean["healthy"], true);
+        assert!(
+            !clean["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["id"] == "volatile-system-prefix"),
+            "trailing uncached system block after cache_control must not fire volatile-system-prefix: {}",
+            clean["findings"]
+        );
+
+        let dirty = InspectPromptCacheTool
+            .call(json!({
+                "payload": {
+                    "model": "claude-sonnet-4-6",
+                    "system": [
+                        {
+                            "type": "text",
+                            "text": "Today is 2026-12-18."
+                        },
+                        {
+                            "type": "text",
+                            "text": sys,
+                            "cache_control": { "type": "ephemeral" }
+                        }
+                    ],
+                    "messages": [{ "role": "user", "content": "Hello." }]
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(dirty["healthy"], false);
+        assert!(dirty["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "volatile-system-prefix"));
     }
 }

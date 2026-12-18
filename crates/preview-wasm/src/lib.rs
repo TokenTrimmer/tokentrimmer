@@ -288,6 +288,17 @@ pub fn inspect_prompt_cache(input_json: &str) -> String {
         .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"serialize: {e}\"}}"))
 }
 
+/// Deterministically autofix common prompt-cache issues in a raw Anthropic or
+/// OpenAI payload JSON (or wrapper `{ raw_payload_json, provider?, model?, turns?, avg_turn_gap_minutes? }`)
+/// and return before/after findings and cost projections.
+#[wasm_bindgen]
+#[must_use]
+pub fn fix_prompt_cache_payload(input_json: &str) -> String {
+    let out = cache_inspector::fix_prompt_cache_payload_impl(input_json);
+    serde_json::to_string(&out)
+        .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"serialize: {e}\"}}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +371,18 @@ mod tests {
         assert!(DOWNROUTES
             .iter()
             .any(|(s, _)| list.first().map(|f| f == s).unwrap_or(false)));
+    }
+
+    #[test]
+    fn fix_prompt_cache_payload_json_roundtrips() {
+        let raw = r#"{"model":"gpt-5.5","messages":[{"role":"system","content":"Static prompt.\nToday is 2026-12-18."},{"role":"user","content":"Hi"}]}"#;
+        let out_str = fix_prompt_cache_payload(raw);
+        let v: serde_json::Value = serde_json::from_str(&out_str).unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(v["fixed_payload_json"]
+            .as_str()
+            .unwrap()
+            .contains("tt-cache-gpt-5-5-v1"));
+        assert!(!v["applied_fixes"].as_array().unwrap().is_empty());
     }
 }
