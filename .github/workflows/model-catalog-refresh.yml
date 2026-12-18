@@ -1,12 +1,13 @@
 name: Model catalog refresh
 
-# Monthly: reconcile models.toml context windows against OpenRouter's live
-# models API (scripts/refresh_models.py) and open a REVIEWED PR on drift —
+# Weekly: reconcile models.toml context windows against OpenRouter's live
+# models API (scripts/refresh_models.py), open a REVIEWED PR on window drift,
+# and track newly released flagship models via a deduplicated tracking issue —
 # preserving the human-gated, auditable catalog posture (the gateway never
-# fetches a catalog at runtime). Also runs the script's unit tests on PRs.
+# fetches a catalog at runtime).
 on:
   schedule:
-    - cron: '0 9 8 * *' # 09:00 UTC on the 8th (offset from pricing-drift on the 1st)
+    - cron: '0 9 * * 1' # 09:00 UTC every Monday (offset from pricing-drift on Wednesdays)
   workflow_dispatch:
 
 permissions:
@@ -16,6 +17,7 @@ jobs:
   test:
     name: refresh script unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,6 +30,7 @@ jobs:
   refresh:
     name: open a PR if context windows drifted
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
@@ -40,8 +43,9 @@ jobs:
           python-version: '3.12'
       - name: Apply window updates and open/refresh a PR
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           gh auth setup-git
           python3 scripts/refresh_models.py --write
           if git diff --quiet; then
@@ -69,4 +73,62 @@ jobs:
               --title "chore: refresh model context windows from OpenRouter" \
               --body "Automated context-window refresh (scripts/refresh_models.py) vs OpenRouter's live models API. Review the deltas; if a model_catalog spot-check test pins a changed window, update it in this PR. NOTE: a GITHUB_TOKEN-created PR does not auto-trigger CI — re-run checks (or have branch protection require them) before merging." \
               --label automated
+          fi
+
+  discover:
+    name: discover newly released flagship models
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Detect new flagship models and upsert tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WF_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          discovered_json="$(mktemp)"
+          report_md="$(mktemp)"
+          trap 'rm -f "$discovered_json" "$report_md"' EXIT
+
+          python3 scripts/refresh_models.py --discover-new --since-days 30 --json > "$discovered_json"
+          count="$(jq 'length' "$discovered_json")"
+          if [ "$count" -eq 0 ]; then
+            echo "no newly released flagship models missing from models.toml"
+            exit 0
+          fi
+
+          stamp="$(date -u +'%Y-%m-%d %H:%M UTC')"
+          {
+            echo "Automated weekly scan (**${stamp}**) via \`scripts/refresh_models.py --discover-new --since-days 30\`."
+            echo ""
+            python3 scripts/refresh_models.py --discover-new --since-days 30
+            echo ""
+            echo "Review the candidates above and append verified entries to \`crates/shared/data/models.toml\`, \`crates/shared/data/pricing.toml\`, and the \`SLUG\` maps in \`scripts/refresh_models.py\` + \`scripts/refresh-pricing.py\`."
+          } > "$report_md"
+
+          title="chore: newly released flagship models detected on OpenRouter"
+          existing="$(gh api -X GET "repos/${WF_REPO}/issues?state=open&labels=automated&per_page=100" \
+            --jq ".[] | select(.title == \"${title}\") | .number" | head -n1 || true)"
+
+          if [ -z "$existing" ]; then
+            issue_number="$(gh api -X POST "repos/${WF_REPO}/issues" \
+              -f title="$title" \
+              -F body=@"$report_md" \
+              --jq .number)"
+            gh api -X POST "repos/${WF_REPO}/issues/${issue_number}/labels" \
+              -f 'labels[]=automated' >/dev/null || true
+            echo "opened model discovery issue #${issue_number} (${count} model(s))"
+          else
+            gh api -X PATCH "repos/${WF_REPO}/issues/${existing}" \
+              -F body=@"$report_md" >/dev/null
+            echo "updated model discovery issue #${existing} (${count} model(s))"
           fi

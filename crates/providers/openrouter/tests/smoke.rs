@@ -195,9 +195,9 @@ fn models_list_contains_expected_models() {
     );
 
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-    assert!(ids.contains(&"anthropic/claude-sonnet-4-6"));
+    assert!(ids.contains(&"anthropic/claude-sonnet-4.6"));
     assert!(ids.contains(&"openai/gpt-5.5"));
-    assert!(ids.contains(&"google/gemini-3.1-pro"));
+    assert!(ids.contains(&"google/gemini-3.1-pro-preview"));
     assert!(ids.contains(&"meta-llama/llama-3.3-70b-instruct"));
     assert!(ids.contains(&"mistralai/mistral-large"));
 }
@@ -229,8 +229,8 @@ fn pricing_table_correct_rates() {
     let llama = p
         .pricing("meta-llama/llama-3.3-70b-instruct")
         .expect("pricing for llama-3.3-70b");
-    assert_eq!(llama.input_per_million, 0.10);
-    assert_eq!(llama.output_per_million, 0.32);
+    assert_eq!(llama.input_per_million, 0.59);
+    assert_eq!(llama.output_per_million, 0.79);
 
     let mistral = p
         .pricing("mistralai/mistral-large")

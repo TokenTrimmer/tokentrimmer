@@ -1,6 +1,6 @@
 name: Pricing drift
 
-# Monthly drift check: reconcile the embedded price catalog
+# Weekly drift check: reconcile the embedded price catalog
 # (crates/shared/data/pricing.toml) against live provider list prices via
 # scripts/refresh-pricing.py. The job FAILS when drift is detected (exit 1) so
 # the scheduled-run failure notifies maintainers to review + append a dated
@@ -9,7 +9,7 @@ name: Pricing drift
 
 on:
   schedule:
-    - cron: '0 9 1 * *' # 09:00 UTC on the 1st of each month
+    - cron: '0 9 * * 3' # 09:00 UTC every Wednesday (offset from model-catalog-refresh on Mondays)
   workflow_dispatch:
 
 permissions:

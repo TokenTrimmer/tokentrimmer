@@ -552,11 +552,16 @@ fn provider_id_and_models() {
     let models = p.models();
     assert_eq!(
         models.len(),
-        16,
-        "expected 16 models (14 chat + 2 embedding)"
+        21,
+        "expected 21 models (19 chat + 2 embedding)"
     );
 
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert!(ids.contains(&"gpt-6.3-astra"));
+    assert!(ids.contains(&"gpt-6.2-astra"));
+    assert!(ids.contains(&"gpt-6.2-sol"));
+    assert!(ids.contains(&"gpt-6.1-terra"));
+    assert!(ids.contains(&"gpt-6-luna"));
     assert!(ids.contains(&"gpt-5.5"));
     assert!(ids.contains(&"gpt-5.5-pro"));
     assert!(ids.contains(&"gpt-5.6-sol"));

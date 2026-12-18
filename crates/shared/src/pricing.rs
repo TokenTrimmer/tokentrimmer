@@ -537,12 +537,12 @@ mod catalog_tests {
     fn embedded_catalog_parses_and_is_populated() {
         let c = catalog();
         assert!(!c.is_empty(), "embedded catalog should not be empty");
-        // 63 models across 7 paid providers (updated with latest 2026 frontier models:
-        // gpt-5.6 family, gpt-4.1 family, claude-5 family, gemini-3.6/3.7,
-        // Qwen 3.8/3.7, GLM 5.2/5, Moonshot Kimi K3, DeepSeek V4, Llama 4).
+        // 88 models across 7 paid providers (updated 2026-12-18 with H2-2026 frontier
+        // models: gpt-6.x, claude-5.5/5.2, gemini-4/3.8, mistral-5/4, DeepSeek V4.1,
+        // Qwen 4, Grok 4.7, GLM 5.4, Kimi K3.1).
         assert_eq!(
             c.len(),
-            63,
+            88,
             "unexpected catalog size — update if intentional"
         );
     }
@@ -569,6 +569,19 @@ mod catalog_tests {
             c.source_for("gemini", "gemini-3.1-pro"),
             Some("ai.google.dev/gemini-api/docs/pricing")
         );
+        assert_eq!(
+            c.source_for("gemini", "gemini-3.7-flash"),
+            Some("openrouter.ai/api/v1/models")
+        );
+        let g37 = c
+            .latest("gemini", "gemini-3.7-flash")
+            .expect("gemini-3.7-flash priced");
+        assert_eq!(
+            g37.verified_at.map(|v| v.to_rfc3339()),
+            Some("2026-12-18T00:00:00+00:00".to_string())
+        );
+        assert_eq!(g37.input_per_million, 0.75);
+        assert_eq!(g37.output_per_million, 3.75);
         // The 2026-08-16 refresh (OpenRouter list-price mirror convention).
         assert_eq!(
             c.source_for("openrouter", "qwen/qwen3.8-max"),
@@ -599,10 +612,22 @@ mod catalog_tests {
             c.is_deprecated("openai", "gpt-4o"),
             "gpt-4o is documented legacy"
         );
+        assert!(
+            c.is_deprecated("openai", "gpt-4o-mini"),
+            "gpt-4o-mini is documented legacy"
+        );
         assert!(c.is_deprecated("openai", "o3"), "o3 is documented legacy");
         assert!(
             c.is_deprecated("openai", "o4-mini"),
             "o4-mini is documented legacy"
+        );
+        assert!(
+            c.is_deprecated("groq", "deepseek-r1-distill-llama-70b"),
+            "groq deepseek-r1-distill-llama-70b is documented retired"
+        );
+        assert!(
+            c.is_deprecated("groq", "mixtral-8x7b-32768"),
+            "groq mixtral-8x7b-32768 is documented retired"
         );
         assert!(
             c.is_deprecated("openai", "text-embedding-3-large"),
@@ -836,11 +861,17 @@ mod catalog_tests {
             "opus write rate = 1.25× base input (5.00)"
         );
 
-        // Non-Anthropic models have no documented write premium.
+        // OpenAI 5.6 and 6.x families carry a 1.25× cache-write rate (verified vs OpenRouter).
+        let gpt56 = c.latest("openai", "gpt-5.6-sol").expect("present");
+        assert_eq!(gpt56.cache_write_per_million, Some(6.25));
+        let gpt63 = c.latest("openai", "gpt-6.3-astra").expect("present");
+        assert_eq!(gpt63.cache_write_per_million, Some(10.00));
+
+        // Legacy OpenAI and Groq models have no documented write premium.
         let gpt4o = c.latest("openai", "gpt-4o").expect("gpt-4o present");
         assert_eq!(
             gpt4o.cache_write_per_million, None,
-            "OpenAI has no cache-write premium"
+            "legacy gpt-4o has no cache-write premium"
         );
 
         let groq_llama = c.latest("groq", "llama-3.1-8b-instant").expect("present");
@@ -1031,7 +1062,29 @@ mod catalog_tests {
             c.prompt_cache_min_tokens("anthropic", "claude-opus-4-8"),
             Some(4096)
         );
-        assert_eq!(c.prompt_cache_min_tokens("openai", "gpt-5.5"), Some(1024));
+        // OpenAI models with cached_input_per_million carry the 1024-token auto-cache minimum.
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.5",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "o3",
+            "o4-mini",
+        ] {
+            assert_eq!(
+                c.prompt_cache_min_tokens("openai", model),
+                Some(1024),
+                "OpenAI {model} prompt_cache_min_tokens should be 1024"
+            );
+        }
 
         // A dated wire id longest-prefix-resolves to the bare catalog id.
         assert_eq!(

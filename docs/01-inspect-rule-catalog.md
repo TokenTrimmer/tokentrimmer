@@ -236,6 +236,18 @@ Every rule has the following fields:
 - **Why it costs:** Tool definitions are often hundreds of tokens.
 - **Fix:** Suggest provider prompt caching of tool blocks.
 
+### `cache-anthropic-breakpoint-overflow`
+- **Tier:** 1 · **Severity:** high · **Priority:** **P1**
+- **Detect:** Anthropic `messages.create()` / `messages.stream()` (or `/v1/messages`) calls declaring more than 4 `cache_control` breakpoints. Ships in the Tier-1 rule pack (`all_rules()`).
+- **Why it costs:** Anthropic enforces a hard limit of 4 `cache_control` breakpoints per request and rejects calls exceeding 4 with HTTP 400 (breaking requests or forcing uncached fallback retries).
+- **Fix:** Consolidate `cache_control` breakpoints to at most 4 per request — on the last tool definition, the end of the static system prompt, and the 1–2 most recent conversation turns.
+
+### `cache-non-deterministic-tools`
+- **Tier:** 1 · **Severity:** medium · **Priority:** **P1**
+- **Detect:** Anthropic (`messages.create` / `messages.stream`) or OpenAI (`chat.completions.create` / `responses.create`) calls passing a dynamically constructed, unsorted `tools` argument (unsorted dict/set iteration, `Object.values(...)`, `.filter(...)`, conditional list comprehensions, or conditional array spreads). Ships in the Tier-1 rule pack (`all_rules()`).
+- **Why it costs:** Provider prompt caches key on an exact serialized prefix starting with tool schemas; unstable tool ordering or per-turn tool mutations silently invalidate prompt caches on every turn.
+- **Fix:** Sort tools deterministically by tool name and keep the tool array stable across turns, or enable lossless gateway canonicalization via `X-TokenTrimmer-Canonicalize-Tools: 1`.
+
 ---
 
 ## 4. Context & conversation management

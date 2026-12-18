@@ -54,7 +54,7 @@ inputs:
     # source-build-contract.json and the shipped examples; CI rejects drift.
     # A full commit SHA is immutable even if a branch or lightweight tag is
     # later force-pushed.
-    default: 117b8d69c01e5a56a6c548355ef9453f6cdfaeac
+    default: e059806a162999ccfffb4ccbd838c904572b5583
   cli-package:
     description: >-
       Cargo package built in source-build mode (`tt-inspect-cli` for the fast,

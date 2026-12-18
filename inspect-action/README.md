@@ -42,8 +42,8 @@ jobs:
         with:
           fetch-depth: 0 # needed so the base ref is available for the diff
       # Until the standalone repo is published, use the monorepo subpath:
-      #   uses: TokenTrimmer/tokentrimmer/inspect-action@117b8d69c01e5a56a6c548355ef9453f6cdfaeac
-      - uses: TokenTrimmer/tokentrimmer/inspect-action@117b8d69c01e5a56a6c548355ef9453f6cdfaeac
+      #   uses: TokenTrimmer/tokentrimmer/inspect-action@e059806a162999ccfffb4ccbd838c904572b5583
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@e059806a162999ccfffb4ccbd838c904572b5583
         with:
           path: .
           fail-on-cost-increase: true
@@ -91,7 +91,7 @@ release-owner evidence.
 | `budget-file` | `''` | Optional path to `.tokentrimmer/budgets.toml` declaring per-glob `max_call_usd` ceilings and a global `max_pr_delta_usd` cap. |
 | `comment` | `true` | Post/update a sticky PR comment with the cost-diff report (pull requests only). |
 | `github-token` | `${{ github.token }}` | Token used to post the PR comment. |
-| `tt-version` | `117b8d69c01e5a56a6c548355ef9453f6cdfaeac` | Immutable 40-character TokenTrimmer commit SHA used to build the CLI in source-build mode. Mutable branch/tag refs and `latest` are rejected. |
+| `tt-version` | `e059806a162999ccfffb4ccbd838c904572b5583` | Immutable 40-character TokenTrimmer commit SHA used to build the CLI in source-build mode. Mutable branch/tag refs and `latest` are rejected. |
 | `cli-package` | `tt-cli` | Cargo package built in source-build mode (`tt-inspect-cli` for the fast, lightweight standalone `tt-inspect` binary, or `tt-cli` for legacy pins). |
 | `release-tag` | `''` | Optional GitHub Release tag (e.g. `inspect-v0.1.0`) serving prebuilt `tt-inspect` binaries for ~2s CI installs. Requires `release-sha256` to fail closed on archive verification. |
 | `release-sha256` | `''` | Required 64-character hex SHA-256 digest of the downloaded `tt-inspect` archive when `release-tag` is set. |
@@ -116,7 +116,7 @@ fail-closed: a missing or mismatched `release-sha256` aborts the step before
 extracting the archive.
 
 ```yaml
-      - uses: TokenTrimmer/tokentrimmer/inspect-action@117b8d69c01e5a56a6c548355ef9453f6cdfaeac
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@e059806a162999ccfffb4ccbd838c904572b5583
         with:
           path: .
           release-tag: inspect-v0.1.0
@@ -150,8 +150,8 @@ jobs:
         with:
           fetch-depth: 0
       # Monorepo subpath today (pin to an immutable action commit):
-      # TokenTrimmer/tokentrimmer/inspect-action@117b8d69c01e5a56a6c548355ef9453f6cdfaeac
-      - uses: TokenTrimmer/tokentrimmer/inspect-action@117b8d69c01e5a56a6c548355ef9453f6cdfaeac
+      # TokenTrimmer/tokentrimmer/inspect-action@e059806a162999ccfffb4ccbd838c904572b5583
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@e059806a162999ccfffb4ccbd838c904572b5583
         with:
           path: .
           upload-sarif: true
@@ -175,8 +175,8 @@ Want the comment without blocking merges? Set `fail-on-cost-increase: false`:
 
 ```yaml
       # Or, from the monorepo today:
-      #   uses: TokenTrimmer/tokentrimmer/inspect-action@117b8d69c01e5a56a6c548355ef9453f6cdfaeac
-      - uses: TokenTrimmer/tokentrimmer/inspect-action@117b8d69c01e5a56a6c548355ef9453f6cdfaeac
+      #   uses: TokenTrimmer/tokentrimmer/inspect-action@e059806a162999ccfffb4ccbd838c904572b5583
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@e059806a162999ccfffb4ccbd838c904572b5583
         with:
           fail-on-cost-increase: false
 ```
