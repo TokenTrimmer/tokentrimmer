@@ -152,7 +152,7 @@ where
                         );
                         for outcome in outcomes {
                             match outcome {
-                                SseOutcome::Chunk(c) => yield Ok(c),
+                                SseOutcome::Chunk(c) => yield Ok(*c),
                                 SseOutcome::Err(e) => yield Err(e),
                                 SseOutcome::Skip => {}
                             }
@@ -175,7 +175,7 @@ where
                         );
                         for outcome in outcomes {
                             match outcome {
-                                SseOutcome::Chunk(c) => yield Ok(c),
+                                SseOutcome::Chunk(c) => yield Ok(*c),
                                 SseOutcome::Err(e) => yield Err(e),
                                 SseOutcome::Skip => {}
                             }
@@ -190,7 +190,7 @@ where
 
 /// Outcome of processing one SSE event block.
 enum SseOutcome {
-    Chunk(ChatCompletionChunk),
+    Chunk(Box<ChatCompletionChunk>),
     Err(ProviderError),
     Skip,
 }
@@ -301,7 +301,7 @@ fn process_sse_event(
         // First chunk: emit a role-only chunk before content.
         if *first_chunk {
             *first_chunk = false;
-            outcomes.push(SseOutcome::Chunk(ChatCompletionChunk {
+            outcomes.push(SseOutcome::Chunk(Box::new(ChatCompletionChunk {
                 id: stream_id.to_string(),
                 object: "chat.completion.chunk".to_string(),
                 created,
@@ -319,7 +319,7 @@ fn process_sse_event(
                 }],
                 usage: None,
                 extra: Default::default(),
-            }));
+            })));
         }
 
         // Emit content/tool_call chunk if there is content.
@@ -333,7 +333,7 @@ fn process_sse_event(
                 None
             };
 
-            outcomes.push(SseOutcome::Chunk(ChatCompletionChunk {
+            outcomes.push(SseOutcome::Chunk(Box::new(ChatCompletionChunk {
                 id: stream_id.to_string(),
                 object: "chat.completion.chunk".to_string(),
                 created,
@@ -351,7 +351,7 @@ fn process_sse_event(
                 }],
                 usage,
                 extra: Default::default(),
-            }));
+            })));
         } else if has_finish_reason {
             // Final chunk with finish_reason but no content.
             let usage = event
@@ -359,7 +359,7 @@ fn process_sse_event(
                 .as_ref()
                 .map(|u| translate::translate_usage(u.clone()));
 
-            outcomes.push(SseOutcome::Chunk(ChatCompletionChunk {
+            outcomes.push(SseOutcome::Chunk(Box::new(ChatCompletionChunk {
                 id: stream_id.to_string(),
                 object: "chat.completion.chunk".to_string(),
                 created,
@@ -372,7 +372,7 @@ fn process_sse_event(
                 }],
                 usage,
                 extra: Default::default(),
-            }));
+            })));
         }
     }
 

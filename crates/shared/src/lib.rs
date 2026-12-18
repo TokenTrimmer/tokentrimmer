@@ -6,6 +6,7 @@
 
 pub mod agent_cost;
 pub mod batch_advisor;
+pub mod cache_canonicalize;
 pub mod capability_check;
 pub mod content_kind;
 pub mod context;
@@ -36,6 +37,10 @@ pub use agent_cost::{
 pub use batch_advisor::{
     project_batch_savings, project_batch_savings_with_tags, BatchFinding, RequestAggregate,
     DEFAULT_BATCH_ELIGIBLE_TAGS,
+};
+pub use cache_canonicalize::{
+    canonicalize_chat_request_tools, canonicalize_json_value, canonicalize_tools,
+    canonicalize_tools_with_trailing_marker,
 };
 pub use capability_check::{message_text_for_estimation, RequiredCapabilities};
 pub use content_kind::{classify as classify_content, ContentKind};

@@ -112,6 +112,8 @@ impl Provider for CountingProvider {
                 total_tokens: 150,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         })
@@ -156,6 +158,8 @@ impl Provider for CountingProvider {
                     total_tokens: 14,
                     cached_tokens: 0,
                     cache_creation_input_tokens: None,
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: None,
                 }),
             ),
@@ -223,6 +227,8 @@ fn primed_entry(lexical_sig: Option<i64>) -> CacheEntry {
             total_tokens: 150,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         },
     };
@@ -804,6 +810,8 @@ impl Provider for JudgingProvider {
                 total_tokens: 15,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         })

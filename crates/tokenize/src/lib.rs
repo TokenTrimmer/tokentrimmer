@@ -93,9 +93,20 @@ fn cl100k() -> Option<&'static CoreBPE> {
 /// Process-wide cached `o200k_base` BPE (modern OpenAI billing encoding, also
 /// the generic-BPE proxy for providers with no tiktoken support). `None` if it
 /// failed to load.
+///
+/// When compiled without the `o200k` feature (compact browser WASM builds),
+/// falls back to `cl100k_base` so the bundle embeds one 1.6 MB BPE table
+/// instead of 5.0 MB.
 fn o200k() -> Option<&'static CoreBPE> {
-    static BPE: OnceLock<Option<CoreBPE>> = OnceLock::new();
-    BPE.get_or_init(|| tiktoken_rs::o200k_base().ok()).as_ref()
+    #[cfg(feature = "o200k")]
+    {
+        static BPE: OnceLock<Option<CoreBPE>> = OnceLock::new();
+        BPE.get_or_init(|| tiktoken_rs::o200k_base().ok()).as_ref()
+    }
+    #[cfg(not(feature = "o200k"))]
+    {
+        cl100k()
+    }
 }
 
 /// True when an OpenAI model id is billed in `o200k_base` (gpt-4o and every
@@ -312,6 +323,7 @@ mod tests {
     /// Modern OpenAI models are billed in o200k_base; older ones in cl100k.
     /// The two encodings genuinely differ, and the model-aware API picks the
     /// right one per model id.
+    #[cfg(feature = "o200k")]
     #[test]
     fn model_aware_openai_selects_encoding_per_model() {
         // A text where the encodings disagree (o200k merges more aggressively).

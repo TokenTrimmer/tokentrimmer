@@ -109,6 +109,76 @@ impl ModelPricing {
         }
     }
 
+    /// Partition cache-write tokens for `usage` into `(write_5m, write_1h)`,
+    /// clamped to `max_write` (the remaining prompt tokens after cache reads).
+    ///
+    /// When `cache_creation_1h_input_tokens` is present, those tokens are
+    /// assigned to the 1-hour tier (2.0× input) and any remainder of
+    /// `cache_creation_input_tokens` (including explicit 5m tokens) is assigned
+    /// to the 5-minute tier (1.25× input). When the breakdown is absent, all
+    /// `cache_creation_input_tokens` stay in the 5-minute tier, preserving
+    /// exact existing behavior.
+    #[must_use]
+    pub fn split_cache_write_tokens(usage: &crate::Usage, max_write: u64) -> (u64, u64) {
+        let reported_total = usage.cache_creation_input_tokens.unwrap_or_else(|| {
+            usage
+                .cache_creation_5m_input_tokens
+                .unwrap_or(0)
+                .saturating_add(usage.cache_creation_1h_input_tokens.unwrap_or(0))
+        });
+        let total = reported_total.min(max_write);
+        let write_1h = usage.cache_creation_1h_input_tokens.unwrap_or(0).min(total);
+        let write_5m = total.saturating_sub(write_1h);
+        (write_5m, write_1h)
+    }
+
+    /// USD cost of the cache-write tokens in `usage` (clamped to `max_write`),
+    /// pricing 1-hour writes at [`CacheWriteTier::OneHour`] (2.0× input) and
+    /// 5-minute / unsplit writes at [`CacheWriteTier::FiveMin`] (1.25× input).
+    ///
+    /// Providers with no documented write premium fall back to
+    /// `input_per_million` for both tiers (unchanged).
+    #[must_use]
+    pub fn cache_write_cost_usd(&self, usage: &crate::Usage, max_write: u64) -> f64 {
+        let (write_5m, write_1h) = Self::split_cache_write_tokens(usage, max_write);
+        let rate_5m = self
+            .cache_write_rate_per_million(CacheWriteTier::FiveMin)
+            .unwrap_or(self.input_per_million);
+        let rate_1h = self
+            .cache_write_rate_per_million(CacheWriteTier::OneHour)
+            .unwrap_or(self.input_per_million);
+        ((write_5m as f64) * rate_5m + (write_1h as f64) * rate_1h) / 1_000_000.0
+    }
+
+    /// Standard-tier USD cost for `usage` under this model's pricing,
+    /// accounting for cache reads, 5-minute vs 1-hour cache writes, fresh
+    /// input, and completion tokens.
+    #[must_use]
+    pub fn cost_for_usage(&self, usage: &crate::Usage) -> f64 {
+        let cache_read = usage.cached_tokens.min(usage.prompt_tokens);
+        let remaining_after_read = usage.prompt_tokens.saturating_sub(cache_read);
+        let (write_5m, write_1h) = Self::split_cache_write_tokens(usage, remaining_after_read);
+        let cache_write = write_5m + write_1h;
+        let fresh_input = remaining_after_read.saturating_sub(cache_write);
+
+        let cached_rate = self
+            .cached_input_per_million
+            .unwrap_or(self.input_per_million);
+        let rate_5m = self
+            .cache_write_rate_per_million(CacheWriteTier::FiveMin)
+            .unwrap_or(self.input_per_million);
+        let rate_1h = self
+            .cache_write_rate_per_million(CacheWriteTier::OneHour)
+            .unwrap_or(self.input_per_million);
+
+        ((fresh_input as f64) * self.input_per_million
+            + (cache_read as f64) * cached_rate
+            + (write_5m as f64) * rate_5m
+            + (write_1h as f64) * rate_1h
+            + (usage.completion_tokens as f64) * self.output_per_million)
+            / 1_000_000.0
+    }
+
     /// Whether this model is eligible for OpenAI's Flex service tier
     /// (`service_tier: "flex"`). Eligibility is **catalog-driven**: a model is
     /// flex-eligible iff it carries a Flex input rate. OpenAI lists Flex prices
@@ -1024,5 +1094,102 @@ mod catalog_tests {
 
         // `latest` is always the newest regardless of time.
         assert_eq!(c.latest("p", "m").unwrap().input_per_million, 3.0);
+    }
+
+    #[test]
+    fn cost_for_usage_prices_5m_1h_mixed_and_absent_cache_writes() {
+        let sonnet = catalog()
+            .latest("anthropic", "claude-sonnet-4-6")
+            .expect("sonnet present");
+        // Base input = $3.00/M, output = $15.00/M, cache read = $0.30/M,
+        // 5m write = $3.75/M (1.25×), 1h write = $6.00/M (2.0×).
+
+        // 1. Absent breakdown: all 1M cache_creation_input_tokens billed at 5m ($3.75).
+        let absent = crate::Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 0,
+            total_tokens: 1_000_000,
+            cached_tokens: 0,
+            cache_creation_input_tokens: Some(1_000_000),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
+            cache_read_input_tokens: None,
+        };
+        assert!((sonnet.cost_for_usage(&absent) - 3.75).abs() < 1e-12);
+
+        // 2. 5m-only breakdown: identical to absent ($3.75).
+        let five_min = crate::Usage {
+            cache_creation_5m_input_tokens: Some(1_000_000),
+            cache_creation_1h_input_tokens: Some(0),
+            ..absent.clone()
+        };
+        assert!((sonnet.cost_for_usage(&five_min) - 3.75).abs() < 1e-12);
+
+        // 3. 1h-only breakdown: 1M tokens at 2.0× = $6.00.
+        let one_hour = crate::Usage {
+            cache_creation_5m_input_tokens: Some(0),
+            cache_creation_1h_input_tokens: Some(1_000_000),
+            ..absent.clone()
+        };
+        assert!((sonnet.cost_for_usage(&one_hour) - 6.00).abs() < 1e-12);
+
+        // 4. Mixed 5m (400k) + 1h (600k) + cache_read (500k) + fresh (500k) + output (100k):
+        //    fresh: 0.5 * 3.00 = 1.50
+        //    read:  0.5 * 0.30 = 0.15
+        //    5m:    0.4 * 3.75 = 1.50
+        //    1h:    0.6 * 6.00 = 3.60
+        //    out:   0.1 * 15.0 = 1.50
+        //    total = 8.25
+        let mixed = crate::Usage {
+            prompt_tokens: 2_000_000,
+            completion_tokens: 100_000,
+            total_tokens: 2_100_000,
+            cached_tokens: 500_000,
+            cache_creation_input_tokens: Some(1_000_000),
+            cache_creation_5m_input_tokens: Some(400_000),
+            cache_creation_1h_input_tokens: Some(600_000),
+            cache_read_input_tokens: Some(500_000),
+        };
+        assert!((sonnet.cost_for_usage(&mixed) - 8.25).abs() < 1e-12);
+
+        // 5. Partial breakdown (only 1h reported, 5m omitted): remainder priced at 5m.
+        let partial = crate::Usage {
+            cache_creation_5m_input_tokens: None,
+            ..mixed
+        };
+        assert!((sonnet.cost_for_usage(&partial) - 8.25).abs() < 1e-12);
+
+        // 6. Provider with no cache-write premium falls back to base input rate.
+        let groq = catalog()
+            .latest("groq", "llama-3.1-8b-instant")
+            .expect("groq present");
+        let groq_usage = crate::Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 0,
+            total_tokens: 1_000_000,
+            cached_tokens: 0,
+            cache_creation_input_tokens: Some(1_000_000),
+            cache_creation_5m_input_tokens: Some(0),
+            cache_creation_1h_input_tokens: Some(1_000_000),
+            cache_read_input_tokens: None,
+        };
+        assert!((groq.cost_for_usage(&groq_usage) - groq.input_per_million).abs() < 1e-12);
+    }
+
+    #[test]
+    fn usage_serialization_omits_5m_1h_when_none() {
+        let u = crate::Usage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            cached_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
+            cache_read_input_tokens: None,
+        };
+        let v = serde_json::to_value(&u).unwrap();
+        assert!(v.get("cache_creation_5m_input_tokens").is_none());
+        assert!(v.get("cache_creation_1h_input_tokens").is_none());
     }
 }

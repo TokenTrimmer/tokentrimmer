@@ -238,6 +238,10 @@ pub struct PartialUsage {
     pub cache_read_tokens: Option<i32>,
     /// Raw provider-reported cache-write count. Same NULL semantics.
     pub cache_creation_tokens: Option<i32>,
+    /// Raw Anthropic 5-minute cache-write breakdown, when reported.
+    pub cache_creation_5m_tokens: Option<i32>,
+    /// Raw Anthropic 1-hour cache-write breakdown, when reported.
+    pub cache_creation_1h_tokens: Option<i32>,
 }
 
 /// Authoritative usage captured from the provider's terminal chunk.
@@ -249,6 +253,10 @@ struct AuthoritativeUsage {
     cache_read: Option<i32>,
     /// Raw cache-write Option.
     cache_creation: Option<i32>,
+    /// Raw 5-minute cache-write Option.
+    cache_creation_5m: Option<i32>,
+    /// Raw 1-hour cache-write Option.
+    cache_creation_1h: Option<i32>,
 }
 
 // ─── UsageTrackingStream ──────────────────────────────────────────────────────
@@ -364,6 +372,8 @@ impl UsageTrackingStream {
                 // Egress shape kept stable: cache_creation only when > 0, as
                 // before; the raw cache-read rides additively when reported.
                 cache_creation_input_tokens: (cache_creation > 0).then_some(cache_creation as u64),
+                cache_creation_5m_input_tokens: auth.cache_creation_5m.map(|v| v.max(0) as u64),
+                cache_creation_1h_input_tokens: auth.cache_creation_1h.map(|v| v.max(0) as u64),
                 cache_read_input_tokens: auth.cache_read.map(|v| v as u64),
             }),
             extra: Default::default(),
@@ -388,6 +398,8 @@ impl UsageTrackingStream {
             total_tokens: (auth.prompt + auth.completion) as u64,
             cached_tokens: auth.cache_read.unwrap_or(0) as u64,
             cache_creation_input_tokens: (cache_creation > 0).then_some(cache_creation as u64),
+            cache_creation_5m_input_tokens: auth.cache_creation_5m.map(|v| v.max(0) as u64),
+            cache_creation_1h_input_tokens: auth.cache_creation_1h.map(|v| v.max(0) as u64),
             cache_read_input_tokens: auth.cache_read.map(|v| v as u64),
         };
         Some((text, finish_reason, usage))
@@ -418,6 +430,8 @@ impl UsageTrackingStream {
                 cached_tokens: auth.cache_read.unwrap_or(0),
                 cache_read_tokens: auth.cache_read,
                 cache_creation_tokens: auth.cache_creation,
+                cache_creation_5m_tokens: auth.cache_creation_5m,
+                cache_creation_1h_tokens: auth.cache_creation_1h,
             }
         } else {
             // Fallback: estimate output tokens from accumulated text via
@@ -432,6 +446,8 @@ impl UsageTrackingStream {
                 cached_tokens: self.cached_tokens,
                 cache_read_tokens: None,
                 cache_creation_tokens: None,
+                cache_creation_5m_tokens: None,
+                cache_creation_1h_tokens: None,
             }
         }
     }
@@ -503,6 +519,12 @@ impl Stream for UsageTrackingStream {
                         }),
                     cache_creation: crate::routes::chat::opt_tokens_i32(
                         usage.cache_creation_input_tokens,
+                    ),
+                    cache_creation_5m: crate::routes::chat::opt_tokens_i32(
+                        usage.cache_creation_5m_input_tokens,
+                    ),
+                    cache_creation_1h: crate::routes::chat::opt_tokens_i32(
+                        usage.cache_creation_1h_input_tokens,
                     ),
                 });
                 // A standalone usage chunk (no choices) is the OpenAI-native
@@ -1890,6 +1912,8 @@ fn partial_to_usage(u: &PartialUsage) -> Usage {
         total_tokens: prompt + completion,
         cached_tokens: u.cached_tokens.max(0) as u64,
         cache_creation_input_tokens: (cache_creation > 0).then_some(cache_creation),
+        cache_creation_5m_input_tokens: u.cache_creation_5m_tokens.map(|v| v.max(0) as u64),
+        cache_creation_1h_input_tokens: u.cache_creation_1h_tokens.map(|v| v.max(0) as u64),
         // The cost math consumes only the folds above; the raw Option is not
         // threaded here (the request_logs row takes it from the snapshot).
         cache_read_input_tokens: None,
@@ -2240,6 +2264,8 @@ mod tests {
                     total_tokens: 15,
                     cached_tokens: 0,
                     cache_creation_input_tokens: None,
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: None,
                 }),
                 extra: Default::default(),
@@ -2295,6 +2321,8 @@ mod tests {
                 total_tokens: 9,
                 cached_tokens: 5,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         }
@@ -2466,6 +2494,8 @@ mod tests {
                 total_tokens: 3,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             })),
         ])
@@ -2516,6 +2546,8 @@ mod tests {
             total_tokens: 3,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let stream = futures::stream::iter(vec![
@@ -2560,6 +2592,8 @@ mod tests {
                 total_tokens: 3,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             }),
         ))])
@@ -2605,6 +2639,8 @@ mod tests {
                 total_tokens: 3,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             }),
         ))])
@@ -2756,6 +2792,8 @@ mod tests {
                     total_tokens: 15,
                     cached_tokens: 2,
                     cache_creation_input_tokens: None,
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: None,
                 }),
                 extra: Default::default(),
@@ -2848,6 +2886,8 @@ mod tests {
             cached_tokens: 0,
             cache_read_tokens: None,
             cache_creation_tokens: None,
+            cache_creation_5m_tokens: None,
+            cache_creation_1h_tokens: None,
         };
         let u = partial_to_usage(&usage);
 
@@ -2913,6 +2953,8 @@ mod tests {
                 total_tokens: 110,
                 cached_tokens: 20,
                 cache_creation_input_tokens: Some(30),
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             }),
             extra: Default::default(),
@@ -2945,6 +2987,8 @@ mod tests {
             cached_tokens: 0,
             cache_read_tokens: None,
             cache_creation_tokens: None,
+            cache_creation_5m_tokens: None,
+            cache_creation_1h_tokens: None,
         };
         let pricing = ModelPricing {
             input_per_million: 3.0,
@@ -2978,6 +3022,8 @@ mod tests {
             cached_tokens: 20,
             cache_read_tokens: Some(20),
             cache_creation_tokens: Some(30),
+            cache_creation_5m_tokens: None,
+            cache_creation_1h_tokens: None,
         };
         let pricing = ModelPricing {
             input_per_million: 1.0,

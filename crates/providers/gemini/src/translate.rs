@@ -843,6 +843,8 @@ pub fn translate_usage(u: GeminiUsageMetadata) -> Usage {
         cached_tokens: u.cached_content_token_count.unwrap_or(0),
         // Gemini never reports cache writes.
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         // Raw Option preserved for telemetry NULL-vs-0 semantics.
         cache_read_input_tokens: u.cached_content_token_count,
     }

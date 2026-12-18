@@ -11,7 +11,6 @@ use tt_shared::{
         RunBudgetSettlementBasis, RunBudgetState,
     },
     messages::EmbeddingInput,
-    pricing::CacheWriteTier,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, EmbeddingsRequest,
     EmbeddingsResponse, ModelInfo, ModelPricing, Provider, ProviderError, RequestContext, Usage,
 };
@@ -280,27 +279,7 @@ impl BudgetedProvider {
 }
 
 fn usage_cost(usage: &Usage, pricing: &ModelPricing, fee_multiplier: f64) -> f64 {
-    let cached = usage.cached_tokens.min(usage.prompt_tokens);
-    let cache_created = usage
-        .cache_creation_input_tokens
-        .unwrap_or(0)
-        .min(usage.prompt_tokens.saturating_sub(cached));
-    let fresh = usage
-        .prompt_tokens
-        .saturating_sub(cached)
-        .saturating_sub(cache_created);
-    let cached_rate = pricing
-        .cached_input_per_million
-        .unwrap_or(pricing.input_per_million);
-    let cache_write_rate = pricing
-        .cache_write_rate_per_million(CacheWriteTier::FiveMin)
-        .unwrap_or(pricing.input_per_million);
-    ((fresh as f64 * pricing.input_per_million)
-        + (cached as f64 * cached_rate)
-        + (cache_created as f64 * cache_write_rate)
-        + (usage.completion_tokens as f64 * pricing.output_per_million))
-        / 1_000_000.0
-        * fee_multiplier
+    pricing.cost_for_usage(usage) * fee_multiplier
 }
 
 struct StreamSettlementGuard {

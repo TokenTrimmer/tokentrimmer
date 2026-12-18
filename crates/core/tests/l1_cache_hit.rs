@@ -86,6 +86,8 @@ impl Provider for CountingProvider {
                 total_tokens: 150,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         })
@@ -326,6 +328,8 @@ async fn l1_legacy_entry_falls_back_to_synthetic_baseline() {
             total_tokens: 150,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         },
     };
@@ -533,6 +537,8 @@ impl Provider for CachedDiscountProvider {
                 // cache — only the remaining 50 are charged at the fresh rate.
                 cached_tokens: 50,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         })

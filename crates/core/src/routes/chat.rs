@@ -73,8 +73,9 @@ use response::*;
 pub(crate) use selection::apply_routing;
 
 pub(crate) use admission::{
-    apply_provider_override, cost_limit_from_header, enforce_cost_limit, estimate_cost_usd,
-    provider_override_from_header, route_override_from_header, timeout_ms_from_header,
+    apply_provider_override, canonicalize_tools_from_header, cost_limit_from_header,
+    enforce_cost_limit, estimate_cost_usd, provider_override_from_header,
+    route_override_from_header, timeout_ms_from_header,
 };
 use admission::{fallback_override_from_header, map_failover_error};
 
@@ -378,6 +379,13 @@ pub async fn handler(
     let forced_route = route_override_from_header(&headers);
     // Per-request upstream deadline (X-TokenTrimmer-Timeout-Ms).
     let request_timeout = timeout_ms_from_header(&headers).map(std::time::Duration::from_millis);
+    // Opt-in lossless tool-schema canonicalizer (X-TokenTrimmer-Canonicalize-Tools: 1|true).
+    // Applied before sandbox/prepare/cache-key/dispatch so both `/v1/chat/completions`
+    // and `/v1/messages` (which delegates here) emit deterministic upstream JSON and
+    // preserve trailing Anthropic `cache_control` breakpoints. Default OFF.
+    if canonicalize_tools_from_header(&headers) {
+        tt_shared::canonicalize_chat_request_tools(&mut req);
+    }
 
     // 2a. Sandbox short-circuit: `tt_test_*` keys return a deterministic
     //     synthetic response without contacting any real provider — for
@@ -1954,6 +1962,8 @@ mod cache_header_tests {
                     total_tokens: 9,
                     cached_tokens: 1,
                     cache_creation_input_tokens: None,
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: None,
                 },
             },
@@ -2302,6 +2312,8 @@ mod cache_eligibility_tests {
                 total_tokens: 15,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         }
@@ -2784,6 +2796,8 @@ mod cache_bust_tests {
             cached_tokens: 0,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
         }
     }
 
@@ -3248,6 +3262,8 @@ mod shape_cost_tests {
             cached_tokens: 0,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
         }
     }
 
@@ -3469,6 +3485,8 @@ mod shape_cost_tests {
                 total_tokens: 2,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         };
@@ -3505,6 +3523,8 @@ mod fee_tests {
             total_tokens: 1_000_000,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let p = flat_pricing();
@@ -3553,6 +3573,8 @@ mod fee_tests {
             total_tokens: 1_500,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let p = flex_pricing();
@@ -3587,6 +3609,8 @@ mod fee_tests {
             total_tokens: 1_500,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let p = flex_pricing();
@@ -3611,6 +3635,8 @@ mod fee_tests {
             total_tokens: 1_500,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let served = flex_pricing(); // $10/$30 std, $5/$15 flex
@@ -3698,6 +3724,8 @@ mod cache_write_rate_tests {
             total_tokens: 1_000_000,
             cached_tokens: 0,
             cache_creation_input_tokens: Some(1_000_000),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let usage_base = Usage {
@@ -3706,6 +3734,8 @@ mod cache_write_rate_tests {
             total_tokens: 1_000_000,
             cached_tokens: 0,
             cache_creation_input_tokens: None, // same tokens, no write bucket
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let cost_write = compute_cost(&usage_write, Some(&p), Some(&p), 1.0).cost_usd;
@@ -3731,6 +3761,8 @@ mod cache_write_rate_tests {
             total_tokens: 1_000_000,
             cached_tokens: 0,
             cache_creation_input_tokens: Some(1_000_000),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let cost = compute_cost(&usage, Some(&p), Some(&p), 1.0).cost_usd;
@@ -3751,6 +3783,8 @@ mod cache_write_rate_tests {
             total_tokens: 1_000_000,
             cached_tokens: 1_000_000,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let cost = compute_cost(&usage, Some(&p), Some(&p), 1.0).cost_usd;
@@ -3773,6 +3807,8 @@ mod cache_write_rate_tests {
             total_tokens: 1_000_000,
             cached_tokens: 300_000,
             cache_creation_input_tokens: Some(300_000),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let cost = compute_cost(&usage, Some(&p), Some(&p), 1.0).cost_usd;
@@ -3804,6 +3840,8 @@ mod cache_write_rate_tests {
             total_tokens: 1_100_000,
             cached_tokens: 300_000,
             cache_creation_input_tokens: Some(200_000),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let cost = compute_cost(&usage, Some(&p), Some(&p), 1.0).cost_usd;
@@ -3851,6 +3889,8 @@ mod cache_write_rate_tests {
             total_tokens: 1_000_000,
             cached_tokens: 0,
             cache_creation_input_tokens: Some(1_000_000),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let cost = compute_cost(&usage, Some(&p), Some(&p), 1.0).cost_usd;
@@ -3907,6 +3947,8 @@ mod provider_cache_attribution_tests {
             total_tokens: 1_000_000,
             cached_tokens: 500_000,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let bd = compute_cost(&usage, Some(&p), Some(&p), 1.0);
@@ -3957,6 +3999,8 @@ mod provider_cache_attribution_tests {
             total_tokens: 1_000_000,
             cached_tokens: 500_000,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let bd = compute_cost(&usage, Some(&served), Some(&requested), 1.0);
@@ -3994,6 +4038,8 @@ mod provider_cache_attribution_tests {
             total_tokens: 1_000_000,
             cached_tokens: 0,
             cache_creation_input_tokens: Some(1_000_000),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let bd = compute_cost(&usage, Some(&p), Some(&p), 1.0);
@@ -4016,6 +4062,8 @@ mod provider_cache_attribution_tests {
             total_tokens: 1_000_000,
             cached_tokens: 500_000,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let base = compute_cost(&usage, Some(&p), Some(&p), 1.0);
@@ -4393,6 +4441,8 @@ mod output_shaping_tests {
                 cached_tokens: 0,
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
             },
         }
     }
@@ -4638,6 +4688,8 @@ mod output_shaping_tests {
             cached_tokens: 0,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
         };
 
         let base = compute_cost_full(
@@ -5539,6 +5591,8 @@ mod l2_insert_embed_reuse_tests {
                 cached_tokens: 0,
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
             },
         }
     }

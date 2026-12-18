@@ -82,6 +82,17 @@ pub(crate) fn timeout_ms_from_header(headers: &HeaderMap) -> Option<u64> {
         .filter(|milliseconds| *milliseconds > 0 && *milliseconds <= MAX_TIMEOUT_MS)
 }
 
+/// Opt-in lossless deterministic tool-schema canonicalization controlled by
+/// `X-TokenTrimmer-Canonicalize-Tools: 1` (or case-insensitive `true`).
+/// Default OFF so requests are never mutated unless the caller explicitly opts in.
+pub(crate) fn canonicalize_tools_from_header(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-tokentrimmer-canonicalize-tools")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// Apply an exact provider pin and bind credentials for that provider.
 pub(crate) async fn apply_provider_override(
     state: &AppState,

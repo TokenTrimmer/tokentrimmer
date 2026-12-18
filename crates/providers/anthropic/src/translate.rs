@@ -317,6 +317,18 @@ pub enum AnthropicResponseBlock {
     },
 }
 
+/// Per-TTL prompt-cache write breakdown returned by Anthropic inside
+/// `usage.cache_creation`.
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct AnthropicCacheCreation {
+    /// Tokens written to the 5-minute ephemeral cache (~1.25× input).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_5m_input_tokens: Option<u64>,
+    /// Tokens written to the 1-hour ephemeral cache (~2.0× input).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_1h_input_tokens: Option<u64>,
+}
+
 /// Usage data returned by Anthropic.
 #[derive(Debug, Deserialize, Clone)]
 pub struct AnthropicUsage {
@@ -330,6 +342,10 @@ pub struct AnthropicUsage {
     /// Tokens read from the prompt cache.
     #[serde(default)]
     pub cache_read_input_tokens: Option<u64>,
+    /// Optional per-TTL cache-creation breakdown (`ephemeral_5m_input_tokens`,
+    /// `ephemeral_1h_input_tokens`).
+    #[serde(default)]
+    pub cache_creation: Option<AnthropicCacheCreation>,
 }
 
 // ---------------------------------------------------------------------------
@@ -971,7 +987,26 @@ pub fn translate_usage(u: AnthropicUsage) -> Usage {
     // `input_tokens` EXCLUSIVE of cache reads, so add them back — otherwise
     // compute_cost bills only the fresh tokens and drops the cache-read cost.
     let cached = u.cache_read_input_tokens.unwrap_or(0);
-    let created = u.cache_creation_input_tokens.unwrap_or(0);
+    let cache_creation_5m = u
+        .cache_creation
+        .as_ref()
+        .and_then(|c| c.ephemeral_5m_input_tokens);
+    let cache_creation_1h = u
+        .cache_creation
+        .as_ref()
+        .and_then(|c| c.ephemeral_1h_input_tokens);
+    let cache_creation_input_tokens = u.cache_creation_input_tokens.or_else(|| {
+        if cache_creation_5m.is_some() || cache_creation_1h.is_some() {
+            Some(
+                cache_creation_5m
+                    .unwrap_or(0)
+                    .saturating_add(cache_creation_1h.unwrap_or(0)),
+            )
+        } else {
+            None
+        }
+    });
+    let created = cache_creation_input_tokens.unwrap_or(0);
     // Full prompt = fresh input + cache reads + cache creation, so total_tokens
     // reflects the real prompt size and total == prompt + completion holds.
     let prompt_tokens = u.input_tokens + cached + created;
@@ -980,7 +1015,9 @@ pub fn translate_usage(u: AnthropicUsage) -> Usage {
         completion_tokens: u.output_tokens,
         total_tokens: prompt_tokens + u.output_tokens,
         cached_tokens: cached,
-        cache_creation_input_tokens: u.cache_creation_input_tokens,
+        cache_creation_input_tokens,
+        cache_creation_5m_input_tokens: cache_creation_5m,
+        cache_creation_1h_input_tokens: cache_creation_1h,
         // Raw cache-read count: preserve the provider's Option-ness so
         // telemetry can distinguish "reported zero" from "didn't report".
         cache_read_input_tokens: u.cache_read_input_tokens,
@@ -1355,6 +1392,7 @@ mod tests {
             output_tokens: 50,
             cache_creation_input_tokens: Some(20),
             cache_read_input_tokens: Some(80),
+            cache_creation: None,
         };
         let usage = translate_usage(u);
         // prompt_tokens is the FULL input: fresh + cache reads + cache creation
@@ -1364,8 +1402,79 @@ mod tests {
         assert_eq!(usage.total_tokens, 250);
         assert_eq!(usage.cached_tokens, 80);
         assert_eq!(usage.cache_creation_input_tokens, Some(20));
+        assert_eq!(usage.cache_creation_5m_input_tokens, None);
+        assert_eq!(usage.cache_creation_1h_input_tokens, None);
         // Raw cache-read count threads through unfolded (telemetry NULL-vs-0).
         assert_eq!(usage.cache_read_input_tokens, Some(80));
+    }
+
+    #[test]
+    fn usage_translation_parses_5m_1h_and_mixed_cache_creation_breakdown() {
+        // Mixed 5m + 1h from wire JSON.
+        let raw_mixed = r#"{
+            "id": "msg_mix",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 50,
+                "output_tokens": 25,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 1000,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 400,
+                    "ephemeral_1h_input_tokens": 600
+                }
+            }
+        }"#;
+        let resp = deserialize_response(raw_mixed).expect("mixed response parses");
+        assert_eq!(resp.usage.prompt_tokens, 1150);
+        assert_eq!(resp.usage.cached_tokens, 100);
+        assert_eq!(resp.usage.cache_creation_input_tokens, Some(1000));
+        assert_eq!(resp.usage.cache_creation_5m_input_tokens, Some(400));
+        assert_eq!(resp.usage.cache_creation_1h_input_tokens, Some(600));
+
+        // 1h-only.
+        let raw_1h = r#"{
+            "id": "msg_1h",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": 500,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 0,
+                    "ephemeral_1h_input_tokens": 500
+                }
+            }
+        }"#;
+        let resp_1h = deserialize_response(raw_1h).expect("1h response parses");
+        assert_eq!(resp_1h.usage.cache_creation_input_tokens, Some(500));
+        assert_eq!(resp_1h.usage.cache_creation_5m_input_tokens, Some(0));
+        assert_eq!(resp_1h.usage.cache_creation_1h_input_tokens, Some(500));
+
+        // 5m-only.
+        let raw_5m = r#"{
+            "id": "msg_5m",
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": 300,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 300,
+                    "ephemeral_1h_input_tokens": 0
+                }
+            }
+        }"#;
+        let resp_5m = deserialize_response(raw_5m).expect("5m response parses");
+        assert_eq!(resp_5m.usage.cache_creation_input_tokens, Some(300));
+        assert_eq!(resp_5m.usage.cache_creation_5m_input_tokens, Some(300));
+        assert_eq!(resp_5m.usage.cache_creation_1h_input_tokens, Some(0));
     }
 
     /// When Anthropic reports no cache fields at all, the raw Options stay
@@ -1377,11 +1486,14 @@ mod tests {
             output_tokens: 50,
             cache_creation_input_tokens: None,
             cache_read_input_tokens: None,
+            cache_creation: None,
         };
         let usage = translate_usage(u);
         assert_eq!(usage.cached_tokens, 0);
         assert_eq!(usage.cache_read_input_tokens, None);
         assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.cache_creation_5m_input_tokens, None);
+        assert_eq!(usage.cache_creation_1h_input_tokens, None);
     }
 
     /// Estimation goes through the shared tiktoken-based estimator, not a raw

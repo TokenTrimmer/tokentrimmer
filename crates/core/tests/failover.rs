@@ -115,6 +115,8 @@ impl Provider for MockProvider {
                 total_tokens: 15,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             }),
         })
@@ -376,6 +378,8 @@ async fn failover_logs_fallback_providers_cache_token_counts() {
             total_tokens: 15,
             cached_tokens: 8,
             cache_creation_input_tokens: Some(2),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: Some(8),
         }),
     }));

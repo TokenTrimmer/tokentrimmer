@@ -88,9 +88,14 @@ release-owner evidence.
 | `path` | `.` | Path to scope the cost diff to, relative to repo root. |
 | `base-ref` | PR base SHA, else `HEAD` | Base git ref to diff the working tree against. |
 | `fail-on-cost-increase` | `true` | Fail the check on a projected per-call cost increase. Set `false` to report only. |
+| `budget-file` | `''` | Optional path to `.tokentrimmer/budgets.toml` declaring per-glob `max_call_usd` ceilings and a global `max_pr_delta_usd` cap. |
 | `comment` | `true` | Post/update a sticky PR comment with the cost-diff report (pull requests only). |
 | `github-token` | `${{ github.token }}` | Token used to post the PR comment. |
-| `tt-version` | `117b8d69c01e5a56a6c548355ef9453f6cdfaeac` | Immutable 40-character TokenTrimmer commit SHA used to build `tt-cli`. Mutable branch/tag refs and `latest` are rejected. |
+| `tt-version` | `117b8d69c01e5a56a6c548355ef9453f6cdfaeac` | Immutable 40-character TokenTrimmer commit SHA used to build the CLI in source-build mode. Mutable branch/tag refs and `latest` are rejected. |
+| `cli-package` | `tt-cli` | Cargo package built in source-build mode (`tt-inspect-cli` for the fast, lightweight standalone `tt-inspect` binary, or `tt-cli` for legacy pins). |
+| `release-tag` | `''` | Optional GitHub Release tag (e.g. `inspect-v0.1.0`) serving prebuilt `tt-inspect` binaries for ~2s CI installs. Requires `release-sha256` to fail closed on archive verification. |
+| `release-sha256` | `''` | Required 64-character hex SHA-256 digest of the downloaded `tt-inspect` archive when `release-tag` is set. |
+| `include-findings` | `true` | Also run Inspect static-analysis rules (`--format markdown --no-color`) and append a collapsible findings summary to the sticky PR comment and job step summary without gating the cost-diff check. |
 | `upload-sarif` | `false` | Also run the Inspect static-analysis rules over `path` and upload the results as SARIF 2.1.0 to the Code Scanning / Security tab. Requires `permissions: security-events: write`. |
 | `sarif-fail-on` | `critical` | With `upload-sarif: true`, the minimum finding severity that fails the job (`low`\|`medium`\|`high`\|`critical`). SARIF is still produced/uploaded regardless. |
 
@@ -101,6 +106,29 @@ release-owner evidence.
 | `cost-gate` | `passed` or `failed` based on the projected per-call cost change. |
 | `base-ref` | The base git ref the working tree was diffed against. |
 | `findings-gate` | With `upload-sarif: true`, `passed`/`failed` based on whether any finding met `sarif-fail-on`. Empty when SARIF is disabled. |
+
+## Fast prebuilt binary (~2s)
+
+To skip compiling Rust in CI, pass a published `tt-inspect` release tag (for
+example `inspect-v0.1.0`) together with the exact 64-character SHA-256 digest
+for your runner's archive from that release's `SHA256SUMS.txt`. Verification is
+fail-closed: a missing or mismatched `release-sha256` aborts the step before
+extracting the archive.
+
+```yaml
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@117b8d69c01e5a56a6c548355ef9453f6cdfaeac
+        with:
+          path: .
+          release-tag: inspect-v0.1.0
+          release-sha256: <64-hex-sha256-from-SHA256SUMS.txt>
+          include-findings: true
+```
+
+Or install `tt-inspect` locally via [`scripts/install-inspect.sh`](../scripts/install-inspect.sh):
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/tokentrimmer/tokentrimmer/main/scripts/install-inspect.sh | bash
+```
 
 ## SARIF / Code Scanning (opt-in)
 

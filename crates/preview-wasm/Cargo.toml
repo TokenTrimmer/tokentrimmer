@@ -16,12 +16,14 @@ wasm-bindgen = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
-tt-tokenize = { workspace = true }
+tt-tokenize = { path = "../tokenize", default-features = false }
 
-# Build (see README): `wasm-pack build crates/preview-wasm --target web --release
-#   --out-dir ../tokentrimmer-web/public/playground --no-typescript`.
-# wasm-pack's bundled wasm-opt is older than the bulk-memory features rustc
-# emits, so skip it here and size-opt as a documented manual step:
-#   `wasm-opt -Oz --enable-bulk-memory --enable-sign-ext -o <out> <in>`.
+# Build:
+#   cargo build -p tt-preview-wasm --target wasm32-unknown-unknown --profile wasm-release
+#   wasm-bindgen --target web --out-dir crates/preview-wasm/pkg \
+#     target/wasm32-unknown-unknown/wasm-release/tt_preview_wasm.wasm
+#   wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
+#     -o crates/preview-wasm/pkg/tt_preview_wasm_bg.wasm \
+#     crates/preview-wasm/pkg/tt_preview_wasm_bg.wasm
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

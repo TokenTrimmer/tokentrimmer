@@ -3631,6 +3631,8 @@ mod tests {
             total_tokens: 150,
             cached_tokens: 80,
             cache_creation_input_tokens: Some(20),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: Some(80),
         };
         let member_response = ChatCompletionResponse {
@@ -3681,6 +3683,8 @@ mod tests {
             total_tokens: 260,
             cached_tokens: 0,
             cache_creation_input_tokens: Some(0),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: Some(0),
         };
         let body = panel_body_json(
