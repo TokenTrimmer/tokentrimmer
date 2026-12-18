@@ -50,6 +50,7 @@ jobs:
           ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
+          rustup target add "$TARGET"
           cargo build --release --locked --package tt-inspect-cli --bin tt-inspect --target "$TARGET"
           tar -C "target/${TARGET}/release" -czf "$ARCHIVE" tt-inspect
           if command -v sha256sum >/dev/null 2>&1; then
