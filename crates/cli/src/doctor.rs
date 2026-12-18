@@ -2,25 +2,47 @@
 //! prints the exact fix per failure:
 //!   1. base-URL reachability — DNS/parse + `GET /health` (liveness).
 //!   2. live-key validity — authenticated `GET /v1/capabilities`.
-//!   3. gateway-vs-CLI version — the /health `version` + `git_sha` vs this CLI.
-//!   4. MCP config health — whether an installed client's config points at the
-//!      gateway.
+//!   3. gateway-vs-CLI version — the `/health` `version` + `git_sha` vs this CLI.
+//!   4. MCP config health — whether installed clients (Claude Code, Cursor,
+//!      Claude Desktop, Codex CLI, VS Code, Windsurf) register `tokentrimmer`.
+//!   5. local `tt proxy` env sanity — whether `ANTHROPIC_BASE_URL` /
+//!      `OPENAI_BASE_URL` point at a local proxy and whether that port responds.
+//!   6. `tt-inspect` availability on `PATH`.
+//!   7. today's local `tt proxy` session prompt-cache health — surfaces
+//!      cache-thrashing warnings from `~/.tokentrimmer/sessions/YYYY-MM-DD.jsonl`.
 //!
-//! Non-zero exit if any check fails, so it drops into CI / a "is my setup
-//! right?" flow. Every §1.2-class failure (DNS NXDOMAIN, wrong base URL, dead
-//! key, stale CLI vs gateway) becomes a self-diagnosis instead of a ticket.
+//! Non-zero exit if any required check fails, so it drops into CI / a "is my
+//! setup right?" flow. Every §1.2-class failure (DNS NXDOMAIN, wrong base URL,
+//! dead key, stale CLI vs gateway) becomes a self-diagnosis instead of a ticket.
 //!
 //! All network is best-effort + short-timeout: doctor is a *diagnostic*, never
 //! a blocker. Unconfigured (no key) → the key-validity check is skipped with a
 //! clear "run `tt login`" hint, not a failure.
 
-use anyhow::Context;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::mcp_install::{config_path_for, McpClient};
+use anyhow::Context;
+use chrono::{NaiveDate, Utc};
+use serde::Deserialize;
+
+use crate::mcp_install::{config_path_for, is_tokentrimmer_configured, McpClient};
+use crate::proxy::session::{classify_provider_cache_status, normalize_provider_cache_status};
 use crate::ui;
 use crate::{capabilities, context};
 
-const HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
+const LOCAL_PROXY_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Per-file byte ceiling when scanning today's local `tt proxy` JSONL session
+/// log so unexpectedly huge logs never stall `tt doctor` or bloat memory.
+pub const MAX_SESSION_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+const TT_INSPECT_INSTALL_HINT: &str = "cargo install --locked tt-inspect-cli";
 
 /// The entry point for `tt doctor`.
 ///
@@ -141,8 +163,17 @@ pub async fn run() -> anyhow::Result<()> {
         }
     }
 
-    // ── 5. MCP config health ────────────────────────────────────────────────
+    // ── 5. MCP config health (Claude, Cursor, Codex, VS Code, Windsurf) ────
     check_mcp_config();
+
+    // ── 6. Local `tt proxy` environment sanity check ───────────────────────
+    check_proxy_env();
+
+    // ── 7. `tt-inspect` availability on PATH ───────────────────────────────
+    check_tt_inspect();
+
+    // ── 8. Today's local `tt proxy` session prompt-cache health ────────────
+    check_today_session_cache_health();
 
     println!();
     if failures == 0 {
@@ -159,7 +190,6 @@ pub async fn run() -> anyhow::Result<()> {
 /// Resolve a host to its IPv4/AAAA records (best-effort; uses the std resolver
 /// via `to_socket_addrs`).
 fn resolve_host(host: &str) -> anyhow::Result<Vec<String>> {
-    use std::net::ToSocketAddrs;
     // to_socket_addrs needs a host:port; use a dummy port (we only want IPs).
     let addrs = (host, 443u16)
         .to_socket_addrs()
@@ -167,7 +197,7 @@ fn resolve_host(host: &str) -> anyhow::Result<Vec<String>> {
     Ok(addrs.map(|a| a.ip().to_string()).collect())
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct HealthBody {
     status: String,
     version: String,
@@ -189,69 +219,741 @@ async fn probe_health(url: &str) -> anyhow::Result<(String, String, String)> {
     Ok((body.status, body.version, body.git_sha))
 }
 
-/// Check whether any installed MCP client config points at the gateway
-/// (best-effort; not a failure if none installed).
-fn check_mcp_config() {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let appdata = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
-    let os = std::env::consts::OS;
-    let clients = [
+// ── 5. Extended MCP client detection ────────────────────────────────────────
+
+/// Configuration status of one MCP client detected by `tt doctor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpClientStatus {
+    /// Config file exists and registers `tokentrimmer`.
+    Configured,
+    /// Config file exists, but `tokentrimmer` is absent (or file is unparseable).
+    MissingServer,
+    /// Config file does not exist at the resolved path.
+    FileNotFound,
+}
+
+/// Result of inspecting one MCP client's config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpClientReport {
+    pub client: McpClient,
+    pub path: PathBuf,
+    pub status: McpClientStatus,
+}
+
+/// Pure/offline helper: inspect all supported MCP clients (Claude Code,
+/// Cursor, Claude Desktop, Codex CLI, VS Code, Windsurf) under `home` / `cwd`.
+#[must_use]
+pub fn inspect_mcp_clients(
+    os: &str,
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+    cwd: &Path,
+) -> Vec<McpClientReport> {
+    const CLIENTS: &[McpClient] = &[
         McpClient::ClaudeCode,
         McpClient::Cursor,
         McpClient::ClaudeDesktop,
+        McpClient::Codex,
+        McpClient::VsCode,
+        McpClient::Windsurf,
     ];
-    let mut any = false;
-    for c in clients {
-        let home_ref: &std::path::Path =
-            home.as_deref().unwrap_or_else(|| std::path::Path::new(""));
-        if let Some(path) = config_path_for(c, os, home_ref, appdata.as_deref()) {
-            any = true;
-            if path.exists() {
-                let configured = if let Ok(bytes) = std::fs::read(&path) {
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        val.get("mcpServers")
-                            .and_then(|s| s.get("tokentrimmer"))
-                            .is_some()
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
 
-                if configured {
-                    ui::ok(&format!(
-                        "mcp:     {} configured with tokentrimmer ({})",
-                        c.display_name(),
-                        path.display()
-                    ));
-                } else {
-                    ui::note(&format!(
-                        "mcp:     {} config found at {} but tokentrimmer server missing — run `tt mcp install --client {}`",
-                        c.display_name(),
-                        path.display(),
-                        match c {
-                            McpClient::ClaudeCode => "claude-code",
-                            McpClient::Cursor => "cursor",
-                            McpClient::ClaudeDesktop => "claude-desktop",
-                        }
-                    ));
+    let mut reports = Vec::with_capacity(CLIENTS.len());
+    for &client in CLIENTS {
+        let resolved = match client {
+            McpClient::VsCode => Some(cwd.join(".vscode").join("mcp.json")),
+            _ => home.and_then(|h| config_path_for(client, os, h, appdata)),
+        };
+        let Some(path) = resolved else {
+            continue;
+        };
+        let status = if path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(contents) if is_tokentrimmer_configured(client, &contents) => {
+                    McpClientStatus::Configured
                 }
-            } else {
-                ui::note(&format!(
-                    "mcp:     {} config not found at {} — run `tt mcp install --client {}`",
-                    c.display_name(),
-                    path.display(),
-                    match c {
-                        McpClient::ClaudeCode => "claude-code",
-                        McpClient::Cursor => "cursor",
-                        McpClient::ClaudeDesktop => "claude-desktop",
-                    }
-                ));
+                _ => McpClientStatus::MissingServer,
+            }
+        } else {
+            McpClientStatus::FileNotFound
+        };
+        reports.push(McpClientReport {
+            client,
+            path,
+            status,
+        });
+    }
+    reports
+}
+
+/// Check whether any installed MCP client config points at TokenTrimmer
+/// (best-effort; not a failure if none installed).
+fn check_mcp_config() {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let reports = inspect_mcp_clients(
+        std::env::consts::OS,
+        home.as_deref(),
+        appdata.as_deref(),
+        &cwd,
+    );
+    if reports.is_empty() {
+        ui::note("mcp:     no MCP client config path resolvable (HOME unset?) — skipped");
+        return;
+    }
+    for r in reports {
+        match r.status {
+            McpClientStatus::Configured => ui::ok(&format!(
+                "mcp:     {} configured with tokentrimmer ({})",
+                r.client.display_name(),
+                r.path.display()
+            )),
+            McpClientStatus::MissingServer => ui::note(&format!(
+                "mcp:     {} config found at {} but tokentrimmer server missing — run `tt mcp install --client {}`",
+                r.client.display_name(),
+                r.path.display(),
+                r.client.cli_slug()
+            )),
+            McpClientStatus::FileNotFound => ui::note(&format!(
+                "mcp:     {} config not found at {} — run `tt mcp install --client {}`",
+                r.client.display_name(),
+                r.path.display(),
+                r.client.cli_slug()
+            )),
+        }
+    }
+}
+
+// ── 6. Local `tt proxy` environment sanity check ────────────────────────────
+
+/// A loopback `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` targeting a local proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalProxyTarget {
+    pub env_var: &'static str,
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+}
+
+/// Reachability assessment for one local proxy env var.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyEnvEntry {
+    pub target: LocalProxyTarget,
+    pub reachable: bool,
+}
+
+/// Parse `raw` as a local loopback HTTP(S) proxy URL (e.g.
+/// `http://127.0.0.1:31415` or `http://localhost:31415/v1`). Returns `None`
+/// for empty, non-HTTP(S), malformed, or remote (non-loopback) URLs.
+#[must_use]
+pub fn parse_local_proxy_url(env_var: &'static str, raw: &str) -> Option<LocalProxyTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let address_literal = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || address_literal
+            .parse::<IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback());
+    if !is_loopback {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some(LocalProxyTarget {
+        env_var,
+        url: trimmed.to_owned(),
+        host: address_literal.to_owned(),
+        port,
+    })
+}
+
+/// Pure/mockable proxy environment check: inspects `ANTHROPIC_BASE_URL` and
+/// `OPENAI_BASE_URL` and evaluates reachability via `probe_reachable(host, port)`.
+pub fn inspect_proxy_env<F>(
+    anthropic_base_url: Option<&str>,
+    openai_base_url: Option<&str>,
+    mut probe_reachable: F,
+) -> Vec<ProxyEnvEntry>
+where
+    F: FnMut(&str, u16) -> bool,
+{
+    let mut entries = Vec::new();
+    for (env_var, raw) in [
+        ("ANTHROPIC_BASE_URL", anthropic_base_url),
+        ("OPENAI_BASE_URL", openai_base_url),
+    ] {
+        if let Some(target) = raw.and_then(|v| parse_local_proxy_url(env_var, v)) {
+            let reachable = probe_reachable(&target.host, target.port);
+            entries.push(ProxyEnvEntry { target, reachable });
+        }
+    }
+    entries
+}
+
+/// Format the human-facing diagnostic message for one local proxy env entry.
+#[must_use]
+pub fn format_proxy_env_entry(entry: &ProxyEnvEntry) -> String {
+    let env_var = entry.target.env_var;
+    let url = &entry.target.url;
+    let port = entry.target.port;
+    if entry.reachable {
+        format!("proxy:   {env_var}={url} → local tt proxy routing active (port {port} reachable)")
+    } else {
+        format!(
+            "proxy:   {env_var}={url} points at local tt proxy, but port {port} is unreachable — start `tt proxy --port {port}`"
+        )
+    }
+}
+
+fn probe_loopback_port(host: &str, port: u16) -> bool {
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, LOCAL_PROXY_PROBE_TIMEOUT).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_proxy_env() {
+    let anthropic = std::env::var("ANTHROPIC_BASE_URL").ok();
+    let openai = std::env::var("OPENAI_BASE_URL").ok();
+    let entries = inspect_proxy_env(anthropic.as_deref(), openai.as_deref(), probe_loopback_port);
+    if entries.is_empty() {
+        ui::note(
+            "proxy:   ANTHROPIC_BASE_URL / OPENAI_BASE_URL not pointed at local tt proxy \
+             (set e.g. OPENAI_BASE_URL=http://127.0.0.1:31415/v1 to route through `tt proxy`)",
+        );
+        return;
+    }
+    for entry in entries {
+        let msg = format_proxy_env_entry(&entry);
+        if entry.reachable {
+            ui::ok(&msg);
+        } else {
+            ui::warn(&msg);
+        }
+    }
+}
+
+// ── 7. `tt-inspect` availability on PATH ────────────────────────────────────
+
+/// Locate an executable named `binary` in the given `PATH` value (pure/offline).
+#[must_use]
+pub fn find_binary_in_path(binary: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{binary}.exe"));
+            if is_executable_file(&exe) {
+                return Some(exe);
             }
         }
     }
-    if !any {
-        ui::note("mcp:     no MCP client config path resolvable (HOME unset?) — skipped");
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn check_tt_inspect() {
+    match find_binary_in_path("tt-inspect", std::env::var_os("PATH").as_deref()) {
+        Some(path) => {
+            ui::ok(&format!(
+                "inspect: tt-inspect available ({})",
+                path.display()
+            ));
+        }
+        None => {
+            ui::note(&format!(
+                "inspect: tt-inspect not found on PATH — install via `{TT_INSPECT_INSTALL_HINT}`"
+            ));
+        }
+    }
+}
+
+// ── 8. Today's local `tt proxy` session prompt-cache health ─────────────────
+
+#[derive(Debug, Default, Deserialize)]
+struct SessionLogRecord {
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    provider_cache_read_tokens: Option<u64>,
+    #[serde(default)]
+    provider_cache_write_tokens: Option<u64>,
+    #[serde(default)]
+    provider_cache_status: Option<String>,
+    #[serde(default)]
+    provider_cache_saved_usd: Option<f64>,
+}
+
+/// Bounded summary of today's local `tt proxy` JSONL session log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TodaySessionCacheHealth {
+    pub path: PathBuf,
+    pub log_found: bool,
+    pub requests: u64,
+    pub spend_usd: f64,
+    pub provider_cache_read_tokens: u64,
+    pub provider_cache_write_tokens: u64,
+    pub provider_cache_saved_usd: f64,
+    pub provider_cache_hit_events: u64,
+    pub provider_cache_write_events: u64,
+    pub provider_cache_thrash_events: u64,
+    pub malformed_lines_skipped: u64,
+    pub truncated: bool,
+}
+
+impl TodaySessionCacheHealth {
+    /// Ratio of provider prompt-cache read tokens to total prompt-cache tokens
+    /// (`read / (read + write)`), or `None` when no cache activity was logged.
+    #[must_use]
+    pub fn hit_ratio(&self) -> Option<f64> {
+        let total = self
+            .provider_cache_read_tokens
+            .saturating_add(self.provider_cache_write_tokens);
+        if total == 0 {
+            None
+        } else {
+            Some(self.provider_cache_read_tokens as f64 / total as f64)
+        }
+    }
+}
+
+/// Synthesized local session prompt-cache diagnosis for `tt doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCacheDiagnosis {
+    NoLog(String),
+    Healthy(String),
+    Thrashing(String),
+}
+
+fn finite_nonneg(v: f64) -> Option<f64> {
+    (v.is_finite() && v >= 0.0).then_some(if v == 0.0 { 0.0 } else { v })
+}
+
+/// Pure/offline bounded parser for `{sessions_dir}/{YYYY-MM-DD}.jsonl`.
+#[must_use]
+pub fn read_session_cache_health(
+    sessions_dir: &Path,
+    today_utc: NaiveDate,
+    max_file_bytes: u64,
+) -> TodaySessionCacheHealth {
+    let date_str = today_utc.format("%Y-%m-%d").to_string();
+    let path = sessions_dir.join(format!("{date_str}.jsonl"));
+
+    let mut health = TodaySessionCacheHealth {
+        path: path.clone(),
+        log_found: false,
+        requests: 0,
+        spend_usd: 0.0,
+        provider_cache_read_tokens: 0,
+        provider_cache_write_tokens: 0,
+        provider_cache_saved_usd: 0.0,
+        provider_cache_hit_events: 0,
+        provider_cache_write_events: 0,
+        provider_cache_thrash_events: 0,
+        malformed_lines_skipped: 0,
+        truncated: false,
+    };
+
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return health,
+        Err(_) => return health,
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return health;
+    }
+    health.log_found = true;
+
+    let mut reader = BufReader::new(file.take(max_file_bytes.saturating_add(1)));
+    let mut bytes_read: u64 = 0;
+    let mut raw_line: Vec<u8> = Vec::new();
+    loop {
+        raw_line.clear();
+        let n = match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(n) => n as u64,
+            Err(_) => {
+                health.malformed_lines_skipped += 1;
+                break;
+            }
+        };
+        if bytes_read.saturating_add(n) > max_file_bytes {
+            health.truncated = true;
+            break;
+        }
+        bytes_read += n;
+
+        let Ok(line) = std::str::from_utf8(&raw_line) else {
+            health.malformed_lines_skipped += 1;
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<SessionLogRecord>(trimmed) else {
+            health.malformed_lines_skipped += 1;
+            continue;
+        };
+
+        health.requests += 1;
+        if let Some(cost) = rec.cost_usd.and_then(finite_nonneg) {
+            health.spend_usd += cost;
+        }
+
+        let read_tokens = rec.provider_cache_read_tokens.unwrap_or(0);
+        let write_tokens = rec.provider_cache_write_tokens.unwrap_or(0);
+        health.provider_cache_read_tokens = health
+            .provider_cache_read_tokens
+            .saturating_add(read_tokens);
+        health.provider_cache_write_tokens = health
+            .provider_cache_write_tokens
+            .saturating_add(write_tokens);
+
+        if let Some(saved) = rec.provider_cache_saved_usd.and_then(finite_nonneg) {
+            health.provider_cache_saved_usd += saved;
+        }
+
+        if let Some(status) = rec
+            .provider_cache_status
+            .as_deref()
+            .and_then(normalize_provider_cache_status)
+            .or_else(|| classify_provider_cache_status(read_tokens, write_tokens))
+        {
+            match status {
+                "hit" | "hit-and-write" => health.provider_cache_hit_events += 1,
+                "write" => health.provider_cache_write_events += 1,
+                "thrash" => health.provider_cache_thrash_events += 1,
+                _ => {}
+            }
+        }
+    }
+
+    health
+}
+
+/// Produce the user-facing diagnosis line for today's local `tt proxy` log.
+#[must_use]
+pub fn diagnose_session_cache_health(health: &TodaySessionCacheHealth) -> SessionCacheDiagnosis {
+    if !health.log_found || health.requests == 0 {
+        return SessionCacheDiagnosis::NoLog(format!(
+            "session: no local `tt proxy` activity logged today ({})",
+            health.path.display()
+        ));
+    }
+
+    if health.provider_cache_thrash_events > 0 {
+        let ratio_str = health
+            .hit_ratio()
+            .map(|r| format!("{:.0}%", r * 100.0))
+            .unwrap_or_else(|| "n/a".to_string());
+        return SessionCacheDiagnosis::Thrashing(format!(
+            "session: {} prompt-cache thrash event(s) today (hit ratio {ratio_str}, {} req, ${:.4} spend) — run `tt-inspect . --fix-dry-run` or `tt mcp` `inspect_prompt_cache`",
+            health.provider_cache_thrash_events, health.requests, health.spend_usd
+        ));
+    }
+
+    if let Some(ratio) = health.hit_ratio() {
+        SessionCacheDiagnosis::Healthy(format!(
+            "session: {} req today (${:.4} spend, prompt-cache hit ratio {:.0}%, saved ${:.4})",
+            health.requests,
+            health.spend_usd,
+            ratio * 100.0,
+            health.provider_cache_saved_usd
+        ))
+    } else {
+        SessionCacheDiagnosis::Healthy(format!(
+            "session: {} req today (${:.4} spend, no provider cache activity yet)",
+            health.requests, health.spend_usd
+        ))
+    }
+}
+
+fn check_today_session_cache_health() {
+    let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+    else {
+        return;
+    };
+    let sessions_dir = home.join(".tokentrimmer").join("sessions");
+    let health = read_session_cache_health(
+        &sessions_dir,
+        Utc::now().date_naive(),
+        MAX_SESSION_LOG_BYTES,
+    );
+    match diagnose_session_cache_health(&health) {
+        SessionCacheDiagnosis::NoLog(msg) => ui::note(&msg),
+        SessionCacheDiagnosis::Healthy(msg) => ui::ok(&msg),
+        SessionCacheDiagnosis::Thrashing(msg) => ui::warn(&msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_mcp_detection_recognizes_codex_vscode_and_windsurf() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+
+        // Codex CLI (~/.codex/config.toml) configured with [mcp_servers.tokentrimmer].
+        let codex_path = home.path().join(".codex").join("config.toml");
+        std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_path,
+            "[mcp_servers.tokentrimmer]\ncommand = \"tt\"\nargs = [\"mcp\"]\n",
+        )
+        .unwrap();
+
+        // VS Code (.vscode/mcp.json) configured with servers.tokentrimmer.
+        let vscode_path = workspace.path().join(".vscode").join("mcp.json");
+        std::fs::create_dir_all(vscode_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &vscode_path,
+            r#"{"servers":{"tokentrimmer":{"type":"stdio","command":"tt","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+
+        // Windsurf (~/.codeium/windsurf/mcp_config.json) present, but missing tokentrimmer.
+        let windsurf_path = home
+            .path()
+            .join(".codeium")
+            .join("windsurf")
+            .join("mcp_config.json");
+        std::fs::create_dir_all(windsurf_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &windsurf_path,
+            r#"{"mcpServers":{"other":{"command":"other"}}}"#,
+        )
+        .unwrap();
+
+        let reports = inspect_mcp_clients("macos", Some(home.path()), None, workspace.path());
+        let status_for = |client: McpClient| {
+            reports
+                .iter()
+                .find(|r| r.client == client)
+                .unwrap_or_else(|| panic!("missing report for {client:?}"))
+                .status
+        };
+
+        assert_eq!(status_for(McpClient::Codex), McpClientStatus::Configured);
+        assert_eq!(status_for(McpClient::VsCode), McpClientStatus::Configured);
+        assert_eq!(
+            status_for(McpClient::Windsurf),
+            McpClientStatus::MissingServer
+        );
+        assert_eq!(
+            status_for(McpClient::ClaudeCode),
+            McpClientStatus::FileNotFound
+        );
+
+        // Now add tokentrimmer to Windsurf and verify detection flips to Configured.
+        std::fs::write(
+            &windsurf_path,
+            r#"{"mcpServers":{"tokentrimmer":{"command":"tt","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let reports2 = inspect_mcp_clients("macos", Some(home.path()), None, workspace.path());
+        assert_eq!(
+            reports2
+                .iter()
+                .find(|r| r.client == McpClient::Windsurf)
+                .unwrap()
+                .status,
+            McpClientStatus::Configured
+        );
+    }
+
+    #[test]
+    fn proxy_env_check_detects_loopback_urls_and_reports_reachability() {
+        // Remote or unset env vars are ignored.
+        assert!(inspect_proxy_env(
+            Some("https://api.anthropic.com"),
+            Some("https://api.openai.com/v1"),
+            |_, _| panic!("remote URLs must not be probed"),
+        )
+        .is_empty());
+        assert!(inspect_proxy_env(None, Some("not-a-url"), |_, _| false).is_empty());
+
+        // Loopback URLs trigger pure, mockable reachability evaluation.
+        let mut probed = Vec::new();
+        let entries = inspect_proxy_env(
+            Some("http://127.0.0.1:31415"),
+            Some("http://localhost:31415/v1"),
+            |host, port| {
+                probed.push((host.to_string(), port));
+                host == "127.0.0.1"
+            },
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            probed,
+            vec![
+                ("127.0.0.1".to_string(), 31415),
+                ("localhost".to_string(), 31415)
+            ]
+        );
+        assert_eq!(entries[0].target.env_var, "ANTHROPIC_BASE_URL");
+        assert!(entries[0].reachable);
+        let ok_msg = format_proxy_env_entry(&entries[0]);
+        assert!(
+            ok_msg.contains("local tt proxy routing active"),
+            "msg = {ok_msg}"
+        );
+        assert!(ok_msg.contains("port 31415 reachable"), "msg = {ok_msg}");
+
+        assert_eq!(entries[1].target.env_var, "OPENAI_BASE_URL");
+        assert!(!entries[1].reachable);
+        let warn_msg = format_proxy_env_entry(&entries[1]);
+        assert!(warn_msg.contains("unreachable"), "msg = {warn_msg}");
+        assert!(
+            warn_msg.contains("tt proxy --port 31415"),
+            "msg = {warn_msg}"
+        );
+
+        // IPv6 loopback is also recognized.
+        let v6 = parse_local_proxy_url("OPENAI_BASE_URL", "http://[::1]:31415/v1")
+            .expect("IPv6 loopback must parse");
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 31415);
+    }
+
+    #[test]
+    fn tt_inspect_path_lookup_finds_executable_and_handles_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("tt-inspect");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Non-executable file should not match.
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                find_binary_in_path("tt-inspect", Some(dir.path().as_os_str())),
+                None
+            );
+            // Executable bit set → detected.
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            find_binary_in_path("tt-inspect", Some(dir.path().as_os_str())),
+            Some(bin)
+        );
+        assert_eq!(find_binary_in_path("tt-inspect", None), None);
+    }
+
+    #[test]
+    fn today_session_cache_health_warns_on_thrash_and_reports_healthy_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+        // 1. Missing session file → NoLog.
+        let empty = read_session_cache_health(dir.path(), today, MAX_SESSION_LOG_BYTES);
+        assert!(!empty.log_found);
+        assert!(matches!(
+            diagnose_session_cache_health(&empty),
+            SessionCacheDiagnosis::NoLog(_)
+        ));
+
+        // 2. Thrash events in today's JSONL (plus a malformed line skipped safely) → Thrashing warning.
+        let log_path = dir.path().join("2026-12-18.jsonl");
+        let lines = [
+            r#"{"cost_usd":0.05,"provider_cache_read_tokens":2000,"provider_cache_write_tokens":0,"provider_cache_status":"hit","provider_cache_saved_usd":0.0054}"#,
+            r#"{"cost_usd":0.12,"provider_cache_read_tokens":500,"provider_cache_write_tokens":4500,"provider_cache_status":"thrash","provider_cache_saved_usd":0.0010}"#,
+            r#"{"cost_usd":0.10,"provider_cache_read_tokens":500,"provider_cache_write_tokens":2500}"#, // inferred thrash (read < write)
+            "not valid json line",
+        ];
+        std::fs::write(&log_path, lines.join("\n") + "\n").unwrap();
+
+        let thrash = read_session_cache_health(dir.path(), today, MAX_SESSION_LOG_BYTES);
+        assert!(thrash.log_found);
+        assert_eq!(thrash.requests, 3);
+        assert_eq!(thrash.malformed_lines_skipped, 1);
+        assert_eq!(thrash.provider_cache_hit_events, 1);
+        assert_eq!(thrash.provider_cache_thrash_events, 2);
+        assert_eq!(thrash.provider_cache_read_tokens, 3_000);
+        assert_eq!(thrash.provider_cache_write_tokens, 7_000);
+        assert!((thrash.hit_ratio().unwrap() - 0.30).abs() < 1e-12);
+        assert!(!thrash.truncated);
+
+        match diagnose_session_cache_health(&thrash) {
+            SessionCacheDiagnosis::Thrashing(msg) => {
+                assert!(
+                    msg.contains("2 prompt-cache thrash event(s)"),
+                    "msg = {msg}"
+                );
+                assert!(msg.contains("hit ratio 30%"), "msg = {msg}");
+                assert!(msg.contains("tt-inspect . --fix-dry-run"), "msg = {msg}");
+                assert!(msg.contains("inspect_prompt_cache"), "msg = {msg}");
+            }
+            other => panic!("expected Thrashing diagnosis, got {other:?}"),
+        }
+
+        // 3. Bounded read truncates cleanly when max_file_bytes is exceeded.
+        let cap_after_first_line = (lines[0].len() + 1) as u64;
+        let truncated = read_session_cache_health(dir.path(), today, cap_after_first_line);
+        assert!(truncated.truncated);
+        assert_eq!(truncated.requests, 1);
+
+        // 4. Healthy cache session without thrash → Healthy ok line.
+        std::fs::write(
+            &log_path,
+            concat!(
+                "{\"cost_usd\":0.02,\"provider_cache_read_tokens\":9000,\"provider_cache_write_tokens\":1000,\"provider_cache_status\":\"hit-and-write\",\"provider_cache_saved_usd\":0.0243}\n"
+            ),
+        )
+        .unwrap();
+        let healthy = read_session_cache_health(dir.path(), today, MAX_SESSION_LOG_BYTES);
+        assert_eq!(healthy.provider_cache_thrash_events, 0);
+        match diagnose_session_cache_health(&healthy) {
+            SessionCacheDiagnosis::Healthy(msg) => {
+                assert!(msg.contains("1 req today"), "msg = {msg}");
+                assert!(msg.contains("hit ratio 90%"), "msg = {msg}");
+                assert!(msg.contains("saved $0.0243"), "msg = {msg}");
+            }
+            other => panic!("expected Healthy diagnosis, got {other:?}"),
+        }
     }
 }

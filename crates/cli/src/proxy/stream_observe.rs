@@ -409,7 +409,40 @@ fn apply_sse_json(obs: &mut ObservedUsage, event_name: Option<&str>, json: &Valu
         return;
     }
 
-    // 4. OpenAI native SSE chunk (top-level `model` and optional `usage`)
+    // 4. OpenAI Responses API `response.created` / `response.in_progress`
+    if matches!(
+        event_name,
+        Some("response.created" | "response.in_progress")
+    ) || matches!(json_type, Some("response.created" | "response.in_progress"))
+    {
+        if let Some(resp) = json.get("response").filter(|v| v.is_object()) {
+            if let Some(model) = opt_non_empty_str(resp, "model") {
+                obs.model = Some(model);
+            }
+        }
+        return;
+    }
+
+    // 5. OpenAI Responses API `response.completed` / `response.incomplete`
+    if matches!(
+        event_name,
+        Some("response.completed" | "response.incomplete")
+    ) || matches!(
+        json_type,
+        Some("response.completed" | "response.incomplete")
+    ) {
+        if let Some(resp) = json.get("response").filter(|v| v.is_object()) {
+            if let Some(model) = opt_non_empty_str(resp, "model") {
+                obs.model = Some(model);
+            }
+            if let Some(usage) = resp.get("usage").filter(|u| u.is_object()) {
+                apply_openai_responses_usage(obs, usage);
+            }
+        }
+        return;
+    }
+
+    // 6. OpenAI Chat Completions native SSE chunk (top-level `model` and optional `usage`)
     if let Some(model) = opt_non_empty_str(json, "model") {
         obs.model = Some(model);
     }
@@ -534,6 +567,45 @@ fn apply_openai_usage(obs: &mut ObservedUsage, usage: &Value) {
     }
 }
 
+/// Apply OpenAI Responses API usage (`input_tokens`, `output_tokens`,
+/// `input_tokens_details.cached_tokens`).
+///
+/// Just like OpenAI Chat Completions `prompt_tokens`, OpenAI Responses API
+/// `input_tokens` is **inclusive** of `input_tokens_details.cached_tokens`
+/// (unlike Anthropic, whose `input_tokens` excludes cache read/write tokens).
+fn apply_openai_responses_usage(obs: &mut ObservedUsage, usage: &Value) {
+    if let Some(v) = opt_u64(usage, "input_tokens") {
+        obs.input_tokens = Some(v);
+        obs.input_excludes_cache = false;
+    }
+    if let Some(v) = opt_u64(usage, "output_tokens") {
+        obs.output_tokens = Some(v);
+    }
+    if let Some(details) = usage.get("input_tokens_details").filter(|v| v.is_object()) {
+        if let Some(v) = opt_u64(details, "cached_tokens") {
+            obs.cache_read_tokens = Some(v);
+        }
+    }
+}
+
+/// Distinguish OpenAI Responses API non-streaming usage from Anthropic usage.
+///
+/// Both APIs name their fields `input_tokens` and `output_tokens`, but
+/// Anthropic's `input_tokens` is *exclusive* of cache read/write tokens while
+/// OpenAI Responses' `input_tokens` is *inclusive* of
+/// `input_tokens_details.cached_tokens`.
+fn is_openai_responses_usage(json: &Value, usage: &Value, provider_hint: &str) -> bool {
+    let has_anthropic_cache_fields = usage.get("cache_read_input_tokens").is_some()
+        || usage.get("cache_creation_input_tokens").is_some()
+        || usage.get("cache_creation").is_some();
+    if has_anthropic_cache_fields {
+        return false;
+    }
+    usage.get("input_tokens_details").is_some()
+        || json.get("object").and_then(Value::as_str) == Some("response")
+        || (provider_hint.eq_ignore_ascii_case("openai") && usage.get("input_tokens").is_some())
+}
+
 /// Passive bounded JSON capture for non-streaming responses lacking gateway
 /// cost headers (e.g. `--mode bypass`).
 #[derive(Default)]
@@ -555,7 +627,7 @@ impl JsonBodyCapture {
         self.buf.extend_from_slice(chunk);
     }
 
-    fn finish(self) -> ObservedUsage {
+    fn finish(self, provider_hint: &str) -> ObservedUsage {
         if self.overflowed || self.buf.is_empty() {
             return ObservedUsage::default();
         }
@@ -569,6 +641,8 @@ impl JsonBodyCapture {
         if let Some(usage) = json.get("usage").filter(|v| v.is_object()) {
             if usage.get("prompt_tokens").is_some() {
                 apply_openai_usage(&mut obs, usage);
+            } else if is_openai_responses_usage(&json, usage, provider_hint) {
+                apply_openai_responses_usage(&mut obs, usage);
             } else {
                 apply_anthropic_usage(&mut obs, usage);
             }
@@ -598,7 +672,7 @@ impl StreamObserver {
     fn finish(self) {
         let obs = match self.capture {
             CaptureMode::Sse(parser) => parser.finish(),
-            CaptureMode::Json(capture) => capture.finish(),
+            CaptureMode::Json(capture) => capture.finish(self.ctx.provider_hint),
         };
         record_observed_response(self.ctx, obs);
     }
@@ -1113,6 +1187,189 @@ mod tests {
             log_contents.contains("\"output_tokens\":75"),
             "log = {log_contents}"
         );
+    }
+
+    #[tokio::test]
+    async fn openai_responses_sse_forwards_bytes_and_prices_inclusive_cached_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+
+        let full_sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
+            "event: response.in_progress\n",
+            "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5.4\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello codex\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":8000,\"input_tokens_details\":{\"cached_tokens\":6000},\"output_tokens\":400,\"total_tokens\":8400}}}\n\n"
+        );
+        // Split awkwardly across boundaries to exercise incremental SSE framing.
+        let chunks: Vec<Result<Bytes, Infallible>> = full_sse
+            .as_bytes()
+            .chunks(19)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+
+        let body = observe_response_body(
+            stream::iter(chunks),
+            true,
+            make_ctx(log.clone(), "openai", "POST /v1/responses", None),
+        );
+        let collected = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(collected.as_ref(), full_sse.as_bytes());
+
+        let snap = log.snapshot();
+        assert_eq!(snap.requests, 1);
+        assert_eq!(snap.last_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(snap.provider_cache_read_tokens, 6_000);
+        assert_eq!(snap.provider_cache_write_tokens, 0);
+        assert_eq!(snap.provider_cache_hits, 1);
+        assert_eq!(snap.last_provider_cache_status.as_deref(), Some("hit"));
+        // gpt-5.4 ($2.50/M input, $0.25/M cached, $15/M output), inclusive input_tokens=8000:
+        // fresh=2000 -> 0.005, cached=6000 -> 0.0015, out=400 -> 0.006 => total 0.0125
+        // saved = 6000 * (2.50 - 0.25) / 1e6 = 0.0135
+        assert!((snap.total_cost_usd - 0.0125).abs() < 1e-12);
+        assert!((snap.provider_cache_saved_usd - 0.0135).abs() < 1e-12);
+
+        let log_contents = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            log_contents.contains("\"route\":\"POST /v1/responses\""),
+            "log = {log_contents}"
+        );
+        // Inclusive input_tokens must be logged as 8000 (NOT 8000 + 6000 = 14000).
+        assert!(
+            log_contents.contains("\"input_tokens\":8000"),
+            "log = {log_contents}"
+        );
+        assert!(
+            log_contents.contains("\"output_tokens\":400"),
+            "log = {log_contents}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_responses_sse_handles_incomplete_and_authoritative_gateway_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+
+        // Case 1: response.incomplete carries usage, inheriting model from response.created.
+        let incomplete_sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-5.4\"}}\n\n",
+            "event: response.incomplete\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_2\",\"usage\":{\"input_tokens\":4000,\"input_tokens_details\":{\"cached_tokens\":2000},\"output_tokens\":100}}}\n\n"
+        );
+        let body = observe_response_body(
+            stream::iter(vec![Ok::<Bytes, Infallible>(Bytes::from_static(
+                incomplete_sse.as_bytes(),
+            ))]),
+            true,
+            make_ctx(log.clone(), "openai", "POST /v1/responses", None),
+        );
+        let collected = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(collected.as_ref(), incomplete_sse.as_bytes());
+
+        let snap = log.snapshot();
+        assert_eq!(snap.requests, 1);
+        assert_eq!(snap.last_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(snap.provider_cache_read_tokens, 2_000);
+        // fresh=2000 -> 0.005, cached=2000 -> 0.0005, out=100 -> 0.0015 => 0.0070
+        assert!((snap.total_cost_usd - 0.0070).abs() < 1e-12);
+
+        // Case 2: event: tokentrimmer.usage remains authoritative on /v1/responses streams.
+        let gw_sse = concat!(
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":8000,\"input_tokens_details\":{\"cached_tokens\":6000},\"output_tokens\":400}}}\n\n",
+            "event: tokentrimmer.usage\n",
+            "data: {\"cost_usd\":0.0099,\"provider_cache_saved_usd\":0.0111,\"input_tokens\":8000,\"output_tokens\":400,\"provider_cache_read_tokens\":6000,\"provider_cache_status\":\"hit\"}\n\n"
+        );
+        let body2 = observe_response_body(
+            stream::iter(vec![Ok::<Bytes, Infallible>(Bytes::from_static(
+                gw_sse.as_bytes(),
+            ))]),
+            true,
+            make_ctx(log.clone(), "openai", "POST /v1/responses", Some("gpt-5.4")),
+        );
+        let _ = axum::body::to_bytes(body2, usize::MAX).await.unwrap();
+        let snap2 = log.snapshot();
+        assert_eq!(snap2.requests, 2);
+        assert!((snap2.total_cost_usd - (0.0070 + 0.0099)).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn non_streaming_openai_responses_json_is_not_misparsed_as_anthropic() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+
+        let json_body = serde_json::json!({
+            "id": "resp_nonstream_1",
+            "object": "response",
+            "model": "gpt-5.4",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "done"}]}],
+            "usage": {
+                "input_tokens": 8000,
+                "output_tokens": 400,
+                "input_tokens_details": {
+                    "cached_tokens": 6000
+                },
+                "total_tokens": 8400
+            }
+        })
+        .to_string();
+
+        let chunks: Vec<Result<Bytes, Infallible>> = json_body
+            .as_bytes()
+            .chunks(29)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+
+        let body = observe_response_body(
+            stream::iter(chunks),
+            false,
+            make_ctx(log.clone(), "openai", "POST /v1/responses", None),
+        );
+        let collected = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(collected.as_ref(), json_body.as_bytes());
+
+        let snap = log.snapshot();
+        assert_eq!(snap.requests, 1);
+        assert_eq!(snap.last_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(snap.provider_cache_read_tokens, 6_000);
+        assert_eq!(snap.provider_cache_write_tokens, 0);
+        assert_eq!(snap.provider_cache_hits, 1);
+        assert_eq!(snap.last_provider_cache_status.as_deref(), Some("hit"));
+        // Inclusive pricing: 0.0125 total cost, 0.0135 cache savings
+        // (Anthropic mis-parse would have dropped cached_tokens or double-counted them).
+        assert!((snap.total_cost_usd - 0.0125).abs() < 1e-12);
+        assert!((snap.provider_cache_saved_usd - 0.0135).abs() < 1e-12);
+
+        let log_contents = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            log_contents.contains("\"input_tokens\":8000"),
+            "Responses API input_tokens must remain inclusive (8000): {log_contents}"
+        );
+
+        // Also verify fallback when `object` and `input_tokens_details` are omitted
+        // under `provider_hint == "openai"`.
+        let minimal_json = serde_json::json!({
+            "model": "gpt-5.4",
+            "usage": {
+                "input_tokens": 2000,
+                "output_tokens": 400
+            }
+        })
+        .to_string();
+        let body2 = observe_response_body(
+            stream::iter(vec![Ok::<Bytes, Infallible>(Bytes::from(minimal_json))]),
+            false,
+            make_ctx(log.clone(), "openai", "POST /v1/responses", None),
+        );
+        let _ = axum::body::to_bytes(body2, usize::MAX).await.unwrap();
+        let snap2 = log.snapshot();
+        assert_eq!(snap2.requests, 2);
+        // 2000 * 2.50 / 1e6 + 400 * 15.0 / 1e6 = 0.005 + 0.006 = 0.011
+        assert!((snap2.total_cost_usd - (0.0125 + 0.011)).abs() < 1e-12);
     }
 
     #[test]
