@@ -803,6 +803,9 @@ export class TokenTrimmer extends OpenAI {
           }
           headers.set('X-TokenTrimmer-Cache', ttCache);
         }
+        if (params.stream === true && !headers.has('X-TokenTrimmer-Stream-Usage')) {
+          headers.set('X-TokenTrimmer-Stream-Usage', '1');
+        }
         const callOpts: RequestOptions = { ...options, headers };
 
         // Use the installed OpenAI APIPromise's transformation seam rather

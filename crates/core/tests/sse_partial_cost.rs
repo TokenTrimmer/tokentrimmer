@@ -190,6 +190,7 @@ fn make_log_ctx(writer: Arc<InMemoryRequestLogWriter>) -> StreamLogContext {
         pass_effects: tt_core::passes::PassEffects::default(),
         cache_insert: None,
         include_usage: false,
+        emit_usage_event: true,
         span_ctx: None,
         traffic_split_arm: None,
         route_paused: false,

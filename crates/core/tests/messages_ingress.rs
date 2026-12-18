@@ -440,19 +440,47 @@ async fn messages_streaming_yields_anthropic_sse_frames() {
         "Anthropic SSE must not emit the OpenAI [DONE] sentinel"
     );
 
-    // Phase 6 review I-1 — cost-transparency parity: a non-panel /v1/messages stream
-    // MUST forward `event: tokentrimmer.usage` (the only cost channel on streaming
-    // SSE, since `attach_sse_headers` emits no x-tokentrimmer-cost-* headers).
-    // This is parity with /v1/chat/completions; before Phase 6 the transcoder dropped it.
+    // Stock Anthropic SDK compatibility: without `X-TokenTrimmer-Stream-Usage: 1`,
+    // `/v1/messages` streams emit ONLY spec-compliant Anthropic SSE frames (no
+    // non-standard `event: tokentrimmer.usage` frame).
     assert!(
-        body.contains("event: tokentrimmer.usage"),
-        "non-panel /v1/messages stream must contain `event: tokentrimmer.usage` \
-         (cost-transparency parity with /v1/chat/completions); body:\n{body}"
+        !body.contains("event: tokentrimmer.usage"),
+        "default /v1/messages stream must omit non-standard `event: tokentrimmer.usage`; body:\n{body}"
     );
     // Panel attribution must NOT appear on a non-panel stream (off-by-default).
     assert!(
         !body.contains("event: tokentrimmer.panel"),
         "non-panel /v1/messages stream must NOT contain `event: tokentrimmer.panel`; body:\n{body}"
+    );
+}
+
+#[tokio::test]
+async fn messages_streaming_forwards_tokentrimmer_usage_when_opted_in() {
+    let org = Uuid::now_v7();
+    let Harness { app, key, .. } = build(org, /*seed_anthropic_cred=*/ true).await;
+
+    let r = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {key}"))
+                .header("x-tokentrimmer-stream-usage", "1")
+                .body(Body::from(messages_request(true).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(r.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(
+        body.contains("event: tokentrimmer.usage"),
+        "opted-in /v1/messages stream must forward `event: tokentrimmer.usage`; body:\n{body}"
     );
 }
 

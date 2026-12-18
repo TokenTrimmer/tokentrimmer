@@ -2839,6 +2839,9 @@ pub(crate) async fn complete_panel_streaming(
         // Panels never cache.
         cache_insert: None,
         include_usage,
+        // Panel streaming is an explicit TokenTrimmer mode that already emits
+        // `event: tokentrimmer.panel`, so always pair it with `tokentrimmer.usage`.
+        emit_usage_event: true,
         span_ctx,
         // Panels never run the canary traffic-split lever.
         traffic_split_arm: None,

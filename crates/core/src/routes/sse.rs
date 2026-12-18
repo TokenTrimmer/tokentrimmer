@@ -138,6 +138,28 @@ fn upstream_error_event(error: &ProviderError) -> Event {
     Event::default().data(json)
 }
 
+/// Opt-in request header enabling the terminal non-standard
+/// `event: tokentrimmer.usage` SSE frame on streaming completions.
+///
+/// Off by default so stock OpenAI and Anthropic SDK stream parsers work
+/// zero-change via a one-line `base_url` swap (unexpected named SSE frames
+/// break stock OpenAI stream iteration). TokenTrimmer's own SDKs (`tokentrimmer`,
+/// `@tokentrimmer/client`, `tt_client`) and CLI send
+/// `X-TokenTrimmer-Stream-Usage: 1` to receive the terminal cost frame.
+/// Cost accounting, budget settlement, OTel spans, and standard
+/// `stream_options.include_usage` are always active regardless of this header.
+pub const STREAM_USAGE_HEADER: &str = "x-tokentrimmer-stream-usage";
+
+/// Return `true` when the caller explicitly opted into the terminal
+/// `event: tokentrimmer.usage` SSE frame via [`STREAM_USAGE_HEADER`].
+pub fn parse_stream_usage_opt_in(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(STREAM_USAGE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
 /// Gateway-authored terminal accounting for an L1 cache-hit fake stream.
 ///
 /// A cached response is not a new provider dispatch: its served cost is
@@ -703,6 +725,11 @@ pub struct StreamLogContext {
     /// frame and `[DONE]` — synthesized from accumulated usage only when the
     /// provider did not already forward a standalone usage chunk.
     pub include_usage: bool,
+    /// Opt-in gate for emitting the non-standard terminal `event: tokentrimmer.usage`
+    /// SSE frame (`X-TokenTrimmer-Stream-Usage: 1`). Off by default for stock
+    /// OpenAI/Anthropic SDK compatibility; does not affect DB telemetry or
+    /// `include_usage`.
+    pub emit_usage_event: bool,
     /// Optional OTel GenAI semconv + cost span-attribute context. When `Some`,
     /// the [`DropGuard`] records `gen_ai.*` + `tokentrimmer.*` attributes onto
     /// the captured `http_request` span once the per-request cost is known —
@@ -769,6 +796,8 @@ struct TrackedEventStream {
     /// Honor `stream_options.include_usage`: emit an OpenAI-native final usage
     /// chunk before the `tokentrimmer.usage` frame when the client asked for it.
     include_usage: bool,
+    /// Whether to emit the terminal non-standard `event: tokentrimmer.usage` SSE frame.
+    emit_usage_event: bool,
     /// Panel aggregate-billing context. `Some` enables the `tokentrimmer.panel`
     /// terminal SSE event and makes `usage_event` emit the AGGREGATE cost
     /// (Σ legs + arbiter), matching the `request_logs` row written by the
@@ -1000,8 +1029,10 @@ impl Stream for TrackedEventStream {
                 if let Some(ev) = self.panel_event() {
                     queue.push_back(ev);
                 }
-                if let Some(ev) = self.usage_event() {
-                    queue.push_back(ev);
+                if self.emit_usage_event {
+                    if let Some(ev) = self.usage_event() {
+                        queue.push_back(ev);
+                    }
                 }
                 queue.push_back(Event::default().data("[DONE]"));
                 let first = queue.pop_front();
@@ -1112,6 +1143,7 @@ pub fn stream_response(
             let pass_effects = ctx.pass_effects;
             // Honor stream_options.include_usage on the egress.
             let include_usage = ctx.include_usage;
+            let emit_usage_event = ctx.emit_usage_event;
 
             // Panel aggregate-billing context (None for single-model streams).
             // Cloned here for the TrackedEventStream (terminal panel SSE event +
@@ -1126,6 +1158,7 @@ pub fn stream_response(
                 flex_applied,
                 pass_effects,
                 include_usage,
+                emit_usage_event,
                 panel: panel.clone(),
                 phase: Phase::Streaming,
             };
@@ -2139,9 +2172,106 @@ mod tests {
             flex_applied: false,
             pass_effects: PassEffects::default(),
             include_usage: true,
+            emit_usage_event: true,
             panel,
             phase: Phase::Streaming,
         }
+    }
+
+    #[test]
+    fn parse_stream_usage_opt_in_requires_explicit_truthy_header() {
+        let empty = axum::http::HeaderMap::new();
+        assert!(!parse_stream_usage_opt_in(&empty));
+
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(STREAM_USAGE_HEADER, truthy.parse().unwrap());
+            assert!(
+                parse_stream_usage_opt_in(&h),
+                "expected {truthy:?} to opt in"
+            );
+        }
+        for falsy in ["", "0", "false", "no", "off", "maybe"] {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(STREAM_USAGE_HEADER, falsy.parse().unwrap());
+            assert!(
+                !parse_stream_usage_opt_in(&h),
+                "expected {falsy:?} to stay opted out"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tracked_stream_omits_nonstandard_usage_event_by_default() {
+        let chunks = vec![
+            Ok(ChatCompletionChunk {
+                id: "chatcmpl-stock".into(),
+                object: "chat.completion.chunk".into(),
+                created: 1,
+                model: "gpt-4o-mini".into(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: ChunkDelta {
+                        role: Some("assistant".into()),
+                        content: Some("hi".into()),
+                        tool_calls: vec![],
+                        extra: Default::default(),
+                    },
+                    finish_reason: None,
+                    extra: Default::default(),
+                }],
+                usage: None,
+                extra: Default::default(),
+            }),
+            Ok(ChatCompletionChunk {
+                id: "chatcmpl-stock".into(),
+                object: "chat.completion.chunk".into(),
+                created: 1,
+                model: "gpt-4o-mini".into(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: ChunkDelta::default(),
+                    finish_reason: Some("stop".into()),
+                    extra: Default::default(),
+                }],
+                usage: Some(Usage {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    total_tokens: 15,
+                    cached_tokens: 0,
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: None,
+                }),
+                extra: Default::default(),
+            }),
+        ];
+        let mut s = tracked_event_stream(
+            futures::stream::iter(chunks).boxed(),
+            Some(ModelPricing {
+                input_per_million: 1.0,
+                output_per_million: 2.0,
+                cached_input_per_million: None,
+                cache_write_per_million: None,
+                batch_input_per_million: None,
+                batch_output_per_million: None,
+                flex_input_per_million: None,
+                flex_output_per_million: None,
+                prompt_cache_min_tokens: None,
+                effective_at: chrono::Utc::now(),
+                verified_at: None,
+            }),
+            None,
+        );
+        s.emit_usage_event = false;
+        let body = sse_body(s).await;
+        assert!(
+            !body.contains("event: tokentrimmer.usage"),
+            "stock OpenAI SSE must not contain non-standard tokentrimmer.usage frame:\n{body}"
+        );
+        assert!(
+            body.contains("data: [DONE]"),
+            "must end with [DONE]:\n{body}"
+        );
     }
 
     fn cached_response(text: &str) -> ChatCompletionResponse {

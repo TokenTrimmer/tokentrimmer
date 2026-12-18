@@ -257,6 +257,9 @@ pub(crate) struct Prepared {
     /// on the hot path; the un-opted single-model path is byte-identical (off
     /// by default, load-bearing — same invariant as `panel`).
     pub workflow: Option<tt_routing::RouteWorkflow>,
+    /// Whether the caller opted into the non-standard terminal
+    /// `event: tokentrimmer.usage` SSE frame via `X-TokenTrimmer-Stream-Usage: 1`.
+    pub emit_stream_usage_event: bool,
 }
 
 /// Cost/route/cache/warning metadata the chat [`handler`] turns into

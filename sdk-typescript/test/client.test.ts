@@ -210,12 +210,13 @@ describe('TokenTrimmer TS SDK', () => {
   });
 
   it('strips the tokentrimmer.usage frame and yields only clean chunks', async () => {
-    const { fetchImpl } = stubFetch({ sse: GATEWAY_STREAM_SSE });
+    const { calls, fetchImpl } = stubFetch({ sse: GATEWAY_STREAM_SSE });
     const stream = await client(fetchImpl).chat.completions.create({
       model: 'm',
       messages: [{ role: 'user', content: 'hi' }],
       stream: true,
     });
+    expect(new Headers(calls[0]?.init.headers).get('x-tokentrimmer-stream-usage')).toBe('1');
     const chunks: ChatCompletionChunk[] = [];
     for await (const c of stream) chunks.push(c);
     // Every yielded chunk is a well-formed chat.completion.chunk with choices.
@@ -231,12 +232,13 @@ describe('TokenTrimmer TS SDK', () => {
   });
 
   it('forwards tee() and strips the usage frame on both branches', async () => {
-    const { fetchImpl } = stubFetch({ sse: GATEWAY_STREAM_SSE });
+    const { calls, fetchImpl } = stubFetch({ sse: GATEWAY_STREAM_SSE });
     const stream = await client(fetchImpl).chat.completions.create({
       model: 'm',
       messages: [{ role: 'user', content: 'hi' }],
       stream: true,
     });
+    expect(new Headers(calls[0]?.init.headers).get('x-tokentrimmer-stream-usage')).toBe('1');
     // tee() must exist on the wrapper (regression: surface reduction dropped it).
     expect(typeof stream.tee).toBe('function');
     const [a, b] = stream.tee();
@@ -261,12 +263,13 @@ describe('TokenTrimmer TS SDK', () => {
   });
 
   it('forwards toReadableStream() with the usage frame stripped', async () => {
-    const { fetchImpl } = stubFetch({ sse: GATEWAY_STREAM_SSE });
+    const { calls, fetchImpl } = stubFetch({ sse: GATEWAY_STREAM_SSE });
     const stream = await client(fetchImpl).chat.completions.create({
       model: 'm',
       messages: [{ role: 'user', content: 'hi' }],
       stream: true,
     });
+    expect(new Headers(calls[0]?.init.headers).get('x-tokentrimmer-stream-usage')).toBe('1');
     // toReadableStream() must exist on the wrapper (regression guard).
     expect(typeof stream.toReadableStream).toBe('function');
     const rs = stream.toReadableStream();
@@ -294,12 +297,13 @@ describe('TokenTrimmer TS SDK', () => {
   });
 
   it('surfaces the stripped usage payload on stream.tt', async () => {
-    const { fetchImpl } = stubFetch({ sse: GATEWAY_STREAM_SSE });
+    const { calls, fetchImpl } = stubFetch({ sse: GATEWAY_STREAM_SSE });
     const stream = await client(fetchImpl).chat.completions.create({
       model: 'm',
       messages: [{ role: 'user', content: 'hi' }],
       stream: true,
     });
+    expect(new Headers(calls[0]?.init.headers).get('x-tokentrimmer-stream-usage')).toBe('1');
     // Cost isn't known until the stream is drained.
     expect(stream.tt).toBeNull();
     for await (const _c of stream) void _c;

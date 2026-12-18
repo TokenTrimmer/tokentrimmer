@@ -330,6 +330,8 @@ def test_streaming_strips_usage_frame_and_yields_clean_chunks():
     # The reassembled assistant text is the full OpenAI stream, nothing dropped.
     text = "".join(c.choices[0].delta.content or "" for c in chunks)
     assert text == "Hello world"
+    # Streaming SDK requests explicitly opt into the terminal usage SSE frame.
+    assert respx.calls.last.request.headers.get("x-tokentrimmer-stream-usage") == "1"
 
 
 @respx.mock

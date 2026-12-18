@@ -373,7 +373,8 @@ pub fn estimate_workflow_with_variables(
                 };
                 // R08 task levers: the Flex/Batch/warm-prefix variants for the
                 // same token profile, computed before the base-estimate move.
-                let levers = node_lever_estimate(model, &[msg.clone()], max_output_tokens);
+                let levers =
+                    node_lever_estimate(model, std::slice::from_ref(&msg), max_output_tokens);
                 match estimate_next_turn_cost(model, &[msg], max_output_tokens) {
                     Some(c) => {
                         projected_cost_usd += c;

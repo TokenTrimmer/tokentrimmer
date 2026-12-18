@@ -141,6 +141,17 @@ impl AnthropicContentBlock {
         };
         *slot = Some(cc);
     }
+
+    /// Whether this content block already carries a prompt-cache breakpoint.
+    fn has_cache_control(&self) -> bool {
+        match self {
+            AnthropicContentBlock::Text { cache_control, .. }
+            | AnthropicContentBlock::Image { cache_control, .. }
+            | AnthropicContentBlock::Document { cache_control, .. }
+            | AnthropicContentBlock::ToolUse { cache_control, .. }
+            | AnthropicContentBlock::ToolResult { cache_control, .. } => cache_control.is_some(),
+        }
+    }
 }
 
 /// Image source descriptor for Anthropic: a remote `url` or inline `base64`
@@ -167,12 +178,73 @@ pub struct AnthropicSystemBlock {
     pub cache_control: Option<AnthropicCacheControl>,
 }
 
-/// Cache-control directive for prompt caching.
-#[derive(Debug, Serialize, PartialEq, Eq)]
+/// `tt_extras` key carrying caller-supplied Anthropic `cache_control`
+/// breakpoints from `/v1/messages` ingress through the canonical pipeline.
+/// Never forwarded to OpenAI/Gemini/compat upstreams (`tt_extras` is stripped).
+pub const ANTHROPIC_CACHE_CONTROL_EXTRA_KEY: &str = "anthropic_cache_control";
+
+/// Anthropic's documented maximum number of `cache_control` breakpoints per
+/// request across `tools`, `system`, and `messages`.
+const ANTHROPIC_MAX_CACHE_BREAKPOINTS: usize = 4;
+
+/// Cache-control directive for prompt caching (`{"type":"ephemeral"}`, with
+/// optional `"ttl": "5m" | "1h"`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AnthropicCacheControl {
     /// Always `"ephemeral"`.
     #[serde(rename = "type")]
     pub ctype: String,
+    /// Optional cache TTL (e.g. `"5m"` or `"1h"`). Preserved verbatim when
+    /// supplied by an inbound `/v1/messages` caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+}
+
+impl AnthropicCacheControl {
+    /// Standard ephemeral breakpoint without an explicit TTL override.
+    pub fn ephemeral() -> Self {
+        Self {
+            ctype: "ephemeral".to_string(),
+            ttl: None,
+        }
+    }
+}
+
+/// Caller-supplied `cache_control` breakpoints preserved from `/v1/messages`
+/// ingress across the canonical `ChatCompletionRequest` boundary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PreservedCacheControls {
+    /// Breakpoints keyed by index in `ChatCompletionRequest.messages` for
+    /// `Message::System` entries (0-based across `req.messages`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub system: std::collections::BTreeMap<usize, AnthropicCacheControl>,
+    /// Breakpoints keyed by index in `ChatCompletionRequest.tools` (0-based).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tools: std::collections::BTreeMap<usize, AnthropicCacheControl>,
+    /// Breakpoints keyed by `(canonical_message_index, block_index)` for
+    /// non-system messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<PreservedBlockBreakpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PreservedBlockBreakpoint {
+    pub message_index: usize,
+    pub block_index: usize,
+    pub cache_control: AnthropicCacheControl,
+}
+
+impl PreservedCacheControls {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.system.is_empty() && self.tools.is_empty() && self.messages.is_empty()
+    }
+
+    fn block_for(&self, message_index: usize, block_index: usize) -> Option<AnthropicCacheControl> {
+        self.messages
+            .iter()
+            .find(|b| b.message_index == message_index && b.block_index == block_index)
+            .map(|b| b.cache_control.clone())
+    }
 }
 
 /// A tool definition sent to Anthropic.
@@ -185,6 +257,9 @@ pub struct AnthropicTool {
     pub description: Option<String>,
     /// JSON Schema for the tool's input parameters.
     pub input_schema: serde_json::Value,
+    /// Optional prompt-cache breakpoint placed on this tool definition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<AnthropicCacheControl>,
 }
 
 /// Tool-choice forcing directive.
@@ -349,21 +424,32 @@ pub fn translate_request(
     // Resolved up here, before `req.messages` is moved by the loop below.
     let max_tokens = resolved_max_tokens(&req);
 
+    let preserved: PreservedCacheControls = req
+        .tt_extras
+        .get(ANTHROPIC_CACHE_CONTROL_EXTRA_KEY)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
     let mut system_blocks: Vec<AnthropicSystemBlock> = Vec::new();
     let mut messages: Vec<AnthropicMessage> = Vec::new();
 
-    for msg in req.messages {
+    for (msg_idx, msg) in req.messages.into_iter().enumerate() {
         match msg {
             Message::System { content } => {
                 let text = extract_text_from_content(content)?;
                 system_blocks.push(AnthropicSystemBlock {
                     block_type: "text".to_string(),
                     text,
-                    cache_control: None,
+                    cache_control: preserved.system.get(&msg_idx).cloned(),
                 });
             }
             Message::User { content, .. } => {
-                let blocks = translate_content_blocks(content)?;
+                let mut blocks = translate_content_blocks(content)?;
+                for (block_idx, block) in blocks.iter_mut().enumerate() {
+                    if let Some(cc) = preserved.block_for(msg_idx, block_idx) {
+                        block.set_cache_control(cc);
+                    }
+                }
                 messages.push(AnthropicMessage {
                     role: "user".to_string(),
                     content: blocks,
@@ -392,6 +478,11 @@ pub fn translate_request(
                         cache_control: None,
                     });
                 }
+                for (block_idx, block) in blocks.iter_mut().enumerate() {
+                    if let Some(cc) = preserved.block_for(msg_idx, block_idx) {
+                        block.set_cache_control(cc);
+                    }
+                }
                 messages.push(AnthropicMessage {
                     role: "assistant".to_string(),
                     content: blocks,
@@ -405,7 +496,7 @@ pub fn translate_request(
                 let block = AnthropicContentBlock::ToolResult {
                     tool_use_id: tool_call_id,
                     content: text,
-                    cache_control: None,
+                    cache_control: preserved.block_for(msg_idx, 0),
                 };
                 if let Some(last) = messages.last_mut() {
                     if last.role == "user" {
@@ -421,31 +512,41 @@ pub fn translate_request(
         }
     }
 
-    // Auto-inject a `cache_control` breakpoint on the system prefix, but only
-    // when the cacheable prefix is long enough for THIS model. Anthropic only
-    // caches a `cache_control` prefix once it meets a per-model minimum
-    // (1024–4096 tokens); below that the breakpoint silently no-ops and nothing
-    // is cached. The minimum lives in the pricing catalog as
-    // `prompt_cache_min_tokens`; see `maybe_inject_cache_control`.
-    maybe_inject_cache_control(&mut system_blocks, &req.model);
-
-    // Also cache the recurring conversation prefix on multi-turn chats: place a
-    // breakpoint on the last message so the settled history is a cache-READ on
-    // the next turn instead of full-price re-sent input. Anthropic requires an
-    // explicit breakpoint here (unlike OpenAI's automatic prefix caching), so
-    // without this the entire growing history is billed at 1.0x every turn.
-    maybe_inject_message_cache_control(&mut messages, &system_blocks, &req.model);
-
-    // Translate tools.
+    // Translate tools (preserving any caller-placed `cache_control` breakpoints).
     let tools: Vec<AnthropicTool> = req
         .tools
         .into_iter()
-        .map(|t| AnthropicTool {
+        .enumerate()
+        .map(|(idx, t)| AnthropicTool {
             name: t.function.name,
             description: t.function.description,
             input_schema: t.function.parameters,
+            cache_control: preserved.tools.get(&idx).cloned(),
         })
         .collect();
+
+    // Count caller-supplied breakpoints across tools, system, and messages so
+    // auto-injection never clobbers caller placements or exceeds Anthropic's
+    // 4-breakpoint maximum.
+    let mut existing_breakpoints = count_breakpoints(&tools, &system_blocks, &messages);
+
+    // Auto-inject a `cache_control` breakpoint on the system prefix only when
+    // the caller did not already place system breakpoints, total breakpoints
+    // are below Anthropic's limit of 4, and the prefix meets this model's
+    // prompt-cache minimum (1024–4096 tokens).
+    if maybe_inject_cache_control(&mut system_blocks, &req.model, existing_breakpoints) {
+        existing_breakpoints += 1;
+    }
+
+    // Also cache the recurring conversation prefix on multi-turn chats when the
+    // caller did not already manage message breakpoints and headroom remains
+    // below Anthropic's 4-breakpoint cap.
+    maybe_inject_message_cache_control(
+        &mut messages,
+        &system_blocks,
+        &req.model,
+        existing_breakpoints,
+    );
 
     // Translate tool_choice.
     let tool_choice = req.tool_choice.map(translate_tool_choice);
@@ -543,9 +644,36 @@ fn cache_min_tokens_for_model(model: &str) -> u32 {
 /// skipping the breakpoint forfeits the ~0.1x read rate (worth far more than
 /// the 1.25x write premium suppression would save). Wiring suppression would
 /// need cross-request prefix-hash evidence — see the classifier's module docs.
-fn maybe_inject_cache_control(system_blocks: &mut [AnthropicSystemBlock], model: &str) {
-    if system_blocks.is_empty() {
-        return;
+/// Count all `cache_control` breakpoints currently placed across `tools`,
+/// `system_blocks`, and `messages`.
+fn count_breakpoints(
+    tools: &[AnthropicTool],
+    system_blocks: &[AnthropicSystemBlock],
+    messages: &[AnthropicMessage],
+) -> usize {
+    let tool_count = tools.iter().filter(|t| t.cache_control.is_some()).count();
+    let system_count = system_blocks
+        .iter()
+        .filter(|b| b.cache_control.is_some())
+        .count();
+    let msg_count: usize = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter(|b| b.has_cache_control())
+        .count();
+    tool_count + system_count + msg_count
+}
+
+fn maybe_inject_cache_control(
+    system_blocks: &mut [AnthropicSystemBlock],
+    model: &str,
+    existing_breakpoints: usize,
+) -> bool {
+    if system_blocks.is_empty()
+        || existing_breakpoints >= ANTHROPIC_MAX_CACHE_BREAKPOINTS
+        || system_blocks.iter().any(|b| b.cache_control.is_some())
+    {
+        return false;
     }
 
     let min_tokens = cache_min_tokens_for_model(model);
@@ -558,9 +686,8 @@ fn maybe_inject_cache_control(system_blocks: &mut [AnthropicSystemBlock], model:
 
     if prefix_tokens >= min_tokens {
         if let Some(last) = system_blocks.last_mut() {
-            last.cache_control = Some(AnthropicCacheControl {
-                ctype: "ephemeral".to_string(),
-            });
+            last.cache_control = Some(AnthropicCacheControl::ephemeral());
+            return true;
         }
     } else {
         tracing::debug!(
@@ -570,6 +697,7 @@ fn maybe_inject_cache_control(system_blocks: &mut [AnthropicSystemBlock], model:
             "system prefix below model prompt-cache minimum — skipping cache_control injection"
         );
     }
+    false
 }
 
 /// Estimated tokens of a single message's textual content. Images contribute
@@ -620,7 +748,17 @@ fn maybe_inject_message_cache_control(
     messages: &mut [AnthropicMessage],
     system_blocks: &[AnthropicSystemBlock],
     model: &str,
+    existing_breakpoints: usize,
 ) {
+    if existing_breakpoints >= ANTHROPIC_MAX_CACHE_BREAKPOINTS
+        || messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .any(AnthropicContentBlock::has_cache_control)
+    {
+        return;
+    }
+
     // Only cache an ongoing conversation, never a one-shot request.
     if !messages.iter().any(|m| m.role == "assistant") {
         return;
@@ -645,9 +783,7 @@ fn maybe_inject_message_cache_control(
     }
 
     if let Some(last_block) = messages.last_mut().and_then(|m| m.content.last_mut()) {
-        last_block.set_cache_control(AnthropicCacheControl {
-            ctype: "ephemeral".to_string(),
-        });
+        last_block.set_cache_control(AnthropicCacheControl::ephemeral());
     }
 }
 
