@@ -37,6 +37,11 @@ use tt_shared::{
     ChatCompletionRequest, ChatCompletionResponse, ProviderError,
 };
 
+use crate::translate::{
+    AnthropicCacheControl, PreservedBlockBreakpoint, PreservedCacheControls,
+    ANTHROPIC_CACHE_CONTROL_EXTRA_KEY,
+};
+
 // ---------------------------------------------------------------------------
 // Inbound Anthropic Messages request wire types (Deserialize)
 // ---------------------------------------------------------------------------
@@ -85,6 +90,8 @@ pub enum SystemPrompt {
 pub struct SystemBlock {
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub cache_control: Option<AnthropicCacheControl>,
 }
 
 /// One inbound conversation message.
@@ -108,19 +115,27 @@ pub enum InboundContent {
 pub enum InboundBlock {
     Text {
         text: String,
+        #[serde(default)]
+        cache_control: Option<AnthropicCacheControl>,
     },
     Image {
         source: InboundImageSource,
+        #[serde(default)]
+        cache_control: Option<AnthropicCacheControl>,
     },
     ToolUse {
         id: String,
         name: String,
         input: Value,
+        #[serde(default)]
+        cache_control: Option<AnthropicCacheControl>,
     },
     ToolResult {
         tool_use_id: String,
         #[serde(default)]
         content: Value,
+        #[serde(default)]
+        cache_control: Option<AnthropicCacheControl>,
     },
 }
 
@@ -140,6 +155,8 @@ pub struct InboundTool {
     pub description: Option<String>,
     #[serde(default)]
     pub input_schema: Value,
+    #[serde(default)]
+    pub cache_control: Option<AnthropicCacheControl>,
 }
 
 /// Inbound `tool_choice` directive.
@@ -171,42 +188,78 @@ impl MessagesRequest {
     /// [`ChatCompletionRequest`] consumed by the gateway pipeline.
     pub fn into_chat_request(self) -> Result<ChatCompletionRequest, ProviderError> {
         let mut messages: Vec<Message> = Vec::new();
+        let mut preserved = PreservedCacheControls::default();
 
-        // System prompt → a single leading System message (concatenated blocks).
+        // System prompt: when any system block carries an explicit `cache_control`
+        // breakpoint (e.g. a cached static prefix followed by a dynamic per-turn
+        // block), keep each non-empty block as its own `Message::System` so
+        // `translate_request` preserves exact block boundaries and TTLs instead
+        // of merging them and busting the prefix cache. Plain arrays with no
+        // breakpoints keep the legacy single-message concatenation.
         if let Some(system) = self.system {
-            let text = match system {
-                SystemPrompt::Text(t) => t,
-                SystemPrompt::Blocks(blocks) => blocks
-                    .into_iter()
-                    .map(|b| b.text)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            };
-            if !text.is_empty() {
-                messages.push(Message::System {
-                    content: MessageContent::Text(text),
-                });
+            match system {
+                SystemPrompt::Text(text) => {
+                    if !text.is_empty() {
+                        messages.push(Message::System {
+                            content: MessageContent::Text(text),
+                        });
+                    }
+                }
+                SystemPrompt::Blocks(blocks) => {
+                    let has_cache_control = blocks.iter().any(|b| b.cache_control.is_some());
+                    if has_cache_control {
+                        for block in blocks {
+                            if block.text.is_empty() {
+                                continue;
+                            }
+                            let idx = messages.len();
+                            messages.push(Message::System {
+                                content: MessageContent::Text(block.text),
+                            });
+                            if let Some(cc) = block.cache_control {
+                                preserved.system.insert(idx, cc);
+                            }
+                        }
+                    } else {
+                        let text = blocks
+                            .into_iter()
+                            .map(|b| b.text)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !text.is_empty() {
+                            messages.push(Message::System {
+                                content: MessageContent::Text(text),
+                            });
+                        }
+                    }
+                }
             }
         }
 
         for msg in self.messages {
-            translate_inbound_message(msg, &mut messages)?;
+            translate_inbound_message(msg, &mut messages, &mut preserved)?;
         }
 
         let tools: Vec<Tool> = self
             .tools
             .into_iter()
-            .map(|t| Tool {
-                r#type: "function".to_string(),
-                function: ToolFunction {
-                    name: t.name,
-                    description: t.description,
-                    parameters: if t.input_schema.is_null() {
-                        json!({})
-                    } else {
-                        t.input_schema
+            .enumerate()
+            .map(|(idx, t)| {
+                if let Some(cc) = t.cache_control {
+                    preserved.tools.insert(idx, cc);
+                }
+                Tool {
+                    r#type: "function".to_string(),
+                    function: ToolFunction {
+                        name: t.name,
+                        description: t.description,
+                        parameters: if t.input_schema.is_null() {
+                            json!({})
+                        } else {
+                            t.input_schema
+                        },
                     },
-                },
+                }
             })
             .collect();
 
@@ -228,6 +281,17 @@ impl MessagesRequest {
             extra.insert("thinking".to_string(), thinking);
         }
 
+        // Caller-supplied `cache_control` metadata rides `tt_extras` (never
+        // forwarded to non-Anthropic upstreams) so `translate_request` restores
+        // exact multi-breakpoint placements and TTLs.
+        let mut tt_extras = std::collections::HashMap::new();
+        if !preserved.is_empty() {
+            let val = serde_json::to_value(&preserved).map_err(|e| {
+                ProviderError::Deserialize(format!("failed to encode cache_control metadata: {e}"))
+            })?;
+            tt_extras.insert(ANTHROPIC_CACHE_CONTROL_EXTRA_KEY.to_string(), val);
+        }
+
         Ok(ChatCompletionRequest {
             model: self.model,
             messages,
@@ -244,7 +308,7 @@ impl MessagesRequest {
             n: None,
             seed: None,
             user: self.metadata.and_then(|m| m.user_id),
-            tt_extras: Default::default(),
+            tt_extras,
             extra,
             ..Default::default()
         })
@@ -254,31 +318,57 @@ impl MessagesRequest {
 /// Translate one inbound Anthropic message into canonical messages, pushing the
 /// result(s) onto `out`. A user turn carrying `tool_result` blocks expands into
 /// one canonical [`Message::Tool`] per result (OpenAI represents tool results as
-/// their own role), preserving any sibling text.
+/// their own role), preserving any sibling text and any caller `cache_control`.
 fn translate_inbound_message(
     msg: InboundMessage,
     out: &mut Vec<Message>,
+    preserved: &mut PreservedCacheControls,
 ) -> Result<(), ProviderError> {
     let blocks = match msg.content {
-        InboundContent::Text(t) => vec![InboundBlock::Text { text: t }],
+        InboundContent::Text(t) => vec![InboundBlock::Text {
+            text: t,
+            cache_control: None,
+        }],
         InboundContent::Blocks(b) => b,
     };
 
     match msg.role.as_str() {
         "assistant" => {
             let mut parts: Vec<ContentPart> = Vec::new();
+            let mut part_ccs: Vec<(usize, AnthropicCacheControl)> = Vec::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
+            let mut tool_ccs: Vec<(usize, AnthropicCacheControl)> = Vec::new();
             for block in blocks {
                 match block {
-                    InboundBlock::Text { text } => parts.push(ContentPart::Text { text }),
-                    InboundBlock::ToolUse { id, name, input } => tool_calls.push(ToolCall {
+                    InboundBlock::Text {
+                        text,
+                        cache_control,
+                    } => {
+                        let part_idx = parts.len();
+                        parts.push(ContentPart::Text { text });
+                        if let Some(cc) = cache_control {
+                            part_ccs.push((part_idx, cc));
+                        }
+                    }
+                    InboundBlock::ToolUse {
                         id,
-                        r#type: "function".to_string(),
-                        function: ToolCallFunction {
-                            name,
-                            arguments: input.to_string(),
-                        },
-                    }),
+                        name,
+                        input,
+                        cache_control,
+                    } => {
+                        let tool_idx = tool_calls.len();
+                        tool_calls.push(ToolCall {
+                            id,
+                            r#type: "function".to_string(),
+                            function: ToolCallFunction {
+                                name,
+                                arguments: input.to_string(),
+                            },
+                        });
+                        if let Some(cc) = cache_control {
+                            tool_ccs.push((tool_idx, cc));
+                        }
+                    }
                     InboundBlock::Image { .. } => {
                         return Err(ProviderError::Unsupported(
                             "image blocks are not valid in an assistant message".to_string(),
@@ -291,21 +381,51 @@ fn translate_inbound_message(
                     }
                 }
             }
+            let content_block_count = parts.len();
+            let msg_idx = out.len();
             out.push(Message::Assistant {
                 content: content_from_parts(parts),
                 tool_calls,
                 name: None,
             });
+            for (part_idx, cc) in part_ccs {
+                preserved.messages.push(PreservedBlockBreakpoint {
+                    message_index: msg_idx,
+                    block_index: part_idx,
+                    cache_control: cc,
+                });
+            }
+            for (tool_idx, cc) in tool_ccs {
+                preserved.messages.push(PreservedBlockBreakpoint {
+                    message_index: msg_idx,
+                    block_index: content_block_count + tool_idx,
+                    cache_control: cc,
+                });
+            }
         }
         // Anything else (including the standard "user") is a user turn. Anthropic
         // carries tool results inside a user turn; OpenAI breaks each out into a
         // dedicated tool-role message.
         _ => {
             let mut parts: Vec<ContentPart> = Vec::new();
+            let mut part_ccs: Vec<(usize, AnthropicCacheControl)> = Vec::new();
             for block in blocks {
                 match block {
-                    InboundBlock::Text { text } => parts.push(ContentPart::Text { text }),
-                    InboundBlock::Image { source } => {
+                    InboundBlock::Text {
+                        text,
+                        cache_control,
+                    } => {
+                        let part_idx = parts.len();
+                        parts.push(ContentPart::Text { text });
+                        if let Some(cc) = cache_control {
+                            part_ccs.push((part_idx, cc));
+                        }
+                    }
+                    InboundBlock::Image {
+                        source,
+                        cache_control,
+                    } => {
+                        let part_idx = parts.len();
                         parts.push(ContentPart::ImageUrl {
                             image_url: ImageUrl {
                                 url: match source {
@@ -317,23 +437,45 @@ fn translate_inbound_message(
                                 detail: None,
                             },
                         });
+                        if let Some(cc) = cache_control {
+                            part_ccs.push((part_idx, cc));
+                        }
                     }
                     InboundBlock::ToolResult {
                         tool_use_id,
                         content,
+                        cache_control,
                     } => {
                         // Flush any accumulated user text before the tool message
                         // so ordering is preserved.
                         if let Some(c) = content_from_parts(std::mem::take(&mut parts)) {
+                            let user_msg_idx = out.len();
                             out.push(Message::User {
                                 content: c,
                                 name: None,
                             });
+                            for (part_idx, cc) in std::mem::take(&mut part_ccs) {
+                                preserved.messages.push(PreservedBlockBreakpoint {
+                                    message_index: user_msg_idx,
+                                    block_index: part_idx,
+                                    cache_control: cc,
+                                });
+                            }
+                        } else {
+                            part_ccs.clear();
                         }
+                        let tool_msg_idx = out.len();
                         out.push(Message::Tool {
                             content: MessageContent::Text(tool_result_text(content)),
                             tool_call_id: tool_use_id,
                         });
+                        if let Some(cc) = cache_control {
+                            preserved.messages.push(PreservedBlockBreakpoint {
+                                message_index: tool_msg_idx,
+                                block_index: 0,
+                                cache_control: cc,
+                            });
+                        }
                     }
                     InboundBlock::ToolUse { .. } => {
                         return Err(ProviderError::Unsupported(
@@ -343,10 +485,18 @@ fn translate_inbound_message(
                 }
             }
             if let Some(c) = content_from_parts(parts) {
+                let user_msg_idx = out.len();
                 out.push(Message::User {
                     content: c,
                     name: None,
                 });
+                for (part_idx, cc) in part_ccs {
+                    preserved.messages.push(PreservedBlockBreakpoint {
+                        message_index: user_msg_idx,
+                        block_index: part_idx,
+                        cache_control: cc,
+                    });
+                }
             }
         }
     }
@@ -1428,5 +1578,147 @@ mod tests {
         assert!(out.contains("event: message_stop"));
         // No text block was opened, so no content_block_stop.
         assert!(!out.contains("content_block_stop"));
+    }
+
+    #[test]
+    fn roundtrip_preserves_multi_block_system_tools_and_message_cache_control() {
+        let static_sys = "Static system instructions. ".repeat(300);
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "system": [
+                {
+                    "type": "text",
+                    "text": static_sys,
+                    "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                },
+                {
+                    "type": "text",
+                    "text": "Dynamic request timestamp: 2026-12-17T18:30:00Z"
+                }
+            ],
+            "tools": [
+                {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "input_schema": { "type": "object" }
+                },
+                {
+                    "name": "write_file",
+                    "description": "Write a file",
+                    "input_schema": { "type": "object" },
+                    "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Inspect src/main.rs",
+                            "cache_control": { "type": "ephemeral" }
+                        }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "Reading file." },
+                        {
+                            "type": "tool_use",
+                            "id": "tu_1",
+                            "name": "read_file",
+                            "input": { "path": "src/main.rs" }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_1",
+                            "content": "fn main() {}",
+                            "cache_control": { "type": "ephemeral", "ttl": "5m" }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let canonical = MessagesRequest::from_json(body.to_string().as_bytes())
+            .unwrap()
+            .into_chat_request()
+            .unwrap();
+        let outbound = crate::translate::translate_request(canonical).unwrap();
+        let wire = serde_json::to_value(&outbound).unwrap();
+
+        // System blocks stay separate; static block keeps 1h TTL; dynamic trailing block stays uncached.
+        let sys = wire["system"].as_array().unwrap();
+        assert_eq!(sys.len(), 2);
+        assert_eq!(
+            sys[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+        assert!(sys[1].get("cache_control").is_none());
+
+        // Tool breakpoint preserved with 1h TTL.
+        let tools = wire["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(
+            tools[1]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+
+        // Message breakpoints preserved on both user text and tool_result without exceeding 4 total.
+        let msgs = wire["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert!(msgs[1]["content"][0].get("cache_control").is_none());
+        assert!(msgs[1]["content"][1].get("cache_control").is_none());
+        assert_eq!(
+            msgs[2]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+    }
+
+    #[test]
+    fn four_caller_breakpoints_prevent_fifth_auto_injected_breakpoint() {
+        let long_sys = "System instructions. ".repeat(400);
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "system": [
+                { "type": "text", "text": long_sys }
+            ],
+            "tools": [
+                { "name": "t1", "input_schema": {}, "cache_control": { "type": "ephemeral" } },
+                { "name": "t2", "input_schema": {}, "cache_control": { "type": "ephemeral" } },
+                { "name": "t3", "input_schema": {}, "cache_control": { "type": "ephemeral" } },
+                { "name": "t4", "input_schema": {}, "cache_control": { "type": "ephemeral" } }
+            ],
+            "messages": [
+                { "role": "user", "content": "turn 1" },
+                { "role": "assistant", "content": "reply 1" },
+                { "role": "user", "content": "turn 2" }
+            ]
+        });
+
+        let canonical = MessagesRequest::from_json(body.to_string().as_bytes())
+            .unwrap()
+            .into_chat_request()
+            .unwrap();
+        let outbound = crate::translate::translate_request(canonical).unwrap();
+        let wire = serde_json::to_value(&outbound).unwrap();
+
+        // System & messages must NOT get auto-injected breakpoints because tools already used all 4.
+        assert!(wire["system"][0].get("cache_control").is_none());
+        assert!(wire["messages"][2]["content"][0]
+            .get("cache_control")
+            .is_none());
     }
 }

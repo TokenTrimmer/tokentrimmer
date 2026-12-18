@@ -81,6 +81,7 @@ pub(super) async fn handle_streaming(
         // has already `take`n any `workflow` config (warned + dropped for the
         // single-model fallback); `None` by construction here.
         workflow: _,
+        emit_stream_usage_event,
     } = prep;
     let trace_id = ctx.trace_id;
     {
@@ -151,18 +152,23 @@ pub(super) async fn handle_streaming(
                         // telemetry baseline is not promoted into client-facing
                         // savings evidence.
                         let cache_attribution = l1_cache_stream_attribution(&entry);
+                        let stream_cache_attribution = emit_stream_usage_event
+                            .then_some(cache_attribution)
+                            .flatten();
                         let cached_model = entry.response.model.clone();
                         let fake = sse::fake_stream_from_response(entry.response);
                         // L1 hit already logged above; no need for a second row
                         // or a live-stream DropGuard. The cache-specific stream
                         // queues its verified terminal usage receipt before
-                        // `[DONE]` only after the fake stream reaches clean EOF.
+                        // `[DONE]` only when the client opted in via
+                        // `X-TokenTrimmer-Stream-Usage: 1` (HTTP headers still
+                        // carry full cost/savings on every L1 hit).
                         let mut resp = with_route_matched(
                             sse::cache_hit_stream_response(
                                 fake,
                                 &provider,
                                 trace_id,
-                                cache_attribution,
+                                stream_cache_attribution,
                             ),
                             route_matched_name.as_deref(),
                         );
@@ -435,6 +441,9 @@ pub(super) async fn handle_streaming(
                 // Honor stream_options.include_usage end-to-end: emit an
                 // OpenAI-native final usage chunk when the client asked for it.
                 include_usage: client_requested_include_usage(&req),
+                // Emit non-standard `event: tokentrimmer.usage` only on opt-in
+                // so stock OpenAI/Anthropic SDK streaming works untouched.
+                emit_usage_event: emit_stream_usage_event,
                 span_ctx,
                 // Canary arm for the streamed request_logs row (None when no
                 // split). Shadow mode never fires on the streaming path.
@@ -702,6 +711,8 @@ async fn complete_once_with_retry_policy(
         panel_creds: _,
         // Already `take`n into the workflow branch above (and `None` otherwise).
         workflow: _,
+        // Streaming-only header opt-in; buffered responses always use headers.
+        emit_stream_usage_event: _,
     } = prep;
     // The handler built `ctx.trace_id` from the same trace-id it derived; the
     // carved pipeline reads `trace_id` directly (cache rows, L1 envelopes,

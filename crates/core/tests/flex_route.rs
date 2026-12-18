@@ -227,13 +227,15 @@ fn chat_request_streaming(model: &str, bearer: &str, stream: bool) -> Request<Bo
         "messages": [{ "role": "user", "content": "hello world" }],
         "stream": stream,
     });
-    Request::builder()
+    let mut builder = Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
         .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {bearer}"))
-        .body(Body::from(body.to_string()))
-        .unwrap()
+        .header("authorization", format!("Bearer {bearer}"));
+    if stream {
+        builder = builder.header("x-tokentrimmer-stream-usage", "1");
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
 }
 
 /// A header-selected Fusion panel on the same flex-eligible model. This takes

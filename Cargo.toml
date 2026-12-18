@@ -12,6 +12,7 @@ members = [
     "crates/config",
     "crates/inspect-core",
     "crates/inspect-rules-tier1",
+    "crates/inspect-cli",
     "crates/plan-core",
     "crates/cli",
     "crates/mcp",
@@ -209,6 +210,7 @@ tt-telemetry = { path = "crates/telemetry", version = "0.1" }
 tt-config = { path = "crates/config", version = "0.1" }
 tt-inspect-core = { path = "crates/inspect-core", version = "0.1" }
 tt-inspect-rules-tier1 = { path = "crates/inspect-rules-tier1", version = "0.1" }
+tt-inspect-cli = { path = "crates/inspect-cli", version = "0.1" }
 tt-plan-core = { path = "crates/plan-core", version = "0.1" }
 tt-provider-compat = { path = "crates/providers/compat", version = "0.1" }
 tt-provider-openai = { path = "crates/providers/openai", version = "0.1" }

@@ -6329,6 +6329,7 @@ dependencies = [
  "tt-config",
  "tt-context",
  "tt-core",
+ "tt-inspect-cli",
  "tt-inspect-core",
  "tt-inspect-rules-tier1",
  "tt-mcp",
@@ -6432,6 +6433,21 @@ dependencies = [
  "tt-tokenize",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "tt-inspect-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tt-inspect-core",
+ "tt-inspect-rules-tier1",
 ]
 
 [[package]]

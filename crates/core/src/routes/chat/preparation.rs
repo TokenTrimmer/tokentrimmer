@@ -1351,5 +1351,6 @@ pub(crate) async fn prepare(
         panel_admission,
         panel_creds,
         workflow: route_workflow,
+        emit_stream_usage_event: sse::parse_stream_usage_opt_in(headers),
     })
 }

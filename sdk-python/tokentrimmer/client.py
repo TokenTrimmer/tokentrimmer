@@ -341,16 +341,21 @@ class TokenTrimmer(OpenAI):
                         f"got {tt_cache!r}"
                     )
                 extra_headers["X-TokenTrimmer-Cache"] = tt_cache
-            if extra_headers:
-                kwargs["extra_headers"] = extra_headers
-
-            # Streaming: the Gateway appends a terminal `tokentrimmer.usage` SSE
-            # frame after the OpenAI chunk stream. Strip it before the OpenAI
-            # parser sees it (else it becomes a malformed chunk) and surface its
-            # cost on `stream.tt` (None until the stream is drained).
+            # Streaming: opt into the Gateway's terminal `tokentrimmer.usage`
+            # SSE frame via `X-TokenTrimmer-Stream-Usage: 1` (off by default for
+            # stock OpenAI SDK compatibility). Strip it before the OpenAI parser
+            # sees it and surface its cost on `stream.tt` (None until drained).
             if kwargs.get("stream"):
+                if not any(
+                    k.lower() == "x-tokentrimmer-stream-usage" for k in extra_headers
+                ):
+                    extra_headers["X-TokenTrimmer-Stream-Usage"] = "1"
+                kwargs["extra_headers"] = extra_headers
                 stream = original_create(*args, **kwargs)
                 return _attach_stream_cost(stream)
+
+            if extra_headers:
+                kwargs["extra_headers"] = extra_headers
 
             # Non-streaming: read the per-call raw response so we can parse the
             # X-TokenTrimmer-* headers without any shared mutable state.

@@ -35,8 +35,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::pricing;
 use regex::Regex;
-use tt_preview::pricing;
 
 /// Representative input-token count for the projected per-call cost. Fixed so
 /// numbers are comparable across PRs (real prompt sizes aren't recoverable

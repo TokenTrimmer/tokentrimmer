@@ -768,6 +768,7 @@ impl ChatBuilder<'_> {
             .http
             .post(format!("{}/v1/chat/completions", self.client.base))
             .bearer_auth(&self.client.key)
+            .header("X-TokenTrimmer-Stream-Usage", "1")
             .json(&body);
         let req = apply_tt_headers(req, self.tag.as_deref(), self.cost_limit, self.interactive)?;
         let resp = req.send().await.map_err(Error::Request)?;
