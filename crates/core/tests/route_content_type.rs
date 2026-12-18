@@ -231,6 +231,7 @@ async fn setup(target_model: &str) -> (Arc<Mutex<Vec<String>>>, String, axum::Ro
                 doc_compaction: false,
                 document_lane: false,
                 content_compress: false,
+                canonicalize_tools: false,
                 redact: false,
                 traffic_pct: None,
                 shadow_model: None,

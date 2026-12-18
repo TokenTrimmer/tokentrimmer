@@ -383,6 +383,7 @@ async fn privacy_route_disable_cache_beats_force_write() {
                 doc_compaction: false,
                 document_lane: false,
                 content_compress: false,
+                canonicalize_tools: false,
                 redact: false,
                 traffic_pct: None,
                 shadow_model: None,

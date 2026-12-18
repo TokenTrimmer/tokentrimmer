@@ -233,6 +233,7 @@ fn diff_action() -> RouteAction {
         doc_compaction: false,
         document_lane: false,
         content_compress: false,
+        canonicalize_tools: false,
         redact: false,
         format_switch: None,
         diff: true,

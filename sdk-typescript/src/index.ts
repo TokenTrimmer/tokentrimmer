@@ -95,13 +95,24 @@ import { GatewayMetadata } from './gateway-metadata.js';
 export {
   classifyProviderCacheStatus,
   extractProviderCacheHealth,
+  extractProviderCacheHealthFromUsage,
   providerCacheHealthFromStream,
   warnOnCacheThrash,
   canonicalizeTools,
+  prepareAnthropicCache,
+  prepareOpenAICache,
+  wrapAnthropic,
+  wrapOpenAI,
   type ProviderCacheStatus,
   type ProviderCacheHealth,
   type CacheThrashWarning,
   type WarnOnCacheThrashOptions,
+  type AnthropicCacheTtl,
+  type PrepareAnthropicCacheOptions,
+  type OpenAIPromptCacheRetention,
+  type PrepareOpenAICacheOptions,
+  type WrapAnthropicOptions,
+  type WrapOpenAIOptions,
 } from './cache-health.js';
 
 export {

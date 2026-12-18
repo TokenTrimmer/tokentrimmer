@@ -825,6 +825,9 @@ fn replay_action_caveats(routes: &[ProposedRoute]) -> Vec<String> {
         if action.content_compress {
             retained_only.insert("content_compress");
         }
+        if action.canonicalize_tools {
+            retained_only.insert("canonicalize_tools");
+        }
         if action.redact {
             retained_only.insert("redact");
         }

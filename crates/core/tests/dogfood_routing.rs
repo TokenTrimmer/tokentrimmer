@@ -177,6 +177,7 @@ fn dogfood_routing_store() -> Arc<CachingRoutingStore> {
                 doc_compaction: false,
                 document_lane: false,
                 content_compress: false,
+                canonicalize_tools: false,
                 redact: false,
                 traffic_pct: None,
                 shadow_model: None,

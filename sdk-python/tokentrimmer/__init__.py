@@ -37,14 +37,21 @@ from typing import TYPE_CHECKING, Any
 from tokentrimmer import semconv
 from tokentrimmer.agent import Agent, AgentOutcome, Run, RunUsage
 from tokentrimmer.cache_health import (
+    AnthropicCacheTtl,
     CacheThrashWarning,
+    OpenAIPromptCacheRetention,
     ProviderCacheHealth,
     ProviderCacheStatus,
     canonicalize_tools,
     classify_provider_cache_status,
     extract_provider_cache_health,
+    extract_provider_cache_health_from_usage,
+    prepare_anthropic_cache,
+    prepare_openai_cache,
     provider_cache_health_from_stream,
     warn_on_cache_thrash,
+    wrap_anthropic,
+    wrap_openai,
 )
 from tokentrimmer.client import StreamCost, TokenTrimmer, TokenTrimmerMeta
 from tokentrimmer.gateway_metadata import (
@@ -85,11 +92,18 @@ __all__ = [
     "ProviderCacheStatus",
     "ProviderCacheHealth",
     "CacheThrashWarning",
+    "AnthropicCacheTtl",
+    "OpenAIPromptCacheRetention",
     "classify_provider_cache_status",
     "extract_provider_cache_health",
+    "extract_provider_cache_health_from_usage",
     "provider_cache_health_from_stream",
     "warn_on_cache_thrash",
     "canonicalize_tools",
+    "prepare_anthropic_cache",
+    "prepare_openai_cache",
+    "wrap_anthropic",
+    "wrap_openai",
     "Agent",
     "AgentOutcome",
     "Run",

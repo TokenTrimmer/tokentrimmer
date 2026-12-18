@@ -48,6 +48,13 @@ pub(crate) struct RouteMatch {
     /// content_compress request-pass pipeline before dispatch; off by default
     /// (no pass runs otherwise). A COST lever: suppressed on a paused route.
     pub(crate) content_compress: bool,
+    /// The matched route opted into lossless deterministic tool-schema
+    /// canonicalization (`RouteAction::canonicalize_tools`). When true (or when
+    /// `X-TokenTrimmer-Canonicalize-Tools: 1|true` is sent), `req.tools` is
+    /// sorted stably by name with canonicalized schema keys and preserved
+    /// trailing Anthropic `cache_control` breakpoints before cache-key
+    /// derivation and dispatch. Suppressed on a paused route; off by default.
+    pub(crate) canonicalize_tools: bool,
     /// The matched route opted into the Document Lane post-match distillation
     /// seam (`RouteAction::document_lane`, Document Lane D4c). When true the
     /// gateway converts every eligible media part before target-provider setup;
@@ -164,6 +171,7 @@ impl RouteMatch {
             compress: false,
             doc_compaction: false,
             content_compress: false,
+            canonicalize_tools: false,
             document_lane: false,
             format_switch: None,
             diff: false,
@@ -467,6 +475,7 @@ pub(crate) async fn apply_routing(
     let compress = m.then.compress;
     let doc_compaction = m.then.doc_compaction;
     let content_compress = m.then.content_compress;
+    let canonicalize_tools = m.then.canonicalize_tools;
     let document_lane = m.then.document_lane;
     let redact = m.then.redact;
     let format_switch = m.then.format_switch.clone();
@@ -572,6 +581,7 @@ pub(crate) async fn apply_routing(
             compress,
             doc_compaction,
             content_compress,
+            canonicalize_tools,
             document_lane,
             redact,
             format_switch,

@@ -347,6 +347,7 @@ async fn app_with_flex_route(
                 doc_compaction: false,
                 document_lane: false,
                 content_compress: false,
+                canonicalize_tools: false,
                 redact: false,
                 traffic_pct: None,
                 shadow_model: None,

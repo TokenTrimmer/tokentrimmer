@@ -2904,6 +2904,7 @@ async fn run_gateway(config: tt_config::Config) -> anyhow::Result<()> {
                     doc_compaction: false,
                     document_lane: false,
                     content_compress: false,
+                    canonicalize_tools: false,
                     redact: false,
                     traffic_pct: None,
                     shadow_model: None,

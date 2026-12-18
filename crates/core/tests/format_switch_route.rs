@@ -248,6 +248,7 @@ async fn app_with_format_switch_route(format_switch: Option<&str>) -> Harness {
                 doc_compaction: false,
                 document_lane: false,
                 content_compress: false,
+                canonicalize_tools: false,
                 redact: false,
                 format_switch: format_switch.map(str::to_string),
                 minify_json: false,

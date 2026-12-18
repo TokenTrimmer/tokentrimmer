@@ -311,6 +311,7 @@ mod tests {
                 doc_compaction: true,
                 document_lane: true,
                 content_compress: true,
+                canonicalize_tools: false,
                 redact: false,
                 traffic_pct: None,
                 shadow_model: None,

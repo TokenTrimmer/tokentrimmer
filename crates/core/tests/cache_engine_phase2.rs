@@ -482,3 +482,198 @@ async fn canonicalize_tools_header_preserves_trailing_cache_control_on_messages(
         Some("1h")
     );
 }
+
+async fn build_routed_app(
+    id: &'static str,
+    model_id: &'static str,
+    pricing: ModelPricing,
+    canonicalize_tools: bool,
+) -> (axum::Router, String, Arc<Mutex<Vec<ChatCompletionRequest>>>) {
+    use tt_auth::{
+        keys::{issue, Environment},
+        InMemoryKeyStore, KeyStore,
+    };
+    use tt_routing::{
+        CachingRoutingStore, InMemoryRoutingStore, Route, RouteAction, RouteConditions,
+        RoutingStore,
+    };
+    use tt_telemetry::audit::{Actor, InMemoryAuditWriter};
+    use uuid::Uuid;
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(CapturingProvider {
+        id,
+        model_id,
+        pricing,
+        usage: Usage::default(),
+        captured: Arc::clone(&captured),
+    }));
+
+    let org_id = Uuid::now_v7();
+    let raw_key_store = InMemoryKeyStore::new();
+    let audit = InMemoryAuditWriter::new();
+    let plaintext = issue(
+        &raw_key_store,
+        &audit,
+        org_id,
+        "route-canon-key",
+        Environment::Live,
+        Actor::System,
+    )
+    .await
+    .expect("issue key")
+    .plaintext;
+    let key_store: Arc<dyn KeyStore> = Arc::new(raw_key_store);
+
+    let routes = Arc::new(InMemoryRoutingStore::new());
+    routes.set_routes(
+        org_id,
+        vec![Route {
+            id: Uuid::now_v7(),
+            name: "route-canonicalize-tools".into(),
+            priority: 100,
+            enabled: true,
+            paused: false,
+            when: RouteConditions {
+                model_in: vec![model_id.into()],
+                ..Default::default()
+            },
+            then: RouteAction {
+                target_model: Some(model_id.into()),
+                canonicalize_tools,
+                ..Default::default()
+            },
+        }],
+    );
+
+    let state = AppState::new(registry)
+        .with_key_store(key_store)
+        .with_routing_store(Arc::new(CachingRoutingStore::new(
+            routes as Arc<dyn RoutingStore>,
+        )));
+    (build_router(state), plaintext, captured)
+}
+
+#[tokio::test]
+async fn route_canonicalize_tools_modifier_triggers_on_chat_completions_without_header() {
+    let payload = r#"{
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "zeta_tool",
+                    "description": "Z",
+                    "parameters": {"type": "object", "properties": {"z": {"type": "string"}, "a": {"type": "number"}}}
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "alpha_tool",
+                    "description": "A",
+                    "parameters": {"properties": {"x": {"type": "string"}}, "type": "object"}
+                }
+            }
+        ]
+    }"#;
+
+    let (app_on, key_on, cap_on) =
+        build_routed_app("openai", "gpt-5.4", openai_pricing(), true).await;
+    let resp_on = app_on
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {key_on}"))
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_on.status(), StatusCode::OK);
+    {
+        let rec_on = cap_on.lock().unwrap();
+        assert_eq!(rec_on.len(), 1);
+        assert_eq!(rec_on[0].tools[0].function.name, "alpha_tool");
+        assert_eq!(rec_on[0].tools[1].function.name, "zeta_tool");
+    }
+
+    let (app_off, key_off, cap_off) =
+        build_routed_app("openai", "gpt-5.4", openai_pricing(), false).await;
+    let resp_off = app_off
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {key_off}"))
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_off.status(), StatusCode::OK);
+    let rec_off = cap_off.lock().unwrap();
+    assert_eq!(rec_off.len(), 1);
+    assert_eq!(rec_off[0].tools[0].function.name, "zeta_tool");
+    assert_eq!(rec_off[0].tools[1].function.name, "alpha_tool");
+}
+
+#[tokio::test]
+async fn route_canonicalize_tools_modifier_preserves_trailing_cache_control_on_messages_without_header(
+) {
+    let (app, key, captured) =
+        build_routed_app("anthropic", "claude-sonnet-4-6", sonnet_pricing(), true).await;
+
+    let payload = r#"{
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 128,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {
+                "name": "write_file",
+                "description": "Write",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "body": {"type": "string"}}}
+            },
+            {
+                "name": "read_file",
+                "description": "Read",
+                "input_schema": {"properties": {"path": {"type": "string"}}, "type": "object"},
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            }
+        ]
+    }"#;
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-api-key", key)
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let recorded = captured.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let anthropic =
+        tt_provider_anthropic::translate::translate_request(recorded[0].clone()).unwrap();
+    assert_eq!(anthropic.tools[0].name, "read_file");
+    assert!(anthropic.tools[0].cache_control.is_none());
+    assert_eq!(anthropic.tools[1].name, "write_file");
+    assert_eq!(
+        anthropic.tools[1]
+            .cache_control
+            .as_ref()
+            .and_then(|c| c.ttl.as_deref()),
+        Some("1h")
+    );
+}
