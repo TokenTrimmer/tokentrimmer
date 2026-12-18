@@ -49,6 +49,10 @@ pub struct BudgetFile {
 pub struct GlobalBudget {
     /// Ceiling on the whole-PR net projected per-call delta (USD).
     pub max_pr_delta_usd: f64,
+    /// When `true`, budget exceedances are reported as advisories instead of
+    /// failing the PR check.
+    #[serde(default)]
+    pub warn_only: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -76,6 +80,12 @@ impl BudgetFile {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.global.is_none() && self.globs.is_empty()
+    }
+
+    /// True when `[global].warn_only = true` is set (advisory-only reporting).
+    #[must_use]
+    pub fn is_warn_only(&self) -> bool {
+        self.global.as_ref().is_some_and(|g| g.warn_only)
     }
 }
 
@@ -132,10 +142,22 @@ pub const BUDGET_GATE_SUBSTRING: &str = "Budget exceeded";
 /// summary. Empty input → an empty string (no section, no false alarm).
 #[must_use]
 pub fn format_violations(violations: &[Violation]) -> String {
+    format_violations_with_mode(violations, false)
+}
+
+/// Render budget violations as a markdown section, switching the heading to an
+/// advisory notice when `warn_only` is `true` so CI gates that grep for
+/// [`BUDGET_GATE_SUBSTRING`] do not fail the check in advisory mode.
+#[must_use]
+pub fn format_violations_with_mode(violations: &[Violation], warn_only: bool) -> String {
     if violations.is_empty() {
         return String::new();
     }
-    let mut out = format!("\n### 🚫 {BUDGET_GATE_SUBSTRING}\n\n");
+    let mut out = if warn_only {
+        "\n### ⚠️ Budget advisory (warn_only)\n\n".to_string()
+    } else {
+        format!("\n### 🚫 {BUDGET_GATE_SUBSTRING}\n\n")
+    };
     for v in violations {
         match v {
             Violation::GlobalDelta { net_usd, limit_usd } => {
@@ -276,6 +298,7 @@ mod tests {
         let budgets = BudgetFile {
             global: Some(GlobalBudget {
                 max_pr_delta_usd: 0.05,
+                warn_only: false,
             }),
             globs: BTreeMap::new(),
         };
@@ -306,8 +329,22 @@ max_pr_delta_usd = 0.05
 max_call_usd = 0.02
 "#;
         let b: BudgetFile = toml::from_str(toml).unwrap();
+        assert!(!b.is_warn_only());
         assert_eq!(b.global.unwrap().max_pr_delta_usd, 0.05);
         assert_eq!(b.globs["src/routes/**"].max_call_usd, 0.02);
+        // Advisory mode (`warn_only = true`) parses cleanly and avoids tripping the gate string.
+        let advisory: BudgetFile =
+            toml::from_str("[global]\nmax_pr_delta_usd = 5.0\nwarn_only = true\n").unwrap();
+        assert!(advisory.is_warn_only());
+        let rendered_advisory = format_violations_with_mode(
+            &[Violation::GlobalDelta {
+                net_usd: 6.0,
+                limit_usd: 5.0,
+            }],
+            true,
+        );
+        assert!(rendered_advisory.contains("Budget advisory"));
+        assert!(!rendered_advisory.contains(BUDGET_GATE_SUBSTRING));
         // A typo'd key must fail loudly, not silently disable a budget.
         assert!(toml::from_str::<BudgetFile>("[global]\nmax_delta = 1.0\n").is_err());
     }

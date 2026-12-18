@@ -964,7 +964,7 @@ impl TrackedEventStream {
         // negative-savings entry already subtracted from `saved_usd` pre-clamp
         // — surfaced so streaming clients see the bust MAGNITUDE, not just the
         // reduced headline (parity with `x-tokentrimmer-cache-bust-usd`).
-        let json = serde_json::json!({
+        let mut payload = serde_json::json!({
             "cost_usd": cost_usd,
             "baseline_cost_usd": baseline_cost_usd,
             "saved_usd": saved_usd,
@@ -990,8 +990,36 @@ impl TrackedEventStream {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "cached_tokens": usage.cached_tokens,
-        })
-        .to_string();
+        });
+        if self.panel.is_none() {
+            let read_tokens = usage
+                .cache_read_tokens
+                .map(|v| v.max(0) as u64)
+                .unwrap_or_else(|| usage.cached_tokens.max(0) as u64);
+            let write_tokens = usage
+                .cache_creation_tokens
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+            if let Some(status) =
+                crate::routes::chat::classify_provider_cache_status(read_tokens, write_tokens)
+            {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "provider_cache_read_tokens".to_string(),
+                        serde_json::json!(read_tokens),
+                    );
+                    obj.insert(
+                        "provider_cache_write_tokens".to_string(),
+                        serde_json::json!(write_tokens),
+                    );
+                    obj.insert(
+                        "provider_cache_status".to_string(),
+                        serde_json::json!(status),
+                    );
+                }
+            }
+        }
+        let json = payload.to_string();
         Some(Event::default().event("tokentrimmer.usage").data(json))
     }
 }
@@ -3051,5 +3079,97 @@ mod tests {
             cost > folded,
             "premium not applied: cost={cost} folded={folded}"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_usage_frame_includes_provider_cache_visibility_when_nonzero_and_omits_when_zero() {
+        let pricing = ModelPricing {
+            input_per_million: 3.0,
+            output_per_million: 15.0,
+            cached_input_per_million: Some(0.3),
+            cache_write_per_million: Some(3.75),
+            batch_input_per_million: None,
+            batch_output_per_million: None,
+            flex_input_per_million: None,
+            flex_output_per_million: None,
+            prompt_cache_min_tokens: None,
+            effective_at: chrono::DateTime::UNIX_EPOCH,
+            verified_at: None,
+        };
+
+        let run_with_usage = |usage: Usage| {
+            let pricing = pricing.clone();
+            async move {
+                let chunks = vec![Ok(ChatCompletionChunk {
+                    id: "chatcmpl-cache-vis".into(),
+                    object: "chat.completion.chunk".into(),
+                    created: 1,
+                    model: "claude-sonnet-4-6".into(),
+                    choices: vec![ChunkChoice {
+                        index: 0,
+                        delta: ChunkDelta {
+                            content: Some("ok".into()),
+                            ..Default::default()
+                        },
+                        finish_reason: Some("stop".into()),
+                        extra: Default::default(),
+                    }],
+                    usage: Some(usage),
+                    extra: Default::default(),
+                })];
+                let mut s = tracked_event_stream(
+                    futures::stream::iter(chunks).boxed(),
+                    Some(pricing),
+                    None,
+                );
+                s.emit_usage_event = true;
+                let body = sse_body(s).await;
+                let mut lines = body.lines();
+                while let Some(line) = lines.next() {
+                    if line.trim() == "event: tokentrimmer.usage" {
+                        let data_line = lines
+                            .find(|l| l.starts_with("data:"))
+                            .expect("usage event has data line");
+                        return serde_json::from_str::<serde_json::Value>(
+                            data_line.trim_start_matches("data:").trim(),
+                        )
+                        .expect("valid JSON");
+                    }
+                }
+                panic!("missing tokentrimmer.usage event in:\n{body}");
+            }
+        };
+
+        // Thrash: write > read > 0
+        let thrash = run_with_usage(Usage {
+            prompt_tokens: 2000,
+            completion_tokens: 50,
+            total_tokens: 2050,
+            cached_tokens: 300,
+            cache_read_input_tokens: Some(300),
+            cache_creation_input_tokens: Some(1200),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
+        })
+        .await;
+        assert_eq!(thrash["provider_cache_read_tokens"], 300);
+        assert_eq!(thrash["provider_cache_write_tokens"], 1200);
+        assert_eq!(thrash["provider_cache_status"], "thrash");
+
+        // Zero cache tokens: additive fields omitted
+        let none = run_with_usage(Usage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 120,
+            cached_tokens: 0,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
+        })
+        .await;
+        assert!(none.get("provider_cache_read_tokens").is_none());
+        assert!(none.get("provider_cache_write_tokens").is_none());
+        assert!(none.get("provider_cache_status").is_none());
     }
 }

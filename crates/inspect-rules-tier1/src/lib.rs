@@ -10,6 +10,7 @@ pub use rules::CacheAnthropicPromptCacheMissingRule;
 pub use rules::CacheAnthropicToolsNotCachedRule;
 pub use rules::CacheNonDeterministicToolsRule;
 pub use rules::CacheOpenaiPromptCacheEligibleRule;
+pub use rules::CacheOpenaiPromptCacheKeyMissingRule;
 pub use rules::ConfigAgentsMdContainsSecretsRule;
 pub use rules::ConfigAgentsMdTooLongRule;
 pub use rules::ConfigNoAgentsMdRule;
@@ -67,6 +68,8 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         // Phase-3 prompt-cache hygiene rules.
         Box::new(CacheAnthropicBreakpointOverflowRule::new()),
         Box::new(CacheNonDeterministicToolsRule::new()),
+        // Phase-5 OpenAI prompt-cache shard locality rule.
+        Box::new(CacheOpenaiPromptCacheKeyMissingRule::new()),
     ]
 }
 

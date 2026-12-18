@@ -3446,12 +3446,13 @@ fn run_cost_diff(
     // a global `max_pr_delta_usd` cap. A pointed budget file is a money gate, so
     // a missing/malformed file is a hard error (load returns Err), and any
     // violation fails the check below.
-    let budget_violations = match budget_file {
+    let (budget_violations, budget_warn_only) = match budget_file {
         Some(p) => {
             let budgets = tt_cli::budgets::BudgetFile::load(p)?;
-            tt_cli::budgets::check(&report, &budgets)
+            let warn_only = budgets.is_warn_only();
+            (tt_cli::budgets::check(&report, &budgets), warn_only)
         }
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
 
     let formatted = match output_format_for(output) {
@@ -3462,7 +3463,10 @@ fn run_cost_diff(
         OutputFormat::Markdown | OutputFormat::Sarif => {
             let mut md = tt_cli::cost_diff::format_markdown_with_profile(&report, &profile);
             // Append any budget-violation section (empty string when none).
-            md.push_str(&tt_cli::budgets::format_violations(&budget_violations));
+            md.push_str(&tt_cli::budgets::format_violations_with_mode(
+                &budget_violations,
+                budget_warn_only,
+            ));
             md
         }
     };
@@ -3504,7 +3508,7 @@ fn run_cost_diff(
             report.net_projected_usd
         );
     }
-    if !budget_violations.is_empty() {
+    if !budget_violations.is_empty() && !budget_warn_only {
         anyhow::bail!(
             "{} cost-budget violation(s) — see the report (remove --budget-file to report only)",
             budget_violations.len()

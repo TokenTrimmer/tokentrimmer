@@ -4,21 +4,24 @@
 //! and diff/budget gates — zero async runtime, database, HTTP/TLS, or gateway
 //! dependencies — so CI checks install and execute in seconds.
 //!
-//! Accepts both `tt-inspect <path> [flags]` and `tt-inspect inspect <path> [flags]`
-//! (drop-in compatible with `tt inspect ...` invocations).
+//! Accepts `tt-inspect <path> [flags]`, `tt-inspect inspect <path> [flags]`
+//! (drop-in compatible with `tt inspect ...` invocations), and
+//! `tt-inspect init [flags]` (1-command CI & budget scaffolder).
 
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use tt_inspect_cli::init::{InitOptions, ProviderChoice, RepoVisibility};
 use tt_inspect_core::Severity;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "tt-inspect",
     version,
-    about = "Scan codebases for LLM token waste and gate PRs on projected model cost diffs."
+    about = "Scan codebases for LLM token waste and gate PRs on projected model cost diffs.",
+    after_help = "Subcommands:\n  tt-inspect init [OPTIONS]    Scaffold .tokentrimmer/budgets.toml and a GitHub Actions workflow\n  tt-inspect inspect [PATH]    Alias for `tt-inspect [PATH]` (drop-in parity with `tt inspect`)"
 )]
 struct Args {
     /// Path to scan (rule mode) or to scope the diff to (`--cost-diff` mode).
@@ -58,6 +61,96 @@ struct Args {
     /// Accepted for parity with `tt inspect --no-color`.
     #[arg(long)]
     no_color: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliProvider {
+    Auto,
+    Anthropic,
+    Openai,
+    Both,
+}
+
+impl From<CliProvider> for ProviderChoice {
+    fn from(value: CliProvider) -> Self {
+        match value {
+            CliProvider::Auto => ProviderChoice::Auto,
+            CliProvider::Anthropic => ProviderChoice::Anthropic,
+            CliProvider::Openai => ProviderChoice::Openai,
+            CliProvider::Both => ProviderChoice::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliVisibility {
+    Private,
+    Public,
+}
+
+impl From<CliVisibility> for RepoVisibility {
+    fn from(value: CliVisibility) -> Self {
+        match value {
+            CliVisibility::Private => RepoVisibility::Private,
+            CliVisibility::Public => RepoVisibility::Public,
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tt-inspect init",
+    version,
+    about = "Scaffold .tokentrimmer/budgets.toml and a least-privilege GitHub Actions workflow."
+)]
+struct InitArgs {
+    /// Target repository directory.
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    path: PathBuf,
+
+    /// Provider SDK hint (`auto` scans repo source files for Anthropic/OpenAI imports).
+    #[arg(long, value_enum, default_value_t = CliProvider::Auto)]
+    provider: CliProvider,
+
+    /// Repository visibility: `private` uses PR comment findings (no GHAS required);
+    /// `public` enables SARIF Code Scanning upload.
+    #[arg(long, value_enum, default_value_t = CliVisibility::Private)]
+    visibility: CliVisibility,
+
+    /// Advisory mode: report cost increases and budget exceedances without failing PRs.
+    #[arg(long)]
+    advisory: bool,
+
+    /// Ceiling for `[global].max_pr_delta_usd` in `.tokentrimmer/budgets.toml`.
+    #[arg(long, default_value_t = 5.0)]
+    max_pr_delta_usd: f64,
+
+    /// Ceiling for `[globs."src/**"].max_call_usd` in `.tokentrimmer/budgets.toml`.
+    #[arg(long, default_value_t = 0.25)]
+    max_call_usd: f64,
+
+    /// Overwrite existing `.tokentrimmer/budgets.toml` or workflow files.
+    #[arg(long)]
+    force: bool,
+
+    /// Print what would be written without creating or modifying any files.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl From<&InitArgs> for InitOptions {
+    fn from(a: &InitArgs) -> Self {
+        Self {
+            path: a.path.clone(),
+            provider: a.provider.into(),
+            visibility: a.visibility.into(),
+            advisory: a.advisory,
+            max_pr_delta_usd: a.max_pr_delta_usd,
+            max_call_usd: a.max_call_usd,
+            force: a.force,
+            dry_run: a.dry_run,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,12 +270,13 @@ fn run_cost_diff(
     let profile = tt_inspect_cli::cost_diff::CostProfile::load_from_repo(&repo_root);
     let report = tt_inspect_cli::cost_diff::analyze_with_profile(&diff_text, &profile);
 
-    let budget_violations = match budget_file {
+    let (budget_violations, budget_warn_only) = match budget_file {
         Some(p) => {
             let budgets = tt_inspect_cli::budgets::BudgetFile::load(p)?;
-            tt_inspect_cli::budgets::check(&report, &budgets)
+            let warn_only = budgets.is_warn_only();
+            (tt_inspect_cli::budgets::check(&report, &budgets), warn_only)
         }
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
 
     let formatted = match output_format_for(output) {
@@ -190,8 +284,9 @@ fn run_cost_diff(
             .unwrap_or_else(|e| format!("{{\"error\":\"serialize: {e}\"}}")),
         OutputFormat::Markdown | OutputFormat::Sarif => {
             let mut md = tt_inspect_cli::cost_diff::format_markdown_with_profile(&report, &profile);
-            md.push_str(&tt_inspect_cli::budgets::format_violations(
+            md.push_str(&tt_inspect_cli::budgets::format_violations_with_mode(
                 &budget_violations,
+                budget_warn_only,
             ));
             md
         }
@@ -224,7 +319,7 @@ fn run_cost_diff(
             report.net_projected_usd
         );
     }
-    if !budget_violations.is_empty() {
+    if !budget_violations.is_empty() && !budget_warn_only {
         anyhow::bail!(
             "{} cost-budget violation(s) — see the report (remove --budget-file to report only)",
             budget_violations.len()
@@ -233,8 +328,35 @@ fn run_cost_diff(
     Ok(())
 }
 
-fn normalized_argv() -> Vec<String> {
-    let mut raw: Vec<String> = std::env::args().collect();
+fn run_init(args: &InitArgs) -> anyhow::Result<()> {
+    let opts = InitOptions::from(args);
+    let outcome = tt_inspect_cli::init::scaffold(&opts)?;
+
+    println!("TokenTrimmer Inspect init");
+    println!("  Provider: {}", outcome.provider.label());
+    for file in &outcome.files {
+        println!(
+            "  [{}] {}",
+            file.status.label(),
+            file.relative_path.display()
+        );
+    }
+
+    if args.dry_run {
+        for file in &outcome.files {
+            println!(
+                "\n--- {} ---\n{}",
+                file.relative_path.display(),
+                file.content
+            );
+        }
+    }
+
+    println!("\nNext: run `tt-inspect .` to check prompt-cache and spend patterns locally.");
+    Ok(())
+}
+
+fn normalize_inspect_argv(mut raw: Vec<String>) -> Vec<String> {
     // Allow drop-in `tt-inspect inspect <path> ...` syntax alongside `tt-inspect <path> ...`.
     if raw.get(1).is_some_and(|arg| arg == "inspect") {
         raw.remove(1);
@@ -242,8 +364,25 @@ fn normalized_argv() -> Vec<String> {
     raw
 }
 
+fn init_argv_if_requested(raw: &[String]) -> Option<Vec<String>> {
+    if raw.get(1).is_some_and(|arg| arg == "init") {
+        let mut out = Vec::with_capacity(raw.len().saturating_sub(1));
+        out.push("tt-inspect init".to_string());
+        out.extend(raw.iter().skip(2).cloned());
+        Some(out)
+    } else {
+        None
+    }
+}
+
 fn main() -> anyhow::Result<()> {
-    let args = Args::parse_from(normalized_argv());
+    let raw: Vec<String> = std::env::args().collect();
+    if let Some(init_argv) = init_argv_if_requested(&raw) {
+        let init_args = InitArgs::parse_from(init_argv);
+        return run_init(&init_args);
+    }
+
+    let args = Args::parse_from(normalize_inspect_argv(raw));
     if args.cost_diff {
         run_cost_diff(
             &args.path,
@@ -352,5 +491,80 @@ mod tests {
             .filter(|l| l.starts_with("| 🟠") || l.starts_with("| 🟡"))
             .count();
         assert_eq!(row_count, 25);
+    }
+
+    #[test]
+    fn cli_preserves_direct_and_inspect_subcommand_compatibility() {
+        let direct_raw = vec![
+            "tt-inspect".to_string(),
+            ".".to_string(),
+            "--fail-on".to_string(),
+            "medium".to_string(),
+        ];
+        assert!(init_argv_if_requested(&direct_raw).is_none());
+        let direct = Args::try_parse_from(normalize_inspect_argv(direct_raw)).unwrap();
+        assert_eq!(direct.path, ".");
+        assert_eq!(direct.fail_on, "medium");
+        assert!(!direct.cost_diff);
+
+        let compat_raw = vec![
+            "tt-inspect".to_string(),
+            "inspect".to_string(),
+            "src".to_string(),
+            "--cost-diff".to_string(),
+            "--base".to_string(),
+            "origin/main".to_string(),
+        ];
+        assert!(init_argv_if_requested(&compat_raw).is_none());
+        let compat = Args::try_parse_from(normalize_inspect_argv(compat_raw)).unwrap();
+        assert_eq!(compat.path, "src");
+        assert!(compat.cost_diff);
+        assert_eq!(compat.base, "origin/main");
+    }
+
+    #[test]
+    fn cli_dispatches_init_subcommand_with_defaults_and_flags() {
+        let defaults_raw = vec!["tt-inspect".to_string(), "init".to_string()];
+        let init_argv = init_argv_if_requested(&defaults_raw).expect("must detect init");
+        let parsed = InitArgs::try_parse_from(init_argv).unwrap();
+        assert_eq!(parsed.path, PathBuf::from("."));
+        assert_eq!(parsed.provider, CliProvider::Auto);
+        assert_eq!(parsed.visibility, CliVisibility::Private);
+        assert!(!parsed.advisory);
+        assert_eq!(parsed.max_pr_delta_usd, 5.0);
+        assert_eq!(parsed.max_call_usd, 0.25);
+        assert!(!parsed.force);
+        assert!(!parsed.dry_run);
+
+        let custom_raw: Vec<String> = [
+            "tt-inspect",
+            "init",
+            "--path",
+            "/tmp/repo",
+            "--provider",
+            "both",
+            "--visibility",
+            "public",
+            "--advisory",
+            "--max-pr-delta-usd",
+            "1.25",
+            "--max-call-usd",
+            "0.05",
+            "--force",
+            "--dry-run",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let custom_argv = init_argv_if_requested(&custom_raw).expect("must detect init");
+        let custom = InitArgs::try_parse_from(custom_argv).unwrap();
+        assert_eq!(custom.path, PathBuf::from("/tmp/repo"));
+        assert_eq!(custom.provider, CliProvider::Both);
+        assert_eq!(custom.visibility, CliVisibility::Public);
+        assert!(custom.advisory);
+        assert_eq!(custom.max_pr_delta_usd, 1.25);
+        assert_eq!(custom.max_call_usd, 0.05);
+        assert!(custom.force);
+        assert!(custom.dry_run);
     }
 }

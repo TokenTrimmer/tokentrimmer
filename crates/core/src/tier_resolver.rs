@@ -140,7 +140,7 @@ pub trait TierResolver: Send + Sync {
 ///   tier has `monthly_cap_usd: None` (overage-billed); a user-set value adds
 ///   the hard spend stop the pricing FAQ promises.
 /// * `monthly_request_cap` — **only tightens**, never loosens. The Free tier's
-///   10 000/mo hard-stop must survive a user setting a *larger* request cap, so
+///   25 000/mo hard-stop must survive a user setting a *larger* request cap, so
 ///   we take the `min` of the existing and user values.
 ///
 /// `None` on a field leaves that dimension untouched. Pure + unit-tested; the
@@ -621,12 +621,12 @@ mod tests {
 
     #[test]
     fn cap_override_request_cap_only_tightens() {
-        // Free has a 10 000/mo hard stop; a *larger* user value must NOT loosen it.
+        // Free has a 25 000/mo hard stop; a *larger* user value must NOT loosen it.
         let mut free = BudgetLimits::free_tier();
         apply_cap_override(&mut free, None, Some(50_000), BreachPolicy::Block);
         assert_eq!(
             free.monthly_request_cap,
-            Some(10_000),
+            Some(25_000),
             "must not loosen Free cap"
         );
         // A smaller value tightens.

@@ -245,14 +245,14 @@ fn every_rule_has_min_fixtures_and_detects_correctly() {
     check_config_no_agents_md();
 }
 
-/// Verify `all_rules()` returns exactly 25 rules.
+/// Verify `all_rules()` returns exactly 26 rules.
 #[test]
-fn all_rules_count_is_25() {
+fn all_rules_count_is_26() {
     let rules = all_rules();
     assert_eq!(
         rules.len(),
-        25,
-        "all_rules() should return 25 rules, got {}",
+        26,
+        "all_rules() should return 26 rules, got {}",
         rules.len()
     );
 }
@@ -286,6 +286,7 @@ fn rule_ids_are_stable() {
         "raw-document-to-vision-model",
         "cache-anthropic-breakpoint-overflow",
         "cache-non-deterministic-tools",
+        "cache-openai-prompt-cache-key-missing",
     ];
     let rule_ids: Vec<&str> = all_rules().iter().map(|r| r.id()).collect();
     // Check all expected IDs are present.

@@ -624,6 +624,8 @@ pub async fn handler(
             // so the per-leg breakdown is injected here at the serialization
             // boundary. `None` on every non-panel dispatch ⇒ the typed response
             // is serialized byte-identically (off-by-default invariant).
+            let is_panel = panel_body.is_some();
+            let response_usage = response.usage.clone();
             let mut http_response = match panel_body {
                 Some(panel_value) => {
                     // Serialize the typed response, then graft the panel object
@@ -649,6 +651,9 @@ pub async fn handler(
                 &model_used,
                 &cost_breakdown,
             );
+            if !is_panel {
+                attach_provider_cache_headers(http_response.headers_mut(), &response_usage);
+            }
             if let Ok(v) = cache_state.parse() {
                 http_response
                     .headers_mut()
@@ -849,6 +854,67 @@ pub(crate) fn attach_cost_headers(
             headers.insert(*name, v);
         }
     }
+}
+
+/// Deterministic prompt-cache status classification for provider usage counts.
+///
+/// Returns `None` when both `read_tokens` and `write_tokens` are `0` so callers
+/// omit provider-cache visibility headers/fields on non-cached models (zero
+/// extra header noise).
+#[must_use]
+pub(crate) fn classify_provider_cache_status(
+    read_tokens: u64,
+    write_tokens: u64,
+) -> Option<&'static str> {
+    match (read_tokens, write_tokens) {
+        (0, 0) => None,
+        (r, 0) if r > 0 => Some("hit"),
+        (0, w) if w > 0 => Some("write"),
+        (r, w) if r >= w => Some("hit-and-write"),
+        _ => Some("thrash"),
+    }
+}
+
+/// Extract `(read_tokens, write_tokens)` from provider [`tt_shared::Usage`].
+///
+/// Prefers `cache_read_input_tokens` when reported and falls back to the
+/// folded `cached_tokens` count (for providers/tests that only populate
+/// `cached_tokens`).
+#[must_use]
+pub(crate) fn provider_cache_token_counts(usage: &tt_shared::Usage) -> (u64, u64) {
+    let read = usage.cache_read_input_tokens.unwrap_or(usage.cached_tokens);
+    let write = usage.cache_creation_input_tokens.unwrap_or(0);
+    (read, write)
+}
+
+/// Attach real-time provider prompt-cache visibility headers on forwarded
+/// non-streaming responses whenever provider usage reports prompt-cache reads
+/// or writes (`read > 0 || write > 0`).
+///
+/// Emits:
+/// - `X-TokenTrimmer-Provider-Cache-Read-Tokens`
+/// - `X-TokenTrimmer-Provider-Cache-Write-Tokens`
+/// - `X-TokenTrimmer-Provider-Cache-Status` (`hit` | `hit-and-write` | `thrash` | `write`)
+///
+/// Omitted completely when both read and write counts are `0`.
+pub(crate) fn attach_provider_cache_headers(
+    headers: &mut axum::http::HeaderMap,
+    usage: &tt_shared::Usage,
+) {
+    let (read, write) = provider_cache_token_counts(usage);
+    let Some(status) = classify_provider_cache_status(read, write) else {
+        return;
+    };
+    if let Ok(v) = read.to_string().parse() {
+        headers.insert("x-tokentrimmer-provider-cache-read-tokens", v);
+    }
+    if let Ok(v) = write.to_string().parse() {
+        headers.insert("x-tokentrimmer-provider-cache-write-tokens", v);
+    }
+    headers.insert(
+        "x-tokentrimmer-provider-cache-status",
+        axum::http::HeaderValue::from_static(status),
+    );
 }
 
 /// Bridge a [`CostBreakdown`] + token counts to the telemetry crate's
@@ -4072,6 +4138,86 @@ mod provider_cache_attribution_tests {
             (scaled.provider_cache_saved_usd - base.provider_cache_saved_usd * 1.05).abs() < 1e-9,
             "provider_cache_saved must scale by the fee multiplier"
         );
+    }
+
+    #[test]
+    fn provider_cache_status_classifies_all_four_states_and_omits_zero() {
+        assert_eq!(classify_provider_cache_status(0, 0), None);
+        assert_eq!(classify_provider_cache_status(1_500, 0), Some("hit"));
+        assert_eq!(
+            classify_provider_cache_status(1_500, 500),
+            Some("hit-and-write")
+        );
+        // Tie (read == write > 0) classifies as hit-and-write (`read >= write`).
+        assert_eq!(
+            classify_provider_cache_status(500, 500),
+            Some("hit-and-write")
+        );
+        assert_eq!(classify_provider_cache_status(200, 1_500), Some("thrash"));
+        assert_eq!(classify_provider_cache_status(0, 1_500), Some("write"));
+    }
+
+    #[test]
+    fn provider_cache_headers_attached_for_all_four_statuses_and_omitted_when_zero() {
+        let cases = [
+            // (cache_read_input_tokens, cached_tokens, cache_creation_input_tokens, expected_read, expected_write, expected_status)
+            (Some(1200), 1200, None, Some("1200"), Some("0"), Some("hit")),
+            // Fallback to folded `cached_tokens` when `cache_read_input_tokens` is None.
+            (None, 800, Some(0), Some("800"), Some("0"), Some("hit")),
+            (
+                Some(1200),
+                1200,
+                Some(400),
+                Some("1200"),
+                Some("400"),
+                Some("hit-and-write"),
+            ),
+            (
+                Some(400),
+                400,
+                Some(1200),
+                Some("400"),
+                Some("1200"),
+                Some("thrash"),
+            ),
+            (Some(0), 0, Some(900), Some("0"), Some("900"), Some("write")),
+            // Both zero → all three headers omitted.
+            (Some(0), 0, Some(0), None, None, None),
+            (None, 0, None, None, None, None),
+        ];
+
+        for (read_opt, cached, write_opt, exp_read, exp_write, exp_status) in cases {
+            let mut headers = axum::http::HeaderMap::new();
+            let usage = Usage {
+                prompt_tokens: 2000,
+                completion_tokens: 100,
+                total_tokens: 2100,
+                cached_tokens: cached,
+                cache_creation_input_tokens: write_opt,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
+                cache_read_input_tokens: read_opt,
+            };
+            attach_provider_cache_headers(&mut headers, &usage);
+            assert_eq!(
+                headers
+                    .get("x-tokentrimmer-provider-cache-read-tokens")
+                    .and_then(|v| v.to_str().ok()),
+                exp_read
+            );
+            assert_eq!(
+                headers
+                    .get("x-tokentrimmer-provider-cache-write-tokens")
+                    .and_then(|v| v.to_str().ok()),
+                exp_write
+            );
+            assert_eq!(
+                headers
+                    .get("x-tokentrimmer-provider-cache-status")
+                    .and_then(|v| v.to_str().ok()),
+                exp_status
+            );
+        }
     }
 }
 

@@ -70,11 +70,11 @@ mint_tier() {
   printf '%s %s\n' "$m" "$a"
 }
 
-read -r PRO_M PRO_A < <(mint_tier "TokenTrimmer Pro" 9900 pro \
+read -r PRO_M PRO_A < <(mint_tier "TokenTrimmer Pro" 4900 pro \
   "Up to 500K req/mo, 90d retention, CSV/JSON export, L1 + L2 cache")
-read -r TEAM_M TEAM_A < <(mint_tier "TokenTrimmer Team" 39900 team \
+read -r TEAM_M TEAM_A < <(mint_tier "TokenTrimmer Team" 24900 team \
   "Pro features + RBAC, SSO (Google + GitHub), PR bot on up to 10 repos, unlimited seats")
-read -r SCALE_M SCALE_A < <(mint_tier "TokenTrimmer Scale" 149900 scale \
+read -r SCALE_M SCALE_A < <(mint_tier "TokenTrimmer Scale" 99900 scale \
   "Team features + S3 Object Lock audit, signed monthly SLO PDFs, email support")
 
 cat <<EOF
