@@ -138,6 +138,11 @@ pub fn lookup_model_pricing(provider_hint: &str, model: &str) -> Option<tt_share
     if let Some(base) = strip_date_suffix(model) {
         return exact_lookup_across_providers(catalog, provider_hint, base);
     }
+    if provider_hint.eq_ignore_ascii_case("gemini") {
+        if let Some(base) = strip_gemini_revision_suffix(model) {
+            return exact_lookup_across_providers(catalog, provider_hint, base);
+        }
+    }
     None
 }
 
@@ -183,6 +188,19 @@ fn strip_date_suffix(model: &str) -> Option<&str> {
             && d.iter().all(u8::is_ascii_digit)
         {
             return Some(&model[..model.len() - 11]);
+        }
+    }
+    None
+}
+
+/// Strip a trailing 3-digit Gemini revision suffix (e.g. `-001` on
+/// `gemini-3.5-flash-001`) so versioned `modelVersion` strings price cleanly.
+fn strip_gemini_revision_suffix(model: &str) -> Option<&str> {
+    let bytes = model.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4] == b'-' {
+        let digits = &bytes[bytes.len() - 3..];
+        if digits.iter().all(u8::is_ascii_digit) {
+            return Some(&model[..model.len() - 4]);
         }
     }
     None
@@ -442,7 +460,16 @@ fn apply_sse_json(obs: &mut ObservedUsage, event_name: Option<&str>, json: &Valu
         return;
     }
 
-    // 6. OpenAI Chat Completions native SSE chunk (top-level `model` and optional `usage`)
+    // 6. Gemini native SSE chunk (`usageMetadata` and optional `modelVersion`)
+    if let Some(mv) = opt_non_empty_str(json, "modelVersion") {
+        obs.model = Some(mv);
+    }
+    if let Some(usage_meta) = json.get("usageMetadata").filter(|u| u.is_object()) {
+        apply_gemini_usage(obs, usage_meta);
+        return;
+    }
+
+    // 7. OpenAI Chat Completions native SSE chunk (top-level `model` and optional `usage`)
     if let Some(model) = opt_non_empty_str(json, "model") {
         obs.model = Some(model);
     }
@@ -588,6 +615,24 @@ fn apply_openai_responses_usage(obs: &mut ObservedUsage, usage: &Value) {
     }
 }
 
+/// Apply native Google Gemini `usageMetadata` (`promptTokenCount`,
+/// `candidatesTokenCount`, `cachedContentTokenCount`).
+///
+/// Gemini's `promptTokenCount` is **inclusive** of `cachedContentTokenCount`
+/// (matching OpenAI rather than Anthropic).
+fn apply_gemini_usage(obs: &mut ObservedUsage, usage_meta: &Value) {
+    if let Some(v) = opt_u64(usage_meta, "promptTokenCount") {
+        obs.input_tokens = Some(v);
+        obs.input_excludes_cache = false;
+    }
+    if let Some(v) = opt_u64(usage_meta, "candidatesTokenCount") {
+        obs.output_tokens = Some(v);
+    }
+    if let Some(v) = opt_u64(usage_meta, "cachedContentTokenCount") {
+        obs.cache_read_tokens = Some(v);
+    }
+}
+
 /// Distinguish OpenAI Responses API non-streaming usage from Anthropic usage.
 ///
 /// Both APIs name their fields `input_tokens` and `output_tokens`, but
@@ -635,10 +680,14 @@ impl JsonBodyCapture {
             return ObservedUsage::default();
         };
         let mut obs = ObservedUsage::default();
-        if let Some(model) = opt_non_empty_str(&json, "model") {
+        if let Some(model) =
+            opt_non_empty_str(&json, "model").or_else(|| opt_non_empty_str(&json, "modelVersion"))
+        {
             obs.model = Some(model);
         }
-        if let Some(usage) = json.get("usage").filter(|v| v.is_object()) {
+        if let Some(usage_meta) = json.get("usageMetadata").filter(|v| v.is_object()) {
+            apply_gemini_usage(&mut obs, usage_meta);
+        } else if let Some(usage) = json.get("usage").filter(|v| v.is_object()) {
             if usage.get("prompt_tokens").is_some() {
                 apply_openai_usage(&mut obs, usage);
             } else if is_openai_responses_usage(&json, usage, provider_hint) {
@@ -1393,5 +1442,117 @@ mod tests {
             None
         );
         assert!(lookup_model_pricing("openai", "gpt-4o-2024-08-06").is_some());
+        assert!(lookup_model_pricing("gemini", "gemini-3.5-flash-001").is_some());
+    }
+
+    #[tokio::test]
+    async fn gemini_non_streaming_json_parses_usage_metadata_and_prices_from_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+
+        let json_body = serde_json::json!({
+            "candidates": [
+                {
+                    "content": { "role": "model", "parts": [{ "text": "hello gemini" }] },
+                    "finishReason": "STOP"
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 10000,
+                "candidatesTokenCount": 500,
+                "cachedContentTokenCount": 8000,
+                "totalTokenCount": 10500
+            },
+            "modelVersion": "gemini-3.5-flash"
+        })
+        .to_string();
+
+        let chunks: Vec<Result<Bytes, Infallible>> = json_body
+            .as_bytes()
+            .chunks(31)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+
+        let body = observe_response_body(
+            stream::iter(chunks),
+            false,
+            make_ctx(
+                log.clone(),
+                "gemini",
+                "POST /v1beta/models",
+                Some("gemini-3.5-flash"),
+            ),
+        );
+        let collected = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(collected.as_ref(), json_body.as_bytes());
+
+        let snap = log.snapshot();
+        assert_eq!(snap.requests, 1);
+        assert_eq!(snap.last_model.as_deref(), Some("gemini-3.5-flash"));
+        assert_eq!(snap.provider_cache_read_tokens, 8_000);
+        assert_eq!(snap.provider_cache_write_tokens, 0);
+        assert_eq!(snap.provider_cache_hits, 1);
+        assert_eq!(snap.last_provider_cache_status.as_deref(), Some("hit"));
+
+        // gemini-3.5-flash: $1.50/M input, $0.15/M cached, $9.00/M output.
+        // fresh=2000 -> 0.0030, cached=8000 -> 0.0012, out=500 -> 0.0045 => total 0.0087
+        // saved = 8000 * (1.50 - 0.15) / 1e6 = 0.0108
+        assert!((snap.total_cost_usd - 0.0087).abs() < 1e-12);
+        assert!((snap.provider_cache_saved_usd - 0.0108).abs() < 1e-12);
+
+        let log_contents = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            log_contents.contains("\"input_tokens\":10000"),
+            "{log_contents}"
+        );
+        assert!(
+            log_contents.contains("\"output_tokens\":500"),
+            "{log_contents}"
+        );
+        assert!(
+            log_contents.contains("\"route\":\"POST /v1beta/models\""),
+            "{log_contents}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_sse_stream_forwards_bytes_and_parses_usage_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+
+        let full_sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi \"}]}}],\"usageMetadata\":{\"promptTokenCount\":12000,\"candidatesTokenCount\":10,\"cachedContentTokenCount\":10000},\"modelVersion\":\"gemini-3.1-pro\"}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"there\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12000,\"candidatesTokenCount\":250,\"cachedContentTokenCount\":10000},\"modelVersion\":\"gemini-3.1-pro\"}\n\n"
+        );
+        let chunks: Vec<Result<Bytes, Infallible>> = full_sse
+            .as_bytes()
+            .chunks(23)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+
+        let body = observe_response_body(
+            stream::iter(chunks),
+            true,
+            make_ctx(
+                log.clone(),
+                "gemini",
+                "POST /v1beta/models",
+                Some("gemini-3.1-pro"),
+            ),
+        );
+        let collected = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(collected.as_ref(), full_sse.as_bytes());
+
+        let snap = log.snapshot();
+        assert_eq!(snap.requests, 1);
+        assert_eq!(snap.last_model.as_deref(), Some("gemini-3.1-pro"));
+        assert_eq!(snap.provider_cache_read_tokens, 10_000);
+        assert_eq!(snap.provider_cache_hits, 1);
+
+        // gemini-3.1-pro: $2.00/M input, $0.20/M cached, $12.00/M output.
+        // fresh=2000 -> 0.0040, cached=10000 -> 0.0020, out=250 -> 0.0030 => total 0.0090
+        // saved = 10000 * (2.00 - 0.20) / 1e6 = 0.0180
+        assert!((snap.total_cost_usd - 0.0090).abs() < 1e-12);
+        assert!((snap.provider_cache_saved_usd - 0.0180).abs() < 1e-12);
     }
 }

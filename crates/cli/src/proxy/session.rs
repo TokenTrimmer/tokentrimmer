@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use axum::http::HeaderMap;
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const BASELINE_COST_HEADER: &str = "x-tokentrimmer-baseline-cost-usd";
 const COST_HEADER: &str = "x-tokentrimmer-cost-usd";
@@ -54,7 +54,7 @@ pub(crate) fn normalize_provider_cache_status(raw: &str) -> Option<&'static str>
 /// Its field names predate the first-party client type, so this intentionally
 /// remains a serialization adapter. All validation and five-component math
 /// comes from [`tt_client::RequestDeltaEstimate`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RequestDeltaEstimate {
     Measured {
@@ -67,6 +67,7 @@ pub enum RequestDeltaEstimate {
         positive_usd: f64,
         regression_usd: f64,
     },
+    #[default]
     Unmeasured,
 }
 
@@ -266,6 +267,32 @@ pub struct LogLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_cache_status: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cache_saved_usd: Option<f64>,
+}
+
+/// Owned, deserializable counterpart to [`LogLine`] matching the exact JSONL
+/// schema written by [`SessionLog`]. Missing fields default cleanly so older
+/// session logs remain readable across CLI upgrades.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct StoredLogLine {
+    pub timestamp: String,
+    pub mode: String,
+    pub route: String,
+    pub model: Option<String>,
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub cost_usd: Option<f64>,
+    pub preview_cost_usd: Option<f64>,
+    pub cache_layer: Option<String>,
+    pub suggested_route: Option<String>,
+    pub suggested_savings_usd: Option<f64>,
+    pub realized_savings_usd: Option<f64>,
+    pub request_delta_estimate: RequestDeltaEstimate,
+    pub trace_id: Option<String>,
+    pub provider_cache_read_tokens: Option<u64>,
+    pub provider_cache_write_tokens: Option<u64>,
+    pub provider_cache_status: Option<String>,
     pub provider_cache_saved_usd: Option<f64>,
 }
 
@@ -666,5 +693,54 @@ mod tests {
         assert!(body.contains("\"provider_cache_read_tokens\":10000"));
         assert!(body.contains("\"provider_cache_status\":\"hit\""));
         assert!(body.contains("\"provider_cache_saved_usd\":0.027"));
+    }
+
+    #[test]
+    fn stored_log_line_round_trips_serialized_log_line_and_defaults_partial_json() {
+        let mut line = log_line(RequestDeltaEstimate::Measured {
+            baseline_usd: 0.05,
+            cost_usd: 0.02,
+            provider_cache_saved_usd: 0.015,
+            cache_bust_penalty_usd: 0.0,
+            summarizer_tax_usd: 0.0,
+            signed_usd: 0.015,
+            positive_usd: 0.015,
+            regression_usd: 0.0,
+        });
+        line.model = Some("claude-sonnet-4-6");
+        line.provider_cache_read_tokens = Some(12_000);
+        line.provider_cache_write_tokens = Some(1_024);
+        line.provider_cache_status = Some("hit-and-write");
+        line.provider_cache_saved_usd = Some(0.031);
+
+        let serialized = serde_json::to_string(&line).unwrap();
+        let stored: StoredLogLine = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(stored.timestamp, "ts");
+        assert_eq!(stored.mode, "gateway");
+        assert_eq!(stored.route, "POST /v1/messages");
+        assert_eq!(stored.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(stored.input_tokens, Some(10));
+        assert_eq!(stored.output_tokens, Some(5));
+        assert_eq!(stored.cost_usd, Some(0.0001));
+        assert_eq!(stored.provider_cache_read_tokens, Some(12_000));
+        assert_eq!(stored.provider_cache_write_tokens, Some(1_024));
+        assert_eq!(
+            stored.provider_cache_status.as_deref(),
+            Some("hit-and-write")
+        );
+        assert_eq!(stored.provider_cache_saved_usd, Some(0.031));
+        assert!(matches!(
+            stored.request_delta_estimate,
+            RequestDeltaEstimate::Measured { .. }
+        ));
+
+        let partial: StoredLogLine = serde_json::from_str(r#"{"cost_usd": 0.42}"#).unwrap();
+        assert_eq!(partial.cost_usd, Some(0.42));
+        assert_eq!(partial.route, "");
+        assert_eq!(partial.model, None);
+        assert_eq!(
+            partial.request_delta_estimate,
+            RequestDeltaEstimate::Unmeasured
+        );
     }
 }

@@ -6,7 +6,8 @@
 //!   4. MCP config health — whether installed clients (Claude Code, Cursor,
 //!      Claude Desktop, Codex CLI, VS Code, Windsurf) register `tokentrimmer`.
 //!   5. local `tt proxy` env sanity — whether `ANTHROPIC_BASE_URL` /
-//!      `OPENAI_BASE_URL` point at a local proxy and whether that port responds.
+//!      `OPENAI_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` point at a local proxy
+//!      and whether that port responds.
 //!   6. `tt-inspect` availability on `PATH`.
 //!   7. today's local `tt proxy` session prompt-cache health — surfaces
 //!      cache-thrashing warnings from `~/.tokentrimmer/sessions/YYYY-MM-DD.jsonl`.
@@ -329,7 +330,8 @@ fn check_mcp_config() {
 
 // ── 6. Local `tt proxy` environment sanity check ────────────────────────────
 
-/// A loopback `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` targeting a local proxy.
+/// A loopback `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, or `GOOGLE_GEMINI_BASE_URL`
+/// targeting a local proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalProxyTarget {
     pub env_var: &'static str,
@@ -379,11 +381,13 @@ pub fn parse_local_proxy_url(env_var: &'static str, raw: &str) -> Option<LocalPr
     })
 }
 
-/// Pure/mockable proxy environment check: inspects `ANTHROPIC_BASE_URL` and
-/// `OPENAI_BASE_URL` and evaluates reachability via `probe_reachable(host, port)`.
+/// Pure/mockable proxy environment check: inspects `ANTHROPIC_BASE_URL`,
+/// `OPENAI_BASE_URL`, and `GOOGLE_GEMINI_BASE_URL` and evaluates reachability
+/// via `probe_reachable(host, port)`.
 pub fn inspect_proxy_env<F>(
     anthropic_base_url: Option<&str>,
     openai_base_url: Option<&str>,
+    gemini_base_url: Option<&str>,
     mut probe_reachable: F,
 ) -> Vec<ProxyEnvEntry>
 where
@@ -393,6 +397,7 @@ where
     for (env_var, raw) in [
         ("ANTHROPIC_BASE_URL", anthropic_base_url),
         ("OPENAI_BASE_URL", openai_base_url),
+        ("GOOGLE_GEMINI_BASE_URL", gemini_base_url),
     ] {
         if let Some(target) = raw.and_then(|v| parse_local_proxy_url(env_var, v)) {
             let reachable = probe_reachable(&target.host, target.port);
@@ -432,11 +437,17 @@ fn probe_loopback_port(host: &str, port: u16) -> bool {
 fn check_proxy_env() {
     let anthropic = std::env::var("ANTHROPIC_BASE_URL").ok();
     let openai = std::env::var("OPENAI_BASE_URL").ok();
-    let entries = inspect_proxy_env(anthropic.as_deref(), openai.as_deref(), probe_loopback_port);
+    let gemini = std::env::var("GOOGLE_GEMINI_BASE_URL").ok();
+    let entries = inspect_proxy_env(
+        anthropic.as_deref(),
+        openai.as_deref(),
+        gemini.as_deref(),
+        probe_loopback_port,
+    );
     if entries.is_empty() {
         ui::note(
-            "proxy:   ANTHROPIC_BASE_URL / OPENAI_BASE_URL not pointed at local tt proxy \
-             (set e.g. OPENAI_BASE_URL=http://127.0.0.1:31415/v1 to route through `tt proxy`)",
+            "proxy:   ANTHROPIC_BASE_URL / OPENAI_BASE_URL / GOOGLE_GEMINI_BASE_URL not pointed at local tt proxy \
+             (set e.g. ANTHROPIC_BASE_URL=http://127.0.0.1:31415, OPENAI_BASE_URL=http://127.0.0.1:31415/v1, or GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:31415)",
         );
         return;
     }
@@ -810,27 +821,30 @@ mod tests {
         assert!(inspect_proxy_env(
             Some("https://api.anthropic.com"),
             Some("https://api.openai.com/v1"),
+            Some("https://generativelanguage.googleapis.com"),
             |_, _| panic!("remote URLs must not be probed"),
         )
         .is_empty());
-        assert!(inspect_proxy_env(None, Some("not-a-url"), |_, _| false).is_empty());
+        assert!(inspect_proxy_env(None, Some("not-a-url"), None, |_, _| false).is_empty());
 
         // Loopback URLs trigger pure, mockable reachability evaluation.
         let mut probed = Vec::new();
         let entries = inspect_proxy_env(
             Some("http://127.0.0.1:31415"),
             Some("http://localhost:31415/v1"),
+            Some("http://127.0.0.1:31415"),
             |host, port| {
                 probed.push((host.to_string(), port));
                 host == "127.0.0.1"
             },
         );
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(
             probed,
             vec![
                 ("127.0.0.1".to_string(), 31415),
-                ("localhost".to_string(), 31415)
+                ("localhost".to_string(), 31415),
+                ("127.0.0.1".to_string(), 31415),
             ]
         );
         assert_eq!(entries[0].target.env_var, "ANTHROPIC_BASE_URL");
@@ -849,6 +863,14 @@ mod tests {
         assert!(
             warn_msg.contains("tt proxy --port 31415"),
             "msg = {warn_msg}"
+        );
+
+        assert_eq!(entries[2].target.env_var, "GOOGLE_GEMINI_BASE_URL");
+        assert!(entries[2].reachable);
+        let gem_msg = format_proxy_env_entry(&entries[2]);
+        assert!(
+            gem_msg.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:31415"),
+            "msg = {gem_msg}"
         );
 
         // IPv6 loopback is also recognized.

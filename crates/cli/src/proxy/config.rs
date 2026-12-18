@@ -81,6 +81,9 @@ impl fmt::Display for Mode {
     }
 }
 
+/// Default upstream base URL for native Google Gemini `/v1beta/models/*` traffic.
+pub const DEFAULT_UPSTREAM_GEMINI: &str = "https://generativelanguage.googleapis.com";
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -89,6 +92,7 @@ pub struct Config {
     pub gateway_base_url: String,
     pub upstream_anthropic: String,
     pub upstream_openai: String,
+    pub upstream_gemini: String,
     pub session_log_dir: PathBuf,
     pub no_tui: bool,
     pub no_preview: bool,
@@ -117,6 +121,7 @@ impl Config {
             gateway_base_url: "https://api.tokentrimmer.com".into(),
             upstream_anthropic: "https://api.anthropic.com".into(),
             upstream_openai: "https://api.openai.com".into(),
+            upstream_gemini: DEFAULT_UPSTREAM_GEMINI.into(),
             session_log_dir: session_log_dir.unwrap_or(default_log_dir),
             no_tui,
             no_preview,
@@ -138,6 +143,14 @@ impl Config {
 
     pub fn with_no_color(mut self, no_color: bool) -> Self {
         self.no_color = no_color;
+        self
+    }
+
+    pub fn with_upstream_gemini(mut self, upstream_gemini: impl Into<String>) -> Self {
+        let trimmed = upstream_gemini.into();
+        if !trimmed.trim().is_empty() {
+            self.upstream_gemini = trimmed;
+        }
         self
     }
 
@@ -239,9 +252,13 @@ mod tests {
         );
         assert_eq!(cfg.bind.port(), 31415);
         assert!(cfg.gateway_base_url.contains("tokentrimmer"));
+        assert_eq!(cfg.upstream_gemini, DEFAULT_UPSTREAM_GEMINI);
         assert_eq!(cfg.session_budget_usd, None);
         assert!(!cfg.enforce_session_budget);
         assert!(!cfg.no_color);
+
+        let custom = cfg.with_upstream_gemini("http://127.0.0.1:4000");
+        assert_eq!(custom.upstream_gemini, "http://127.0.0.1:4000");
     }
 
     #[test]

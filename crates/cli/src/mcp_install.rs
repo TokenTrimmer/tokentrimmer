@@ -140,67 +140,105 @@ pub fn is_tokentrimmer_configured(client: McpClient, contents: &str) -> bool {
     }
 }
 
+fn normalize_opt_key(key: Option<&str>) -> Option<&str> {
+    key.map(str::trim).filter(|k| !k.is_empty())
+}
+
 /// Build the standard `tokentrimmer` server entry (`mcpServers` JSON clients:
-/// Claude Desktop, Claude Code, Cursor, Windsurf). The key rides in
-/// `env.TT_API_KEY` (kept out of the process arg list) and is read back by
-/// `tt mcp`'s own context resolver; `base` is written as `TT_API_BASE` only
-/// when non-default.
+/// Claude Desktop, Claude Code, Cursor, Windsurf). When `key` is `Some`, it
+/// rides in `env.TT_API_KEY` (kept out of the process arg list); when `None`
+/// (zero-API-key local mode), writes `args: ["mcp", "--local-only"]` and omits
+/// empty `TT_API_KEY` cleanly. `base` is written as `TT_API_BASE` only when
+/// non-default.
 #[must_use]
-pub fn build_server_entry(command: &str, key: &str, base: Option<&str>) -> Value {
+pub fn build_server_entry(command: &str, key: Option<&str>, base: Option<&str>) -> Value {
+    let key = normalize_opt_key(key);
     let mut env = Map::new();
-    env.insert("TT_API_KEY".to_string(), Value::String(key.to_string()));
+    if let Some(k) = key {
+        env.insert("TT_API_KEY".to_string(), Value::String(k.to_string()));
+    }
     if let Some(b) = base {
         env.insert("TT_API_BASE".to_string(), Value::String(b.to_string()));
     }
-    json!({
-        "command": command,
-        "args": ["mcp"],
-        "env": Value::Object(env),
-    })
+    let args = if key.is_some() {
+        json!(["mcp"])
+    } else {
+        json!(["mcp", "--local-only"])
+    };
+    let mut entry = Map::new();
+    entry.insert("command".to_string(), Value::String(command.to_string()));
+    entry.insert("args".to_string(), args);
+    if !env.is_empty() {
+        entry.insert("env".to_string(), Value::Object(env));
+    }
+    Value::Object(entry)
 }
 
 /// Build the VS Code `.vscode/mcp.json` server entry (uses `"type": "stdio"`
-/// under `"servers.tokentrimmer"`).
+/// under `"servers.tokentrimmer"`). Supports zero-API-key local mode when `key`
+/// is `None` (`args: ["mcp", "--local-only"]`, no empty `TT_API_KEY`).
 #[must_use]
-pub fn build_vscode_server_entry(command: &str, key: &str, base: Option<&str>) -> Value {
+pub fn build_vscode_server_entry(command: &str, key: Option<&str>, base: Option<&str>) -> Value {
+    let key = normalize_opt_key(key);
     let mut env = Map::new();
-    env.insert("TT_API_KEY".to_string(), Value::String(key.to_string()));
+    if let Some(k) = key {
+        env.insert("TT_API_KEY".to_string(), Value::String(k.to_string()));
+    }
     if let Some(b) = base {
         env.insert("TT_API_BASE".to_string(), Value::String(b.to_string()));
     }
-    json!({
-        "type": "stdio",
-        "command": command,
-        "args": ["mcp"],
-        "env": Value::Object(env),
-    })
+    let args = if key.is_some() {
+        json!(["mcp"])
+    } else {
+        json!(["mcp", "--local-only"])
+    };
+    let mut entry = Map::new();
+    entry.insert("type".to_string(), Value::String("stdio".to_string()));
+    entry.insert("command".to_string(), Value::String(command.to_string()));
+    entry.insert("args".to_string(), args);
+    if !env.is_empty() {
+        entry.insert("env".to_string(), Value::Object(env));
+    }
+    Value::Object(entry)
 }
 
 /// Build the Codex CLI `~/.codex/config.toml` `[mcp_servers.tokentrimmer]`
-/// table entry (`command`, `args = ["mcp"]`, and `[mcp_servers.tokentrimmer.env]`).
+/// table entry (`command`, `args`, and optional `[mcp_servers.tokentrimmer.env]`).
+/// Supports zero-API-key local mode when `key` is `None`.
 #[must_use]
-pub fn build_codex_server_entry(command: &str, key: &str, base: Option<&str>) -> toml::Table {
+pub fn build_codex_server_entry(
+    command: &str,
+    key: Option<&str>,
+    base: Option<&str>,
+) -> toml::Table {
+    let key = normalize_opt_key(key);
     let mut env = toml::Table::new();
-    env.insert(
-        "TT_API_KEY".to_string(),
-        toml::Value::String(key.to_string()),
-    );
+    if let Some(k) = key {
+        env.insert("TT_API_KEY".to_string(), toml::Value::String(k.to_string()));
+    }
     if let Some(b) = base {
         env.insert(
             "TT_API_BASE".to_string(),
             toml::Value::String(b.to_string()),
         );
     }
+    let args = if key.is_some() {
+        vec![toml::Value::String("mcp".to_string())]
+    } else {
+        vec![
+            toml::Value::String("mcp".to_string()),
+            toml::Value::String("--local-only".to_string()),
+        ]
+    };
     let mut entry = toml::Table::new();
     entry.insert(
         "command".to_string(),
         toml::Value::String(command.to_string()),
     );
-    entry.insert(
-        "args".to_string(),
-        toml::Value::Array(vec![toml::Value::String("mcp".to_string())]),
-    );
-    entry.insert("env".to_string(), toml::Value::Table(env));
+    entry.insert("args".to_string(), toml::Value::Array(args));
+    if !env.is_empty() {
+        entry.insert("env".to_string(), toml::Value::Table(env));
+    }
     entry
 }
 
@@ -423,7 +461,7 @@ fn install_one_for_client(
     client: McpClient,
     path: &Path,
     command: &str,
-    key: &str,
+    key: Option<&str>,
     base: Option<&str>,
     dry_run: bool,
 ) -> anyhow::Result<ClientInstallOutcome> {
@@ -535,11 +573,7 @@ pub fn run_install(
     }
 
     let ctx = context::ResolvedContext::load(tt_api_key, tt_api_base)?;
-    let Some(secret) = ctx.api_key.as_ref() else {
-        ui::warn("No API key found. Run `tt login` first (or pass --tt-api-key).");
-        anyhow::bail!("no API key configured");
-    };
-    let key = secret.expose();
+    let key: Option<&str> = ctx.api_key.as_ref().map(|s| s.expose());
 
     // Only pin TT_API_BASE when it isn't the built-in default, so configs track
     // the shipped default over time instead of freezing an old URL.
@@ -556,10 +590,10 @@ pub fn run_install(
         .and_then(|p| p.to_str().map(str::to_string))
         .unwrap_or_else(|| "tt".to_string());
 
-    let key_display = if reveal {
-        key.to_string()
-    } else {
-        context::mask_key(key)
+    let key_display = match key {
+        Some(k) if reveal => k.to_string(),
+        Some(k) => context::mask_key(k),
+        None => "none (local-only offline mode)".to_string(),
     };
 
     let os = std::env::consts::OS;
@@ -571,6 +605,14 @@ pub fn run_install(
     println!("  {} {command}", ui::muted().apply_to("command:"));
     if let Some(b) = base {
         println!("  {} {b}", ui::muted().apply_to("base:   "));
+    }
+    if key.is_none() {
+        ui::info(
+            "No TT_API_KEY configured — installing in zero-key local mode (`tt mcp --local-only`). \
+             Local offline tools (inspect_diff, inspect_prompt_cache, fix_prompt_cache_payload, \
+             preview_cost, find_route_for, get_budget_and_cache_health) work out-of-the-box; \
+             run `tt login` or add TT_API_KEY later to enable hosted gateway tools.",
+        );
     }
     if dry_run {
         ui::info("dry run — no files will be written");
@@ -658,19 +700,90 @@ mod tests {
     use super::*;
 
     fn entry() -> Value {
-        build_server_entry("/usr/local/bin/tt", "tt_live_secret_key_123456", None)
+        build_server_entry("/usr/local/bin/tt", Some("tt_live_secret_key_123456"), None)
     }
 
     #[test]
     fn build_entry_shape() {
-        let e = build_server_entry("/bin/tt", "tt_live_k", None);
+        let e = build_server_entry("/bin/tt", Some("tt_live_k"), None);
         assert_eq!(e["command"], "/bin/tt");
         assert_eq!(e["args"], json!(["mcp"]));
         assert_eq!(e["env"]["TT_API_KEY"], "tt_live_k");
         assert!(e["env"].get("TT_API_BASE").is_none());
 
-        let e2 = build_server_entry("/bin/tt", "tt_live_k", Some("https://gw.example/v1"));
+        let e2 = build_server_entry("/bin/tt", Some("tt_live_k"), Some("https://gw.example/v1"));
         assert_eq!(e2["env"]["TT_API_BASE"], "https://gw.example/v1");
+    }
+
+    #[test]
+    fn zero_key_local_mode_install_writes_local_only_and_omits_empty_api_key_for_all_clients() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Standard JSON mcpServers clients (Claude Code, Cursor, Windsurf, Claude Desktop).
+        for client in [
+            McpClient::ClaudeCode,
+            McpClient::Cursor,
+            McpClient::Windsurf,
+            McpClient::ClaudeDesktop,
+        ] {
+            let path = dir.path().join(format!("{}.json", client.cli_slug()));
+            let out = install_one_for_client(client, &path, "/bin/tt", None, None, false).unwrap();
+            assert!(out.created);
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(is_tokentrimmer_configured(client, &raw));
+            let val: Value = serde_json::from_str(&raw).unwrap();
+            let srv = &val["mcpServers"]["tokentrimmer"];
+            assert_eq!(srv["command"], "/bin/tt");
+            assert_eq!(srv["args"], json!(["mcp", "--local-only"]));
+            assert!(
+                srv.get("env").is_none(),
+                "zero-key entry must omit empty env block: {srv}"
+            );
+            let shown = out.merged.render_for_display(false, "none").unwrap();
+            assert!(!shown.contains("TT_API_KEY"), "shown =\n{shown}");
+        }
+
+        // 2. VS Code (.vscode/mcp.json).
+        let vscode_path = dir.path().join("vscode-mcp.json");
+        let vs_out = install_one_for_client(
+            McpClient::VsCode,
+            &vscode_path,
+            "/bin/tt",
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let vs_raw = std::fs::read_to_string(&vscode_path).unwrap();
+        assert!(is_tokentrimmer_configured(McpClient::VsCode, &vs_raw));
+        let vs_val: Value = serde_json::from_str(&vs_raw).unwrap();
+        let vs_srv = &vs_val["servers"]["tokentrimmer"];
+        assert_eq!(vs_srv["type"], "stdio");
+        assert_eq!(vs_srv["args"], json!(["mcp", "--local-only"]));
+        assert!(vs_srv.get("env").is_none());
+        let vs_shown = vs_out.merged.render_for_display(false, "none").unwrap();
+        assert!(!vs_shown.contains("TT_API_KEY"));
+
+        // 3. Codex CLI (~/.codex/config.toml).
+        let codex_path = dir.path().join("codex.toml");
+        let cx_out =
+            install_one_for_client(McpClient::Codex, &codex_path, "/bin/tt", None, None, false)
+                .unwrap();
+        let cx_raw = std::fs::read_to_string(&codex_path).unwrap();
+        assert!(is_tokentrimmer_configured(McpClient::Codex, &cx_raw));
+        let cx_tbl: toml::Table = toml::from_str(&cx_raw).unwrap();
+        let cx_srv = cx_tbl["mcp_servers"]["tokentrimmer"].as_table().unwrap();
+        assert_eq!(cx_srv["command"].as_str(), Some("/bin/tt"));
+        assert_eq!(
+            cx_srv["args"].as_array().unwrap(),
+            &vec![
+                toml::Value::String("mcp".to_string()),
+                toml::Value::String("--local-only".to_string()),
+            ]
+        );
+        assert!(cx_srv.get("env").is_none());
+        let cx_shown = cx_out.merged.render_for_display(false, "none").unwrap();
+        assert!(!cx_shown.contains("TT_API_KEY"));
     }
 
     #[test]
@@ -881,7 +994,7 @@ mod tests {
             McpClient::Codex,
             &fresh_path,
             "tt",
-            "tt_live_secret_codex_999",
+            Some("tt_live_secret_codex_999"),
             Some("https://gw.example/v1"),
             true,
         )
@@ -908,7 +1021,7 @@ mod tests {
             McpClient::Codex,
             &fresh_path,
             "tt",
-            "tt_live_secret_codex_999",
+            Some("tt_live_secret_codex_999"),
             Some("https://gw.example/v1"),
             false,
         )
@@ -958,7 +1071,7 @@ args = ["stale"]
             McpClient::Codex,
             &existing_path,
             "tt",
-            "tt_live_updated_key",
+            Some("tt_live_updated_key"),
             None,
             false,
         )
@@ -992,15 +1105,24 @@ args = ["stale"]
 
         // 4. Non-table `mcp_servers` and malformed TOML fail cleanly without clobbering.
         let bad_table = toml::from_str::<toml::Table>("mcp_servers = \"oops\"\n").unwrap();
-        let err = merge_codex_config(bad_table, build_codex_server_entry("tt", "tt_live_k", None))
-            .unwrap_err();
+        let err = merge_codex_config(
+            bad_table,
+            build_codex_server_entry("tt", Some("tt_live_k"), None),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("mcp_servers"));
 
         let bad_path = dir.path().join("broken.toml");
         std::fs::write(&bad_path, "[broken\n").unwrap();
-        let err =
-            install_one_for_client(McpClient::Codex, &bad_path, "tt", "tt_live_k", None, false)
-                .unwrap_err();
+        let err = install_one_for_client(
+            McpClient::Codex,
+            &bad_path,
+            "tt",
+            Some("tt_live_k"),
+            None,
+            false,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("not valid TOML"));
         assert_eq!(std::fs::read_to_string(&bad_path).unwrap(), "[broken\n");
     }
@@ -1030,7 +1152,7 @@ args = ["stale"]
             McpClient::VsCode,
             &path,
             "tt",
-            "tt_live_vscode_secret",
+            Some("tt_live_vscode_secret"),
             None,
             true,
         )
@@ -1049,7 +1171,7 @@ args = ["stale"]
             McpClient::VsCode,
             &path,
             "tt",
-            "tt_live_vscode_secret",
+            Some("tt_live_vscode_secret"),
             Some("https://gw.example/v1"),
             false,
         )
@@ -1099,7 +1221,7 @@ args = ["stale"]
             McpClient::Windsurf,
             &path,
             "tt",
-            "tt_live_windsurf_secret",
+            Some("tt_live_windsurf_secret"),
             None,
             true,
         )
@@ -1116,7 +1238,7 @@ args = ["stale"]
             McpClient::Windsurf,
             &path,
             "tt",
-            "tt_live_windsurf_secret",
+            Some("tt_live_windsurf_secret"),
             None,
             false,
         )

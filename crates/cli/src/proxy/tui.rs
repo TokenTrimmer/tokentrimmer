@@ -247,9 +247,10 @@ pub fn format_startup_banner(
     };
     format!(
         "{title} listening on http://{listen_addr} (mode: {}{budget_desc})\n  \
-         routes: /v1/messages, /v1/chat/completions, /v1/responses (Claude Code + Codex CLI)\n  \
+         routes: /v1/messages, /v1/chat/completions, /v1/responses, /v1beta/models (Claude Code + Codex CLI + Gemini CLI)\n  \
          ANTHROPIC_BASE_URL=http://{listen_addr}\n  \
          OPENAI_BASE_URL=http://{listen_addr}/v1\n  \
+         GOOGLE_GEMINI_BASE_URL=http://{listen_addr}\n  \
          session log: {}\n",
         cfg.mode,
         log_path.display()
@@ -651,10 +652,13 @@ mod tests {
         assert!(banner.contains("http://127.0.0.1:31415"));
         assert!(banner.contains("mode: bypass"));
         assert!(banner.contains("budget $5.00 (enforced)"));
-        assert!(banner.contains("/v1/messages, /v1/chat/completions, /v1/responses"));
-        assert!(banner.contains("Claude Code + Codex CLI"));
+        assert!(
+            banner.contains("/v1/messages, /v1/chat/completions, /v1/responses, /v1beta/models")
+        );
+        assert!(banner.contains("Claude Code + Codex CLI + Gemini CLI"));
         assert!(banner.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:31415"));
         assert!(banner.contains("OPENAI_BASE_URL=http://127.0.0.1:31415/v1"));
+        assert!(banner.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:31415"));
         assert!(!banner.contains("\x1b["));
 
         let r = Rollup {
