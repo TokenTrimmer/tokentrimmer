@@ -27,10 +27,10 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tt-inspect-linux-x86_64.tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive: tt-inspect-darwin-arm64.tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             archive: tt-inspect-darwin-x86_64.tar.gz
     steps:
@@ -59,7 +59,7 @@ jobs:
           fi
 
       - name: Upload release archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ matrix.archive }}
           path: |
@@ -76,7 +76,7 @@ jobs:
       contents: write
     steps:
       - name: Download all built archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true

@@ -71,8 +71,17 @@ ignore = [
     # the advisory is real for that graph. The sidecar is an out-of-process
     # operational binary, not on the gateway hot path. Owner:
     # Document Lane/Security. Blocker: rav1e must migrate off paste (rav1e has
-    # no maintained release without it). Re-check 2026-12-15.
-    "RUSTSEC-2024-0436", # paste unmaintained (not vuln); doc-sidecar -> image -> ravif -> rav1e; re-check 2026-12-15
+    # no maintained release without it). Re-check 2027-03-17.
+    "RUSTSEC-2024-0436", # paste unmaintained (not vuln); doc-sidecar -> image -> ravif -> rav1e; re-check 2027-03-17
+    # --- chrono / chrono-tz / chrono-tz-build unmaintained -------------------
+    # `chrono` 0.4 and its `chrono-tz` / `chrono-tz-build` companions were
+    # marked unmaintained (not vulnerable). Deeply coupled to `sqlx` 0.8,
+    # `schemars` 0.8, `tera` 1.x, and workspace timestamp wire/DB types.
+    # Owner: Core/Security. Blocker: migrate to `jiff` once sqlx/ecosystem
+    # releases first-class support. Re-check 2027-03-17.
+    "RUSTSEC-2026-0543", # chrono unmaintained (not vuln); blocker: sqlx 0.8 + workspace DateTime<Utc>; re-check 2027-03-17
+    "RUSTSEC-2026-0555", # chrono-tz unmaintained (not vuln); blocker: tera/chrono ecosystem; re-check 2027-03-17
+    "RUSTSEC-2026-0559", # chrono-tz-build unmaintained (not vuln); blocker: chrono-tz build dep; re-check 2027-03-17
 ]
 
 [sources]

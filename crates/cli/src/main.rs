@@ -926,6 +926,11 @@ enum RecipesAction {
 /// env. Must run before ANY TLS-touching init (sentry, tracing/OTLP, sqlx,
 /// provider clients). Idempotent: a second call returns Err (a default
 /// already exists), which is fine.
+// `rustls` 0.23.49 deprecated `ring::default_provider()` in favor of `aws-lc-rs`,
+// but this workspace explicitly enables `rustls` with `default-features = false,
+// features = ["ring", ...]`. Keep installing `ring` explicitly until the workspace
+// migrates its reqwest/sqlx TLS stack to `aws-lc-rs`.
+#[allow(deprecated)]
 fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

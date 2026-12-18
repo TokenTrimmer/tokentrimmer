@@ -101,6 +101,7 @@ test("ordinary pull requests and main merges do not auto-run Public workflows", 
   const allowedPushWorkflows = new Set([
     "ci.yml",
     "release-crates.yml",
+    "release-inspect-bin.yml",
     "release-n8n.yml",
     "release-npm.yml",
     "release-pypi.yml",
