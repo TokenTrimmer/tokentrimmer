@@ -12,4 +12,11 @@
 # Owner: Security/Dependencies. Exposure: none in the compiled graph. Remove
 # when their optional resolver edges disappear; no maintained compatible
 # release exists today. Re-check 2026-09-15.
-ignore = ["RUSTSEC-2023-0071"]
+# SQLx resolves its optional MySQL and SQLite macro backends into Cargo.lock, so
+# cargo-audit reports rsa (RUSTSEC-2023-0071) and libsqlite3-sys (RUSTSEC-2026-0459)
+# even though the workspace enables Postgres only and cargo-deny confirms
+# sqlx-mysql and sqlx-sqlite are absent from the compiled feature graph.
+# Remove these exceptions when SQLx no longer resolves those optional backends
+# or upstream publishes compatible fixes. Owner: Security/Dependencies.
+# Re-check 2027-03-17.
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0459"]

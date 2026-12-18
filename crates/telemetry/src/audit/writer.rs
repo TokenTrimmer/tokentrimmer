@@ -19,7 +19,10 @@ use super::{compute_hash, Actor, AuditEntry, AuditError, PayloadFields};
 /// Generate a fresh Ed25519 signing key (OS RNG). Kept here so callers don't
 /// need a direct `rand_core` dependency.
 pub fn generate_signing_key() -> SigningKey {
-    SigningKey::generate(&mut rand_core::OsRng)
+    use rand_core::RngCore as _;
+    let mut secret = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut secret);
+    SigningKey::from_bytes(&secret)
 }
 
 /// Build (hash + Ed25519-sign) a new audit entry chaining onto `prev` (or
@@ -159,8 +162,7 @@ pub struct InMemoryAuditWriter {
 impl InMemoryAuditWriter {
     /// Create with a freshly generated Ed25519 signing key.
     pub fn new() -> Self {
-        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
-        Self::with_key(signing_key)
+        Self::with_key(generate_signing_key())
     }
 
     /// Create with a provided signing key (useful for restoring state or tests

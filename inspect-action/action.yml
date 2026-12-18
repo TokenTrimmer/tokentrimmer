@@ -191,8 +191,9 @@ runs:
           echo "::error::could not determine a SHA-256 digest for the installed CLI binary" >&2
           exit 1
         fi
-        printf 'TokenTrimmer %s source revision: %s\n' "$TT_CLI_PACKAGE" "$TT_REVISION"
-        printf 'TokenTrimmer %s binary SHA-256: %s\n' "$TT_CLI_PACKAGE" "$tt_bin_sha256"
+        printf 'TokenTrimmer tt-cli source revision: %s\n' "$TT_REVISION"
+        printf 'TokenTrimmer tt-cli binary SHA-256: %s\n' "$tt_bin_sha256"
+        printf 'TokenTrimmer CLI package: %s\n' "$TT_CLI_PACKAGE"
         echo "TT_BIN=$tt_bin" >> "$GITHUB_ENV"
         echo "TT_CLI_REVISION=$TT_REVISION" >> "$GITHUB_ENV"
         echo "TT_CLI_SHA256=$tt_bin_sha256" >> "$GITHUB_ENV"

@@ -410,7 +410,7 @@ mod tests {
             },
         );
         // No body → conservative no-match.
-        assert!(match_route(&req("m", 1, None), &[r.clone()]).is_none());
+        assert!(match_route(&req("m", 1, None), std::slice::from_ref(&r)).is_none());
         // A quality-judge body is not proven to be the exact user/system text
         // observed by the live matcher, so it remains unavailable too.
         let mut with_body = req("m", 1, None);

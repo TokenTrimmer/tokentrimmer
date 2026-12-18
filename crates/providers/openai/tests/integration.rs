@@ -412,7 +412,7 @@ fn embeddings_success_body(model: &str, vecs: &[Vec<f32>]) -> String {
 async fn embeddings_success() {
     let server = MockServer::start();
     let vec_1536 = make_embedding_vec(1536, 0.001);
-    let body = embeddings_success_body("text-embedding-3-small", &[vec_1536.clone()]);
+    let body = embeddings_success_body("text-embedding-3-small", std::slice::from_ref(&vec_1536));
 
     let _mock = server.mock(|when, then| {
         when.method(POST).path("/embeddings");
