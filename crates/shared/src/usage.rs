@@ -18,6 +18,18 @@ pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
 
+    /// Anthropic-specific: subset of `cache_creation_input_tokens` written at
+    /// the 5-minute ephemeral TTL tier (~1.25× input). Populated when Anthropic
+    /// returns `usage.cache_creation.ephemeral_5m_input_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_input_tokens: Option<u64>,
+
+    /// Anthropic-specific: subset of `cache_creation_input_tokens` written at
+    /// the 1-hour ephemeral TTL tier (~2.0× input). Populated when Anthropic
+    /// returns `usage.cache_creation.ephemeral_1h_input_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<u64>,
+
     /// Raw provider-reported cache-read token count (Anthropic
     /// `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`,
     /// Gemini `cachedContentTokenCount`). `None` = the provider reported no

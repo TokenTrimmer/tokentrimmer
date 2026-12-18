@@ -19,6 +19,8 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::wasm_bindgen;
 
+mod cache_inspector;
+
 /// The same pricing catalog the gateway embeds — kept in sync at BUILD time by
 /// reading the one source of truth. A playground figure can never silently use
 /// a rate the gateway doesn't.
@@ -67,26 +69,35 @@ struct PricingEntry {
     provider: String,
     model: String,
     input_per_million: f64,
+    #[serde(default)]
+    cached_input_per_million: Option<f64>,
+    #[serde(default)]
+    cache_write_per_million: Option<f64>,
+    #[serde(default)]
+    prompt_cache_min_tokens: Option<u32>,
     /// RFC3339; lexicographic compare picks the latest rate for a (provider,model).
     effective_at: String,
     // (output_per_million in the TOML is ignored — the playground prices only
     // the input tokens of the pasted prompt; output is unknown ahead of the call.)
 }
 
-/// Resolved per-model input rate (latest effective_at).
+/// Resolved per-model input & prompt-cache rates (latest effective_at).
 #[derive(Clone, Copy)]
-struct Rate {
-    input_per_million: f64,
+pub(crate) struct Rate {
+    pub(crate) input_per_million: f64,
+    pub(crate) cached_input_per_million: Option<f64>,
+    pub(crate) cache_write_per_million: Option<f64>,
+    pub(crate) prompt_cache_min_tokens: Option<u32>,
 }
 
-struct Catalog {
+pub(crate) struct Catalog {
     /// (provider, model) → latest rate.
-    rates: HashMap<(String, String), (Rate, String)>, // value: (rate, effective_at)
+    pub(crate) rates: HashMap<(String, String), (Rate, String)>, // value: (rate, effective_at)
     /// model → provider (for tokenizer + lookups when only a model id is known).
-    provider_of: HashMap<String, String>,
+    pub(crate) provider_of: HashMap<String, String>,
 }
 
-fn catalog() -> &'static Catalog {
+pub(crate) fn catalog() -> &'static Catalog {
     static CAT: OnceLock<Catalog> = OnceLock::new();
     CAT.get_or_init(|| {
         let parsed: PricingFile =
@@ -97,6 +108,9 @@ fn catalog() -> &'static Catalog {
             let key = (e.provider.clone(), e.model.clone());
             let rate = Rate {
                 input_per_million: e.input_per_million,
+                cached_input_per_million: e.cached_input_per_million,
+                cache_write_per_million: e.cache_write_per_million,
+                prompt_cache_min_tokens: e.prompt_cache_min_tokens,
             };
             // Keep the entry with the latest effective_at (RFC3339 sorts lexically).
             match rates.get(&key) {
@@ -244,6 +258,16 @@ pub fn models() -> String {
         }
     }
     serde_json::to_string(&ordered).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Inspect a prompt/payload for prompt-cache readiness, findings, recommended
+/// breakpoints, and simulated 5m vs 1h multi-turn cost projections.
+#[wasm_bindgen]
+#[must_use]
+pub fn inspect_prompt_cache(input_json: &str) -> String {
+    let out = cache_inspector::inspect_prompt_cache_impl(input_json);
+    serde_json::to_string(&out)
+        .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"serialize: {e}\"}}"))
 }
 
 #[cfg(test)]

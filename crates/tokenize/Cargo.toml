@@ -7,6 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Shared token estimation (tiktoken cl100k + heuristic fallback) used by preview, dispatch, and routing."
 
+[features]
+# Full workspace default embeds both cl100k_base (1.6 MB) and o200k_base (3.4 MB).
+# Size-constrained targets (e.g. browser WASM) can disable default features to
+# ship cl100k_base only and drop ~3.4 MB of embedded BPE vocab data.
+default = ["o200k"]
+o200k = []
+
 [dependencies]
 tiktoken-rs.workspace = true
 

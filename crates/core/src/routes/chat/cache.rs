@@ -909,6 +909,8 @@ pub(super) fn sandbox_response(req: &ChatCompletionRequest, trace_id_str: &str) 
             total_tokens: 22,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         },
     };

@@ -256,6 +256,12 @@ impl Provider for AnthropicProvider {
         if req.stream_options.is_some() {
             out.push("stream_options".to_string());
         }
+        if req.prompt_cache_key.is_some() {
+            out.push("prompt_cache_key".to_string());
+        }
+        if req.prompt_cache_retention.is_some() {
+            out.push("prompt_cache_retention".to_string());
+        }
         // Extended-thinking passthrough (mirror of `translate::forwardable_thinking`):
         // a `thinking` config translation will NOT forward (malformed shape,
         // sub-1024 budget, or budget >= the resolved max_tokens — Anthropic

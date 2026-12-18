@@ -100,6 +100,8 @@ impl Provider for AnthropicMock {
                 total_tokens: 120,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         })
@@ -117,6 +119,8 @@ impl Provider for AnthropicMock {
             total_tokens: 120,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         };
         let chunks = if req.tools.is_empty() {
@@ -1149,6 +1153,8 @@ impl Provider for SimpleMock {
                 total_tokens: 15,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         })

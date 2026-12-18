@@ -612,6 +612,18 @@ fn usage_to_anthropic(usage: &tt_shared::usage::Usage) -> Value {
     if let Some(c) = usage.cache_creation_input_tokens {
         out["cache_creation_input_tokens"] = json!(c);
     }
+    if usage.cache_creation_5m_input_tokens.is_some()
+        || usage.cache_creation_1h_input_tokens.is_some()
+    {
+        let mut breakdown = serde_json::Map::new();
+        if let Some(m5) = usage.cache_creation_5m_input_tokens {
+            breakdown.insert("ephemeral_5m_input_tokens".to_string(), json!(m5));
+        }
+        if let Some(h1) = usage.cache_creation_1h_input_tokens {
+            breakdown.insert("ephemeral_1h_input_tokens".to_string(), json!(h1));
+        }
+        out["cache_creation"] = Value::Object(breakdown);
+    }
     out
 }
 
@@ -675,6 +687,8 @@ pub struct AnthropicSseEncoder {
     input_tokens: u64,
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
+    cache_creation_5m_tokens: Option<u64>,
+    cache_creation_1h_tokens: Option<u64>,
 }
 
 /// Streaming state for one open `tool_use` content block.
@@ -760,6 +774,8 @@ impl AnthropicSseEncoder {
             self.output_tokens = usage.completion_tokens;
             self.cache_read_tokens = usage.cached_tokens;
             self.cache_creation_tokens = usage.cache_creation_input_tokens.unwrap_or(0);
+            self.cache_creation_5m_tokens = usage.cache_creation_5m_input_tokens;
+            self.cache_creation_1h_tokens = usage.cache_creation_1h_input_tokens;
             self.input_tokens = usage
                 .prompt_tokens
                 .saturating_sub(self.cache_read_tokens)
@@ -895,6 +911,16 @@ impl AnthropicSseEncoder {
         }
         if self.cache_creation_tokens > 0 {
             usage["cache_creation_input_tokens"] = json!(self.cache_creation_tokens);
+        }
+        if self.cache_creation_5m_tokens.is_some() || self.cache_creation_1h_tokens.is_some() {
+            let mut breakdown = serde_json::Map::new();
+            if let Some(m5) = self.cache_creation_5m_tokens {
+                breakdown.insert("ephemeral_5m_input_tokens".to_string(), json!(m5));
+            }
+            if let Some(h1) = self.cache_creation_1h_tokens {
+                breakdown.insert("ephemeral_1h_input_tokens".to_string(), json!(h1));
+            }
+            usage["cache_creation"] = Value::Object(breakdown);
         }
         frames.push(sse_frame(
             "message_delta",
@@ -1237,6 +1263,8 @@ mod tests {
                 total_tokens: 120,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         };
@@ -1280,6 +1308,8 @@ mod tests {
                 total_tokens: 55,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         };
@@ -1306,6 +1336,8 @@ mod tests {
                 total_tokens: 152,
                 cached_tokens: 80,
                 cache_creation_input_tokens: Some(20),
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         };
@@ -1314,6 +1346,38 @@ mod tests {
         assert_eq!(v["usage"]["cache_read_input_tokens"], 80);
         assert_eq!(v["usage"]["cache_creation_input_tokens"], 20);
         assert_eq!(v["usage"]["output_tokens"], 42);
+        assert!(v["usage"].get("cache_creation").is_none());
+    }
+
+    #[test]
+    fn usage_emits_nested_cache_creation_breakdown_when_present() {
+        let resp = ChatCompletionResponse {
+            id: "msg_ttl".to_string(),
+            object: "chat.completion".to_string(),
+            created: 0,
+            model: "claude-sonnet-4-6".to_string(),
+            choices: vec![],
+            usage: Usage {
+                prompt_tokens: 1110,
+                completion_tokens: 42,
+                total_tokens: 1152,
+                cached_tokens: 80,
+                cache_creation_input_tokens: Some(1000),
+                cache_creation_5m_input_tokens: Some(400),
+                cache_creation_1h_input_tokens: Some(600),
+                cache_read_input_tokens: Some(80),
+            },
+        };
+        let v = chat_response_to_messages(&resp);
+        assert_eq!(v["usage"]["input_tokens"], 30);
+        assert_eq!(v["usage"]["cache_creation_input_tokens"], 1000);
+        assert_eq!(
+            v["usage"]["cache_creation"],
+            json!({
+                "ephemeral_5m_input_tokens": 400,
+                "ephemeral_1h_input_tokens": 600
+            })
+        );
     }
 
     fn text_chunk(content: Option<&str>, finish: Option<&str>) -> ChatCompletionChunk {
@@ -1482,6 +1546,8 @@ mod tests {
             total_tokens: 152,
             cached_tokens: 80,
             cache_creation_input_tokens: Some(20),
+            cache_creation_5m_input_tokens: Some(5),
+            cache_creation_1h_input_tokens: Some(15),
             cache_read_input_tokens: None,
         });
         let _ = enc.push_chunk(&chunk);
@@ -1490,6 +1556,8 @@ mod tests {
         assert!(tail.contains("\"input_tokens\":10"));
         assert!(tail.contains("\"cache_read_input_tokens\":80"));
         assert!(tail.contains("\"cache_creation_input_tokens\":20"));
+        assert!(tail.contains("\"ephemeral_5m_input_tokens\":5"));
+        assert!(tail.contains("\"ephemeral_1h_input_tokens\":15"));
     }
 
     #[test]

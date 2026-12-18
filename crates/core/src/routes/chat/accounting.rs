@@ -1,8 +1,6 @@
 //! Invoice-reconcilable cost and savings accounting for chat dispatches.
 
-use tt_shared::{
-    CacheWriteTier, ModelPricing, RequestDeltaEvidenceState, RequestDeltaInput, Usage,
-};
+use tt_shared::{ModelPricing, RequestDeltaEvidenceState, RequestDeltaInput, Usage};
 
 use crate::passes::PassEffects;
 
@@ -403,51 +401,36 @@ pub(crate) fn compute_cost_full(
     };
 
     // Token breakdown (no double-counting):
-    //   cache_read   = cached_tokens (already a subset of prompt_tokens)
-    //   cache_write  = cache_creation_input_tokens (also in prompt_tokens)
-    //   fresh_input  = prompt_tokens - cache_read - cache_write
+    //   cache_read     = cached_tokens (already a subset of prompt_tokens)
+    //   cache_write_5m = 5m / unsplit cache_creation_input_tokens
+    //   cache_write_1h = 1h cache_creation_1h_input_tokens (when reported)
+    //   fresh_input    = prompt_tokens - cache_read - cache_write_5m - cache_write_1h
     //
     // Rates:
-    //   cache_read  → cached_input_per_million  (or base if absent)
-    //   cache_write → cache_write_per_million   (5-min tier; or base if absent)
-    //   fresh_input → input_per_million
+    //   cache_read     → cached_input_per_million   (or base if absent)
+    //   cache_write_5m → CacheWriteTier::FiveMin    (1.25× input; or base if absent)
+    //   cache_write_1h → CacheWriteTier::OneHour    (2.0× input; or base if absent)
+    //   fresh_input    → input_per_million
     let cache_read = usage.cached_tokens.min(usage.prompt_tokens);
-    let cache_write = usage
-        .cache_creation_input_tokens
-        .unwrap_or(0)
-        .min(usage.prompt_tokens.saturating_sub(cache_read));
-    let fresh_input = usage
-        .prompt_tokens
-        .saturating_sub(cache_read)
-        .saturating_sub(cache_write);
+    let remaining_after_read = usage.prompt_tokens.saturating_sub(cache_read);
+    let (cache_write_5m, cache_write_1h) =
+        ModelPricing::split_cache_write_tokens(usage, remaining_after_read);
+    let cache_write = cache_write_5m + cache_write_1h;
+    let fresh_input = remaining_after_read.saturating_sub(cache_write);
 
     // Use cached rate when available; fall back to regular input rate.
     let cached_rate = pricing
         .cached_input_per_million
         .unwrap_or(pricing.input_per_million);
-    // Cache-write TTL tier (write-premium selection):
-    //
-    // Anthropic bills cache *writes* at a per-TTL premium — the default 5-minute
-    // ephemeral tier at ~1.25× base input, the opt-in 1-hour tier at ~2×. We
-    // meter at the **5-minute tier** because that is the only tier the gateway
-    // ever writes: the Anthropic adapter injects a bare
-    // `cache_control: {"type": "ephemeral"}` with no `ttl` field (see
-    // `tt-provider-anthropic::translate::maybe_inject_cache_control`), and
-    // Anthropic defaults a bare `ephemeral` breakpoint to the 5-minute TTL.
-    // The flat `cache_creation_input_tokens` the provider returns carries no
-    // per-tier breakdown (the granular `cache_creation` split is an opt-in beta
-    // we do not request), so there is no signal that would let us attribute any
-    // write to the 1-hour tier even if one occurred. The 2× one-hour rate is
-    // available via `ModelPricing::cache_write_rate_per_million(OneHour)` for
-    // when a 1-hour write is introduced. Fall back to the base input rate when
-    // the model documents no write premium (non-Anthropic — cost unchanged).
-    let write_rate = pricing
-        .cache_write_rate_per_million(CacheWriteTier::FiveMin)
-        .unwrap_or(pricing.input_per_million);
+    // Price 1-hour writes at CacheWriteTier::OneHour (2.0× input) when
+    // Anthropic reports `usage.cache_creation.ephemeral_1h_input_tokens`, and
+    // price 5-minute / unsplit writes at CacheWriteTier::FiveMin (1.25× input).
+    // Providers without a documented write premium fall back to base input.
+    let cache_write_cost_usd = pricing.cache_write_cost_usd(usage, remaining_after_read);
 
     let standard_cost_usd = (fresh_input as f64) * pricing.input_per_million / 1_000_000.0
         + (cache_read as f64) * cached_rate / 1_000_000.0
-        + (cache_write as f64) * write_rate / 1_000_000.0
+        + cache_write_cost_usd
         + (usage.completion_tokens as f64) * pricing.output_per_million / 1_000_000.0;
 
     // Flex (OpenAI service_tier="flex"): when applied AND the served model
@@ -461,7 +444,7 @@ pub(crate) fn compute_cost_full(
             // Respect prompt cache discounts under flex execution
             let flex_cost = (fresh_input as f64) * flex_in / 1_000_000.0
                 + (cache_read as f64) * cached_rate / 1_000_000.0
-                + (cache_write as f64) * write_rate / 1_000_000.0
+                + cache_write_cost_usd
                 + (usage.completion_tokens as f64) * flex_out / 1_000_000.0;
             (flex_cost, Some(flex_cost))
         }

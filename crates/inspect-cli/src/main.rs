@@ -34,7 +34,7 @@ struct Args {
     #[arg(long)]
     output: Option<String>,
 
-    /// Output format for rule findings: `md` (default), `json`, or `sarif`.
+    /// Output format for rule findings: `markdown` / `md` (default), `json`, or `sarif`.
     #[arg(long)]
     format: Option<String>,
 
@@ -259,5 +259,98 @@ fn main() -> anyhow::Result<()> {
             args.output.as_deref(),
             args.format.as_deref(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tt_inspect_core::Finding;
+
+    fn sample_finding(rule_id: &str, severity: Severity, file: &str, line: u32) -> Finding {
+        Finding {
+            rule_id: rule_id.to_string(),
+            severity,
+            file: file.to_string(),
+            line,
+            message: format!("Issue from {rule_id}"),
+            confidence: 0.9,
+            fix_hint: Some("Apply cache_control".to_string()),
+        }
+    }
+
+    #[test]
+    fn format_flag_accepts_markdown_and_md_aliases() {
+        assert_eq!(
+            inspect_output_format(Some("markdown"), None).unwrap(),
+            OutputFormat::Markdown
+        );
+        assert_eq!(
+            inspect_output_format(Some("MD"), None).unwrap(),
+            OutputFormat::Markdown
+        );
+        assert_eq!(
+            inspect_output_format(Some("json"), None).unwrap(),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            inspect_output_format(Some("sarif"), None).unwrap(),
+            OutputFormat::Sarif
+        );
+        assert!(inspect_output_format(Some("xml"), None).is_err());
+    }
+
+    #[test]
+    fn markdown_format_handles_zero_findings() {
+        let out = tt_inspect_core::output::format_markdown(&[]);
+        assert!(
+            out.contains("No static-analysis issues found"),
+            "unexpected zero-finding output: {out}"
+        );
+    }
+
+    #[test]
+    fn markdown_format_handles_mixed_severities_in_priority_order() {
+        let findings = vec![
+            sample_finding("r-low", Severity::Low, "app.ts", 10),
+            sample_finding("r-crit", Severity::Critical, "app.ts", 2),
+            sample_finding("r-med", Severity::Medium, "app.ts", 5),
+            sample_finding("r-high", Severity::High, "app.ts", 8),
+        ];
+        let out = tt_inspect_core::output::format_markdown(&findings);
+        assert!(out.contains("| Severity | Rule | Location | Message |"));
+        assert!(out.contains("🔴 Critical"));
+        assert!(out.contains("🟠 High"));
+        assert!(out.contains("🟡 Medium"));
+        assert!(out.contains("🔵 Low"));
+        assert!(out.contains("`app.ts:2`"));
+        assert!(out.contains("Apply cache_control"));
+        assert!(out.find("r-crit").unwrap() < out.find("r-high").unwrap());
+        assert!(out.find("r-high").unwrap() < out.find("r-med").unwrap());
+        assert!(out.find("r-med").unwrap() < out.find("r-low").unwrap());
+    }
+
+    #[test]
+    fn markdown_format_truncates_beyond_25_findings() {
+        let findings: Vec<Finding> = (0..30u32)
+            .map(|i| {
+                let sev = if i < 5 {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                };
+                sample_finding(&format!("rule-{i:02}"), sev, "src/index.ts", i + 1)
+            })
+            .collect();
+        let out = tt_inspect_core::output::format_markdown(&findings);
+        assert!(
+            out.contains("...and 5 more findings"),
+            "expected truncation footer in:\n{out}"
+        );
+        let row_count = out
+            .lines()
+            .filter(|l| l.starts_with("| 🟠") || l.starts_with("| 🟡"))
+            .count();
+        assert_eq!(row_count, 25);
     }
 }

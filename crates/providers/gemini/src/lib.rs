@@ -142,6 +142,12 @@ impl Provider for GeminiProvider {
         if req.stream_options.is_some() {
             out.push("stream_options".to_string());
         }
+        if req.prompt_cache_key.is_some() {
+            out.push("prompt_cache_key".to_string());
+        }
+        if req.prompt_cache_retention.is_some() {
+            out.push("prompt_cache_retention".to_string());
+        }
         out
     }
 

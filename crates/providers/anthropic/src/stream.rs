@@ -126,6 +126,10 @@ struct MessageDeltaInner {
 struct MessageDeltaUsage {
     #[serde(default)]
     output_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation: Option<translate::AnthropicCacheCreation>,
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +150,10 @@ struct StreamState {
     cache_read_input_tokens: Option<u64>,
     /// Prompt-cache creation tokens from `message_start`.
     cache_creation_input_tokens: Option<u64>,
+    /// 5-minute ephemeral cache-write tokens from `usage.cache_creation`.
+    cache_creation_5m_input_tokens: Option<u64>,
+    /// 1-hour ephemeral cache-write tokens from `usage.cache_creation`.
+    cache_creation_1h_input_tokens: Option<u64>,
     /// Output tokens accumulated from `message_delta`.
     output_tokens: u64,
     /// The tool call currently being assembled (index → partial).
@@ -258,7 +266,7 @@ where
                     while let Some((event_end, sep_len)) = find_event_boundary(&buffer) {
                         let event_bytes = buffer.drain(..event_end + sep_len).collect::<Vec<_>>();
                         match process_sse_event(&event_bytes, &mut state) {
-                            SseOutcome::Chunk(c) => yield Ok(c),
+                            SseOutcome::Chunk(c) => yield Ok(*c),
                             SseOutcome::Err(e) => yield Err(e),
                             SseOutcome::Done => return,
                             SseOutcome::Skip => {}
@@ -273,7 +281,7 @@ where
                     // Upstream closed — flush remaining buffer.
                     if !buffer.is_empty() {
                         match process_sse_event(&buffer, &mut state) {
-                            SseOutcome::Chunk(c) => yield Ok(c),
+                            SseOutcome::Chunk(c) => yield Ok(*c),
                             SseOutcome::Err(e) => yield Err(e),
                             SseOutcome::Done | SseOutcome::Skip => {}
                         }
@@ -287,7 +295,7 @@ where
 
 /// Outcome of processing one SSE event block.
 enum SseOutcome {
-    Chunk(ChatCompletionChunk),
+    Chunk(Box<ChatCompletionChunk>),
     Done,
     Err(ProviderError),
     Skip,
@@ -379,7 +387,28 @@ fn handle_message_start(data: &str, state: &mut Option<StreamState>) -> SseOutco
     let usage = ev.message.usage.as_ref();
     let input_tokens = usage.map(|u| u.input_tokens).unwrap_or(0);
     let cache_read_input_tokens = usage.and_then(|u| u.cache_read_input_tokens);
-    let cache_creation_input_tokens = usage.and_then(|u| u.cache_creation_input_tokens);
+    let cache_creation_5m_input_tokens = usage
+        .and_then(|u| u.cache_creation.as_ref())
+        .and_then(|c| c.ephemeral_5m_input_tokens);
+    let cache_creation_1h_input_tokens = usage
+        .and_then(|u| u.cache_creation.as_ref())
+        .and_then(|c| c.ephemeral_1h_input_tokens);
+    let cache_creation_input_tokens =
+        usage
+            .and_then(|u| u.cache_creation_input_tokens)
+            .or_else(|| {
+                if cache_creation_5m_input_tokens.is_some()
+                    || cache_creation_1h_input_tokens.is_some()
+                {
+                    Some(
+                        cache_creation_5m_input_tokens
+                            .unwrap_or(0)
+                            .saturating_add(cache_creation_1h_input_tokens.unwrap_or(0)),
+                    )
+                } else {
+                    None
+                }
+            });
 
     let new_state = StreamState {
         id: ev.message.id.clone(),
@@ -388,6 +417,8 @@ fn handle_message_start(data: &str, state: &mut Option<StreamState>) -> SseOutco
         input_tokens,
         cache_read_input_tokens,
         cache_creation_input_tokens,
+        cache_creation_5m_input_tokens,
+        cache_creation_1h_input_tokens,
         output_tokens: 0,
         current_tool: None,
         stop_reason: None,
@@ -414,7 +445,7 @@ fn handle_message_start(data: &str, state: &mut Option<StreamState>) -> SseOutco
     };
 
     *state = Some(new_state);
-    SseOutcome::Chunk(chunk)
+    SseOutcome::Chunk(Box::new(chunk))
 }
 
 fn handle_content_block_start(data: &str, state: &mut Option<StreamState>) -> SseOutcome {
@@ -485,7 +516,7 @@ fn handle_content_block_delta(data: &str, state: &mut Option<StreamState>) -> Ss
                 usage: None,
                 extra: Default::default(),
             };
-            SseOutcome::Chunk(chunk)
+            SseOutcome::Chunk(Box::new(chunk))
         }
         ContentDelta::InputJsonDelta { partial_json } => {
             if let Some(tc) = st.current_tool.as_mut() {
@@ -517,7 +548,7 @@ fn handle_content_block_delta(data: &str, state: &mut Option<StreamState>) -> Ss
                     usage: None,
                     extra: Default::default(),
                 };
-                SseOutcome::Chunk(chunk)
+                SseOutcome::Chunk(Box::new(chunk))
             } else {
                 SseOutcome::Skip
             }
@@ -553,6 +584,17 @@ fn handle_message_delta(data: &str, state: &mut Option<StreamState>) -> SseOutco
 
     if let Some(u) = &ev.usage {
         st.output_tokens += u.output_tokens;
+        if let Some(c) = u.cache_creation_input_tokens {
+            st.cache_creation_input_tokens = Some(c);
+        }
+        if let Some(cc) = &u.cache_creation {
+            if cc.ephemeral_5m_input_tokens.is_some() {
+                st.cache_creation_5m_input_tokens = cc.ephemeral_5m_input_tokens;
+            }
+            if cc.ephemeral_1h_input_tokens.is_some() {
+                st.cache_creation_1h_input_tokens = cc.ephemeral_1h_input_tokens;
+            }
+        }
     }
     st.stop_reason = ev.delta.stop_reason.clone();
 
@@ -576,6 +618,8 @@ fn handle_message_delta(data: &str, state: &mut Option<StreamState>) -> SseOutco
         total_tokens: prompt_tokens + st.output_tokens,
         cached_tokens: st.cache_read_input_tokens.unwrap_or(0),
         cache_creation_input_tokens: st.cache_creation_input_tokens,
+        cache_creation_5m_input_tokens: st.cache_creation_5m_input_tokens,
+        cache_creation_1h_input_tokens: st.cache_creation_1h_input_tokens,
         // Raw Option preserved for telemetry NULL-vs-0 semantics.
         cache_read_input_tokens: st.cache_read_input_tokens,
     };
@@ -595,7 +639,7 @@ fn handle_message_delta(data: &str, state: &mut Option<StreamState>) -> SseOutco
         extra: Default::default(),
     };
 
-    SseOutcome::Chunk(chunk)
+    SseOutcome::Chunk(Box::new(chunk))
 }
 
 // ---------------------------------------------------------------------------
@@ -676,6 +720,8 @@ mod tests {
             input_tokens: 10,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             output_tokens: 0,
             current_tool: None,
             stop_reason: None,
@@ -743,7 +789,7 @@ mod tests {
         let delta = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42}}\n\n";
         let outcome = process_sse_event(delta, &mut state);
         let chunk = if let SseOutcome::Chunk(c) = outcome {
-            c
+            *c
         } else {
             panic!("expected terminal chunk from message_delta");
         };
@@ -771,7 +817,7 @@ mod tests {
         let delta = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42}}\n\n";
         let outcome = process_sse_event(delta, &mut state);
         let chunk = if let SseOutcome::Chunk(c) = outcome {
-            c
+            *c
         } else {
             panic!("expected terminal chunk from message_delta");
         };
@@ -779,5 +825,28 @@ mod tests {
         assert_eq!(usage.cached_tokens, 0);
         assert_eq!(usage.cache_read_input_tokens, None);
         assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.cache_creation_5m_input_tokens, None);
+        assert_eq!(usage.cache_creation_1h_input_tokens, None);
+    }
+
+    #[test]
+    fn message_delta_reports_5m_and_1h_cache_creation_breakdown_from_message_start() {
+        let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ttl\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"role\":\"assistant\",\"stop_reason\":null,\"usage\":{\"input_tokens\":25,\"output_tokens\":0,\"cache_read_input_tokens\":50,\"cache_creation_input_tokens\":1000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":400,\"ephemeral_1h_input_tokens\":600}}}}\n\n";
+        let mut state = None;
+        let _ = process_sse_event(start, &mut state);
+
+        let delta = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":30}}\n\n";
+        let outcome = process_sse_event(delta, &mut state);
+        let chunk = if let SseOutcome::Chunk(c) = outcome {
+            *c
+        } else {
+            panic!("expected terminal chunk from message_delta");
+        };
+        let usage = chunk.usage.expect("terminal chunk carries usage");
+        assert_eq!(usage.prompt_tokens, 1075);
+        assert_eq!(usage.cached_tokens, 50);
+        assert_eq!(usage.cache_creation_input_tokens, Some(1000));
+        assert_eq!(usage.cache_creation_5m_input_tokens, Some(400));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(600));
     }
 }

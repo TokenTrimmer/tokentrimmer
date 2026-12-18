@@ -627,6 +627,7 @@ fn usage_round_trip_with_cache_fields() {
         output_tokens: 80,
         cache_creation_input_tokens: Some(50),
         cache_read_input_tokens: Some(150),
+        cache_creation: None,
     };
 
     let usage = translate_usage(u);

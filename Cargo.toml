@@ -233,6 +233,14 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
 [profile.dev]
 opt-level = 0
 debug = 1

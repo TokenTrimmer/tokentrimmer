@@ -119,6 +119,8 @@ impl Provider for RecordingProvider {
                 total_tokens: 10,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         })

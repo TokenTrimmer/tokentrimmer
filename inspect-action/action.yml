@@ -92,6 +92,15 @@ inputs:
       gating, or `low` to gate on everything.
     required: false
     default: critical
+  include-findings:
+    description: >-
+      When `true`, additionally run Inspect static-analysis rules over `path`
+      using `--format markdown --no-color` and append a collapsible findings
+      summary to both the sticky PR comment and job step summary. Never fails
+      the cost-diff gate, and skips gracefully if an older pinned CLI does not
+      support `--format markdown`.
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -207,6 +216,7 @@ runs:
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         FAIL_ON_INCREASE: ${{ inputs.fail-on-cost-increase }}
         BUDGET_FILE: ${{ inputs.budget-file }}
+        INCLUDE_FINDINGS: ${{ inputs.include-findings }}
       run: |
         set -euo pipefail
 
@@ -252,6 +262,42 @@ runs:
           gate=failed
         fi
         echo "cost-gate=$gate" >> "$GITHUB_OUTPUT"
+
+        # Optional static-analysis findings summary (never gates the cost-diff check,
+        # and degrades gracefully if an older pinned CLI lacks `--format markdown`).
+        if [ "$INCLUDE_FINDINGS" = "true" ]; then
+          findings_md="$(mktemp -t tt-findings.XXXXXX.md)"
+          findings_err="$(mktemp -t tt-findings-err.XXXXXX.log)"
+          set +e
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color > "$findings_md" 2> "$findings_err"
+          findings_rc=$?
+          set -e
+          if [ ! -s "$findings_md" ] || grep -qiE "unexpected argument|unknown --format|unrecognized" "$findings_err"; then
+            echo "::notice::Skipping static-analysis findings summary: installed CLI exited $findings_rc without markdown output."
+          else
+            if grep -qE "No static-analysis issues found|^No findings\." "$findings_md"; then
+              findings_count="0"
+            else
+              findings_count="$(sed -nE 's/.*\*\*([0-9]+)\*\* finding\(s\).*/\1/p' "$findings_md" | head -n1)"
+              if [ -z "$findings_count" ]; then
+                findings_count="$(grep -c '^| ' "$findings_md" || true)"
+                if [ "$findings_count" -ge 2 ]; then
+                  findings_count="$((findings_count - 2))"
+                fi
+              fi
+            fi
+            {
+              echo ""
+              echo "<details>"
+              echo "<summary>Static-analysis findings (${findings_count})</summary>"
+              echo ""
+              cat "$findings_md"
+              echo ""
+              echo "</details>"
+            } >> "$report"
+          fi
+          rm -f "$findings_md" "$findings_err"
+        fi
 
         # Mirror the report into the job step summary.
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

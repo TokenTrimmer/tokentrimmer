@@ -156,6 +156,8 @@ mod nopricing {
                     total_tokens: 2,
                     cached_tokens: 0,
                     cache_creation_input_tokens: None,
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: None,
                 },
             })
@@ -188,6 +190,8 @@ mod nopricing {
                     total_tokens: 5,
                     cached_tokens: 0,
                     cache_creation_input_tokens: None,
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: None,
                 },
             })
@@ -264,6 +268,8 @@ mod cachereporting {
                     total_tokens: 110,
                     cached_tokens: 80,
                     cache_creation_input_tokens: Some(20),
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: Some(80),
                 },
             })
@@ -694,6 +700,8 @@ async fn served_counter_increments_per_agent_run_turn() {
                     total_tokens: 15,
                     cached_tokens: 0,
                     cache_creation_input_tokens: None,
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: None,
                 },
             })

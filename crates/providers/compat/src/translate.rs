@@ -82,6 +82,12 @@ pub struct OpenAiRequestBody {
     pub parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// OpenAI prompt-cache routing key (`prompt_cache_key`), forwarded verbatim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    /// OpenAI prompt-cache retention policy (`prompt_cache_retention`), forwarded verbatim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<String>,
     /// OpenAI `stream_options` object (e.g. `{ "include_usage": true }`),
     /// forwarded verbatim. The streaming path overrides this to request usage.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +144,8 @@ pub fn translate_request(
         user: req.user,
         parallel_tool_calls: req.parallel_tool_calls,
         reasoning_effort: req.reasoning_effort,
+        prompt_cache_key: req.prompt_cache_key,
+        prompt_cache_retention: req.prompt_cache_retention,
         stream_options: req.stream_options,
         extra: req.extra,
         // tt_extras is intentionally not forwarded.
@@ -171,6 +179,10 @@ pub struct OpenAiUsage {
     pub cache_read_input_tokens: Option<u64>,
     #[serde(default)]
     pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_5m_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_1h_input_tokens: Option<u64>,
 }
 
 /// OpenAI `prompt_tokens_details` sub-object.
@@ -241,6 +253,8 @@ impl From<OpenAiUsage> for Usage {
             // already-canonical upstream (e.g. a TokenTrimmer hop fronting
             // Anthropic) populates this via passthrough.
             cache_creation_input_tokens: u.cache_creation_input_tokens,
+            cache_creation_5m_input_tokens: u.cache_creation_5m_input_tokens,
+            cache_creation_1h_input_tokens: u.cache_creation_1h_input_tokens,
             cache_read_input_tokens: detail.or(u.cache_read_input_tokens),
         }
     }
@@ -399,6 +413,24 @@ mod tests {
             v["stream_options"],
             serde_json::json!({"include_usage": true})
         );
+    }
+
+    #[test]
+    fn prompt_cache_key_and_retention_forwarded_to_upstream() {
+        let mut req = base_request("gpt-5.5");
+        req.prompt_cache_key = Some("tenant-a:agent-v1".to_string());
+        req.prompt_cache_retention = Some("24h".to_string());
+        let body = translate_request(req).expect("translate ok");
+        let v = serde_json::to_value(&body).expect("serialize ok");
+        assert_eq!(v["prompt_cache_key"], "tenant-a:agent-v1");
+        assert_eq!(v["prompt_cache_retention"], "24h");
+        assert!(v.get("tt_extras").is_none());
+
+        // Absent fields remain omitted on the wire.
+        let body_absent = translate_request(base_request("gpt-5.5")).expect("translate ok");
+        let v_absent = serde_json::to_value(&body_absent).expect("serialize ok");
+        assert!(v_absent.get("prompt_cache_key").is_none());
+        assert!(v_absent.get("prompt_cache_retention").is_none());
     }
 
     #[test]

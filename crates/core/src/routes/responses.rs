@@ -93,6 +93,10 @@ struct ResponsesRequest {
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
+    prompt_cache_key: Option<String>,
+    #[serde(default)]
+    prompt_cache_retention: Option<String>,
+    #[serde(default)]
     reasoning: Option<Value>,
     #[serde(default)]
     store: Option<bool>,
@@ -188,6 +192,8 @@ impl ResponsesRequest {
             reasoning_effort: self
                 .reasoning_effort
                 .or_else(|| reasoning_effort(self.reasoning)),
+            prompt_cache_key: self.prompt_cache_key,
+            prompt_cache_retention: self.prompt_cache_retention,
             tt_extras,
             extra,
         })

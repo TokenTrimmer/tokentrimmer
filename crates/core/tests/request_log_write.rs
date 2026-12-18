@@ -82,6 +82,8 @@ impl Provider for TestProvider {
                 total_tokens: 180,
                 cached_tokens: 0,
                 cache_creation_input_tokens: None,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
             },
         })
@@ -224,6 +226,8 @@ async fn chat_miss_logs_provider_cache_token_counts() {
         total_tokens: 180,
         cached_tokens: 80,
         cache_creation_input_tokens: Some(20),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         cache_read_input_tokens: Some(80),
     })
     .await;
@@ -244,6 +248,8 @@ async fn chat_miss_without_provider_cache_report_logs_null() {
         total_tokens: 180,
         cached_tokens: 0,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         cache_read_input_tokens: None,
     })
     .await;
@@ -261,6 +267,8 @@ async fn provider_reported_zero_logs_zero_not_null() {
         total_tokens: 180,
         cached_tokens: 0,
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         cache_read_input_tokens: Some(0),
     })
     .await;
@@ -282,6 +290,8 @@ async fn missing_catalog_price_is_unpriceable_not_measured_zero() {
             total_tokens: 180,
             cached_tokens: 0,
             cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
         },
         priced: false,

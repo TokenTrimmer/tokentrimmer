@@ -293,6 +293,14 @@ pub struct ChatCompletionRequest {
     /// supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// OpenAI prompt-cache routing key (`prompt_cache_key`) used to pin
+    /// requests with a shared static prefix to the same cache shard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    /// OpenAI prompt-cache retention policy (`prompt_cache_retention`, e.g.
+    /// `"in_memory"` or `"24h"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<String>,
 
     /// TokenTrimmer-internal extras (cache config, route hints, etc.) that are
     /// stripped before forwarding to the provider.
@@ -713,6 +721,24 @@ mod embeddings_default_tests {
         );
         assert_eq!(out["parallel_tool_calls"], false);
         assert_eq!(out["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn prompt_cache_key_and_retention_roundtrip() {
+        let json = serde_json::json!({
+            "model": "gpt-5.5",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "prompt_cache_key": "agent-v2-system",
+            "prompt_cache_retention": "24h",
+        });
+        let req: ChatCompletionRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(req.prompt_cache_key.as_deref(), Some("agent-v2-system"));
+        assert_eq!(req.prompt_cache_retention.as_deref(), Some("24h"));
+        assert!(req.extra.is_empty());
+
+        let out = serde_json::to_value(&req).unwrap();
+        assert_eq!(out["prompt_cache_key"], "agent-v2-system");
+        assert_eq!(out["prompt_cache_retention"], "24h");
     }
 
     #[test]

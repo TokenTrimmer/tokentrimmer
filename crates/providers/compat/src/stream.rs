@@ -184,7 +184,7 @@ where
                                     break;
                                 }
                                 SseEvent::Chunk(raw) => {
-                                    for c in handle_raw_chunk(&mut acc, raw) {
+                                    for c in handle_raw_chunk(&mut acc, *raw) {
                                         yield Ok(c);
                                     }
                                 }
@@ -211,7 +211,7 @@ where
                         for event in parse_sse_event(&buffer) {
                             match event {
                                 SseEvent::Chunk(raw) => {
-                                    for c in handle_raw_chunk(&mut acc, raw) {
+                                    for c in handle_raw_chunk(&mut acc, *raw) {
                                         yield Ok(c);
                                     }
                                 }
@@ -544,7 +544,7 @@ fn handle_raw_chunk(acc: &mut ToolAccum, raw: RawChunk) -> Vec<ChatCompletionChu
 #[derive(Debug)]
 enum SseEvent {
     /// A successfully deserialized (lenient) chunk.
-    Chunk(RawChunk),
+    Chunk(Box<RawChunk>),
     /// The `[DONE]` sentinel; caller should close the stream.
     Done,
     /// A deserialization error; caller should yield the error and continue.
@@ -593,7 +593,7 @@ fn parse_sse_event(event_bytes: &[u8]) -> Vec<SseEvent> {
             }
 
             match serde_json::from_str::<RawChunk>(data) {
-                Ok(chunk) => results.push(SseEvent::Chunk(chunk)),
+                Ok(chunk) => results.push(SseEvent::Chunk(Box::new(chunk))),
                 Err(e) => {
                     if let Ok(err_obj) = serde_json::from_str::<serde_json::Value>(data) {
                         if let Some(err_val) = err_obj.get("error") {
@@ -724,7 +724,7 @@ mod tests {
         let mut canonical = Vec::new();
         for ev in parse_sse_event(event.as_bytes()) {
             if let SseEvent::Chunk(raw) = ev {
-                canonical.extend(handle_raw_chunk(&mut acc, raw));
+                canonical.extend(handle_raw_chunk(&mut acc, *raw));
             }
         }
         assert_eq!(canonical.len(), 1);
@@ -971,7 +971,7 @@ mod tests {
         let mut canonical = Vec::new();
         for ev in parse_sse_event(event.as_bytes()) {
             if let SseEvent::Chunk(raw) = ev {
-                canonical.extend(handle_raw_chunk(&mut acc, raw));
+                canonical.extend(handle_raw_chunk(&mut acc, *raw));
             } else {
                 panic!("usage chunk must parse, got {ev:?}");
             }
@@ -1002,7 +1002,7 @@ mod tests {
         let mut canonical = Vec::new();
         for ev in parse_sse_event(event.as_bytes()) {
             if let SseEvent::Chunk(raw) = ev {
-                canonical.extend(handle_raw_chunk(&mut acc, raw));
+                canonical.extend(handle_raw_chunk(&mut acc, *raw));
             }
         }
         let usage = canonical[0].usage.as_ref().expect("usage present");
@@ -1021,7 +1021,7 @@ mod tests {
         let mut canonical = Vec::new();
         for ev in parse_sse_event(event.as_bytes()) {
             if let SseEvent::Chunk(raw) = ev {
-                canonical.extend(handle_raw_chunk(&mut acc, raw));
+                canonical.extend(handle_raw_chunk(&mut acc, *raw));
             }
         }
         let usage = canonical[0].usage.as_ref().expect("usage present");
@@ -1071,7 +1071,7 @@ mod tests {
         let mut canonical = Vec::new();
         for ev in parse_sse_event(event.as_bytes()) {
             if let SseEvent::Chunk(raw) = ev {
-                canonical.extend(handle_raw_chunk(&mut acc, raw));
+                canonical.extend(handle_raw_chunk(&mut acc, *raw));
             } else {
                 panic!("usage chunk with details {details} must parse, got {ev:?}");
             }
@@ -1096,7 +1096,7 @@ mod tests {
         let mut out = Vec::new();
         for ev in parse_sse_event(event.as_bytes()) {
             if let SseEvent::Chunk(raw) = ev {
-                out.extend(handle_raw_chunk(&mut acc, raw));
+                out.extend(handle_raw_chunk(&mut acc, *raw));
             }
         }
         assert_eq!(out.len(), 1);
