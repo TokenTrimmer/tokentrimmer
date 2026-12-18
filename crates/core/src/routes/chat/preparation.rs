@@ -149,6 +149,11 @@ pub(crate) async fn prepare(
     // or a route that did not enable it) the content_compress request-pass
     // pipeline never runs and the request is byte-for-byte unchanged.
     let route_content_compress = route_match.as_ref().is_some_and(|m| m.content_compress);
+    // A matched route opting into lossless deterministic tool-schema
+    // canonicalization (`RouteAction::canonicalize_tools`). Combines with the
+    // per-request `X-TokenTrimmer-Canonicalize-Tools` header before cache-key
+    // derivation and dispatch on both `/v1/chat/completions` and `/v1/messages`.
+    let route_canonicalize_tools = route_match.as_ref().is_some_and(|m| m.canonicalize_tools);
     // A matched route opting into the request-redaction guardrail
     // (`RouteAction::redact`). When false (the default) the redaction pass never
     // runs and the request is byte-for-byte unchanged. This is a SAFETY
@@ -790,6 +795,18 @@ pub(crate) async fn prepare(
         route_matched_name.as_deref().unwrap_or("none"),
         &mut warnings,
     );
+
+    // Opt-in lossless tool-schema canonicalization via either the per-request
+    // `X-TokenTrimmer-Canonicalize-Tools: 1|true` header or the matched route's
+    // `RouteAction::canonicalize_tools` modifier. Idempotent (header-flagged
+    // requests were also canonicalized at handler ingress before the sandbox
+    // short-circuit); running here before `SplitRequest::compute` and L1/L2
+    // cache-key derivation covers `/v1/chat/completions`, `/v1/messages`,
+    // `/v1/responses`, and `/v1/agent/runs` while preserving trailing Anthropic
+    // `cache_control` breakpoints.
+    if canonicalize_tools_from_header(headers) || route_canonicalize_tools {
+        tt_shared::canonicalize_chat_request_tools(req);
+    }
 
     // Opt-in deterministic prefix normalization (gateway flag
     // `TT_PREFIX_NORMALIZATION`, default OFF): canonicalize tool definitions

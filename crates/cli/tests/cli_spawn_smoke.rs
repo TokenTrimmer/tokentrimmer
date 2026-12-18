@@ -577,3 +577,193 @@ fn audit_verify_merkle_prints_machine_readable_proof() {
         String::from_utf8_lossy(&bad.stderr)
     );
 }
+
+#[test]
+fn mcp_zero_key_local_mode_serves_offline_tools_and_guards_remote_tools() {
+    use std::io::Write;
+
+    for args in [&["mcp"][..], &["mcp", "--local-only"][..]] {
+        let home = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tt"))
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("TT_API_KEY")
+            .env_remove("TT_API_BASE")
+            .env_remove("DATABASE_URL")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tt mcp");
+
+        let requests = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{
+                    "name":"inspect_diff",
+                    "arguments":{
+                        "file_path":"src/demo.py",
+                        "proposed_content":"from openai import OpenAI\nclient = OpenAI()\nclient.chat.completions.create(model='gpt-5.4', n=3, max_completion_tokens=100, messages=[])\n",
+                        "autofix": true
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{
+                    "name":"fix_prompt_cache_payload",
+                    "arguments":{
+                        "payload":{
+                            "model":"gpt-5.4",
+                            "messages":[{"role":"system","content":"You are a helper."},{"role":"user","content":"hi"}]
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{
+                    "name":"lookup_semantic_cache",
+                    "arguments":{"prompt":"hello"}
+                }
+            }),
+        ];
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            for req in &requests {
+                writeln!(stdin, "{req}").unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "`tt {args:?}` failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                serde_json::from_str(l)
+                    .unwrap_or_else(|e| panic!("non-JSON-RPC line on stdout: {l:?} ({e})"))
+            })
+            .collect();
+        assert_eq!(
+            lines.len(),
+            5,
+            "expected 5 JSON-RPC replies, got:\n{stdout}"
+        );
+
+        // tools/list advertises all core offline tools including fix_prompt_cache_payload.
+        let tool_names: Vec<&str> = lines[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for required in [
+            "inspect_diff",
+            "inspect_prompt_cache",
+            "fix_prompt_cache_payload",
+            "preview_cost",
+            "find_route_for",
+            "get_budget_and_cache_health",
+        ] {
+            assert!(
+                tool_names.contains(&required),
+                "tools/list missing {required}: {tool_names:?}"
+            );
+        }
+
+        // inspect_diff autofix works offline with logical path.
+        assert!(
+            lines[2]["error"].is_null(),
+            "inspect_diff failed: {}",
+            lines[2]
+        );
+        assert!(lines[2]["result"]["fixed_content"]
+            .as_str()
+            .unwrap()
+            .contains("n=1"));
+
+        // fix_prompt_cache_payload works offline.
+        assert!(
+            lines[3]["error"].is_null(),
+            "fix_prompt_cache_payload failed: {}",
+            lines[3]
+        );
+        assert_eq!(
+            lines[3]["result"]["fixed_payload"]["prompt_cache_key"],
+            "tt-cache-gpt-5-4-v1"
+        );
+
+        // Remote gateway tool returns an actionable error without TT_API_KEY.
+        assert_eq!(lines[4]["error"]["code"], -32001);
+        assert!(lines[4]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("TT_API_KEY"));
+    }
+}
+
+#[test]
+fn mcp_install_and_proxy_report_work_without_api_key() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg_path = home.path().join("cursor-mcp.json");
+    let install_out = output_tt(
+        home.path(),
+        &[
+            "mcp",
+            "install",
+            "--client",
+            "cursor",
+            "--config-path",
+            cfg_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        install_out.status.success(),
+        "`tt mcp install` without API key failed: stderr={}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        written["mcpServers"]["tokentrimmer"]["args"],
+        serde_json::json!(["mcp", "--local-only"])
+    );
+    assert!(written["mcpServers"]["tokentrimmer"].get("env").is_none());
+
+    // `tt proxy report --format json` emits pure parseable JSON to stdout.
+    let sessions = home.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let report_out = output_tt(
+        home.path(),
+        &[
+            "proxy",
+            "report",
+            "--today",
+            "--format",
+            "json",
+            "--session-log",
+            sessions.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        report_out.status.success(),
+        "`tt proxy report` failed: stderr={}",
+        String::from_utf8_lossy(&report_out.stderr)
+    );
+    let report_stdout = String::from_utf8_lossy(&report_out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&report_stdout)
+        .unwrap_or_else(|e| panic!("report stdout must be pure JSON: {report_stdout:?} ({e})"));
+    assert_eq!(parsed["days"], 1);
+    assert_eq!(parsed["total_requests"], 0);
+}

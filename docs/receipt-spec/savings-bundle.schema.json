@@ -1225,6 +1225,10 @@
           "description": "Mirror of `tt_routing::RouteAction::batch`. Replay PROJECTS the discount the Batch Lane would deliver (target priced at its catalog batch rate — see [`crate::cost::project_batch_cost`]) and surfaces a per-run caveat counting the affected requests — the live gateway is synchronous today and does NOT realize this discount (advisory marker; the async Batch Lane is a later phase). Same serde gating as the gateway side (omitted when false).",
           "type": "boolean"
         },
+        "canonicalize_tools": {
+          "description": "Mirror of `tt_routing::RouteAction::canonicalize_tools`. Retained for exact configured-action round-trip; lossless tool canonicalization improves live prompt-cache stability and is not projected in replay.",
+          "type": "boolean"
+        },
         "compress": {
           "description": "Mirror of `tt_routing::RouteAction::compress`. Historical replay cannot reconstruct the exact request-pass token reduction, so the configured flag is retained but its incremental effect is not projected.",
           "type": "boolean"

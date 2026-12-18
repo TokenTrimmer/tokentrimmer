@@ -143,6 +143,7 @@ mod tests {
             gateway_base_url,
             upstream_anthropic: "http://unused".into(),
             upstream_openai: "http://unused".into(),
+            upstream_gemini: "http://unused".into(),
             session_log_dir: PathBuf::from("/tmp/unused"),
             no_tui: true,
             no_preview,

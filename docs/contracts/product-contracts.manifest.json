@@ -87,7 +87,7 @@
   "files": [
     {
       "path": "bindings/product-contracts.generated.ts",
-      "sha256": "f93932de416904664e92e47ad6adad636121dfeaab889878ef97e3984ddf10cd"
+      "sha256": "0bcf1355c6e867bf1214a6576af347148ed38e7c6b6e805e36827141dd9bea82"
     },
     {
       "path": "docs/agent-contract/agent-cost-evidence.schema.json",
@@ -111,7 +111,7 @@
     },
     {
       "path": "docs/route-contract/route-write.schema.json",
-      "sha256": "c455d2f8c19ef52750922542c12e6c82cb42628377a0ab2cbd5e9ab765b42de5"
+      "sha256": "5dc1948eefcb28deb813386da7681973bbeabd8e4d1c90ea5e9b6e5af74c6ad8"
     },
     {
       "path": "docs/route-preview-contract/tokentrimmer.route-preview-coverage.v2.corpus.json",
@@ -135,7 +135,7 @@
     },
     {
       "path": "sdk-typescript/src/product-contracts.generated.ts",
-      "sha256": "f93932de416904664e92e47ad6adad636121dfeaab889878ef97e3984ddf10cd"
+      "sha256": "0bcf1355c6e867bf1214a6576af347148ed38e7c6b6e805e36827141dd9bea82"
     }
   ],
   "generated_from": "Authoritative Rust route parser, route-preview coverage decision, workflow definition/write types, model-catalog response type, gateway capability response type, request-preflight response types, and multi-basis agent cost evidence type",

@@ -235,6 +235,11 @@ enum Command {
         /// unreadable/invalid config refuses to start (fail closed).
         #[arg(long, env = "TT_MCP_QUERY_CONFIG")]
         query_config: Option<PathBuf>,
+        /// Force zero-API-key local offline mode (runs local inspection,
+        /// prompt-cache diagnostics/autofix, cost preview, routing advisor,
+        /// and local session-log health without contacting the hosted gateway).
+        #[arg(long)]
+        local_only: bool,
         /// Optional action. With no action (the default), `tt mcp` runs the MCP
         /// server as before — this keeps `tt mcp --transport http …` working.
         /// `tt mcp install` autowires an MCP client's config instead.
@@ -446,7 +451,8 @@ enum Command {
         #[command(subcommand)]
         action: RetrievalAction,
     },
-    /// Run a local OpenAI/Anthropic-compatible proxy on port 31415.
+    /// Run a local OpenAI/Anthropic/Gemini-compatible proxy on port 31415 (or
+    /// summarize local session logs with `tt proxy report`).
     Proxy {
         #[arg(long, default_value_t = 31415)]
         port: u16,
@@ -460,6 +466,10 @@ enum Command {
         tt_api_key: Option<String>,
         #[arg(long)]
         tt_api_base: Option<String>,
+        /// Override the upstream Google Gemini base URL for `/v1beta/models/*`
+        /// traffic (default: `https://generativelanguage.googleapis.com`).
+        #[arg(long, env = "TT_PROXY_UPSTREAM_GEMINI")]
+        upstream_gemini: Option<String>,
         #[arg(long)]
         no_tui: bool,
         #[arg(long)]
@@ -471,11 +481,16 @@ enum Command {
         /// further requests locally once reached.
         #[arg(long, value_name = "USD")]
         session_budget_usd: Option<f64>,
-        /// Reject new `/v1/messages`, `/v1/chat/completions`, and `/v1/responses`
-        /// calls locally with HTTP 402 once cumulative session spend meets or
-        /// exceeds `--session-budget-usd` (before forwarding upstream).
+        /// Reject new `/v1/messages`, `/v1/chat/completions`, `/v1/responses`,
+        /// and `/v1beta/models/*` calls locally with HTTP 402 once cumulative
+        /// session spend meets or exceeds `--session-budget-usd` (before
+        /// forwarding upstream).
         #[arg(long, requires = "session_budget_usd")]
         enforce_session_budget: bool,
+        /// Optional proxy subcommand (e.g. `tt proxy report`). With no action,
+        /// runs the local proxy listener.
+        #[command(subcommand)]
+        action: Option<ProxyAction>,
     },
     /// Manage routing rules via the hosted gateway (requires `tt login`).
     Route {
@@ -631,6 +646,26 @@ enum WorkflowAction {
         /// future `--baseline` comparisons).
         #[arg(long)]
         output: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProxyAction {
+    /// Summarize local coding-agent spend and prompt-cache analytics from
+    /// `~/.tokentrimmer/sessions/YYYY-MM-DD.jsonl`.
+    Report {
+        /// Trailing UTC days to aggregate (clamped to 1..=365, default 7).
+        #[arg(long, default_value_t = tt_cli::proxy::report::DEFAULT_REPORT_DAYS)]
+        days: u32,
+        /// Shortcut for `--days 1` (today's UTC session log only).
+        #[arg(long)]
+        today: bool,
+        /// Output format: `table` (default), `markdown`, or `json`.
+        #[arg(long, value_enum, default_value_t = tt_cli::proxy::report::ReportFormat::Table)]
+        format: tt_cli::proxy::report::ReportFormat,
+        /// Override the session log directory (default: `~/.tokentrimmer/sessions`).
+        #[arg(long, value_name = "DIR")]
+        session_log: Option<PathBuf>,
     },
 }
 
@@ -998,7 +1033,9 @@ async fn main() -> anyhow::Result<()> {
     // unless the operator has set RUST_LOG, in which case we honor their choice.
     if (inspect_emits_machine_output_to_stdout(std::env::args())
         || is_stdout_generator_subcommand(std::env::args())
-        || audit_verify_emits_merkle_to_stdout(std::env::args()))
+        || audit_verify_emits_merkle_to_stdout(std::env::args())
+        || proxy_report_emits_to_stdout(std::env::args())
+        || mcp_runs_over_stdio(std::env::args()))
         && std::env::var_os("RUST_LOG").is_none()
     {
         // SAFETY: set before any threads are spawned that read RUST_LOG; tracing
@@ -1191,6 +1228,7 @@ async fn main() -> anyhow::Result<()> {
             sse_port,
             allow_write,
             query_config,
+            local_only,
             action:
                 Some(McpAction::Install {
                     client,
@@ -1210,6 +1248,7 @@ async fn main() -> anyhow::Result<()> {
                 sse_port,
                 allow_write,
                 query_config,
+                local_only,
             );
             tt_cli::mcp_install::run_install(
                 &client.expand(),
@@ -1227,6 +1266,7 @@ async fn main() -> anyhow::Result<()> {
             sse_port,
             allow_write,
             query_config,
+            local_only,
             action: None,
         } => {
             use tt_mcp::{
@@ -1234,13 +1274,19 @@ async fn main() -> anyhow::Result<()> {
                 cost::{CostControlBackend, HttpCostBackend},
                 resources::{cost_ledger, inspect_baseline},
                 tools::{
-                    budget_cache_health, cost_control, find_route_for, inspect_diff,
-                    inspect_prompt_cache, lookup_semantic_cache, preview_cost,
+                    budget_cache_health, cost_control, find_route_for, fix_prompt_cache_payload,
+                    inspect_diff, inspect_prompt_cache, lookup_semantic_cache, preview_cost,
                 },
                 Server,
             };
             let ctx = tt_cli::context::ResolvedContext::load(tt_api_key, tt_api_base)?;
-            let api_key = auth::validate_api_key(ctx.api_key_string())?;
+            let api_key: Option<String> = if local_only {
+                None
+            } else if let Some(raw_key) = ctx.api_key_string() {
+                Some(auth::validate_api_key(Some(raw_key))?)
+            } else {
+                None
+            };
             let tt_api_base = ctx.base_url;
             let session_log_dir = dirs::home_dir()
                 .map(|h| h.join(".tokentrimmer").join("sessions"))
@@ -1259,28 +1305,43 @@ async fn main() -> anyhow::Result<()> {
                 .tools
                 .register(Box::new(inspect_prompt_cache::InspectPromptCacheTool));
             server.tools.register(Box::new(
-                budget_cache_health::GetBudgetAndCacheHealthTool::with_http_gateway(
-                    session_log_dir,
-                    tt_api_base.clone(),
-                    api_key.clone(),
-                    reqwest::Client::new(),
-                ),
+                fix_prompt_cache_payload::FixPromptCachePayloadTool,
             ));
+            match api_key.as_deref() {
+                Some(k) => {
+                    server.tools.register(Box::new(
+                        budget_cache_health::GetBudgetAndCacheHealthTool::with_http_gateway(
+                            session_log_dir,
+                            tt_api_base.clone(),
+                            k.to_string(),
+                            reqwest::Client::new(),
+                        ),
+                    ));
+                }
+                None => {
+                    server.tools.register(Box::new(
+                        budget_cache_health::GetBudgetAndCacheHealthTool::local_only(
+                            session_log_dir,
+                        ),
+                    ));
+                }
+            }
             server.tools.register(Box::new(
                 tt_mcp::tools::get_repo_context::GetRepoContextTool,
             ));
+            let remote_key = api_key.clone().unwrap_or_default();
             server
                 .tools
                 .register(Box::new(lookup_semantic_cache::LookupSemanticCacheTool {
                     base_url: tt_api_base.clone(),
-                    api_key: api_key.clone(),
+                    api_key: remote_key.clone(),
                     http: reqwest::Client::new(),
                 }));
             server
                 .tools
                 .register(Box::new(tt_mcp::tools::simulate_plan::SimulatePlanTool {
                     base_url: tt_api_base.clone(),
-                    api_key: api_key.clone(),
+                    api_key: remote_key.clone(),
                     http: reqwest::Client::new(),
                 }));
             server
@@ -1292,118 +1353,111 @@ async fn main() -> anyhow::Result<()> {
             server.resources.register(Box::new(
                 tt_mcp::resources::plan_history::PlanHistoryResource {
                     base_url: tt_api_base.clone(),
-                    api_key: api_key.clone(),
+                    api_key: remote_key,
                     http: reqwest::Client::new(),
                 },
             ));
 
-            // Real, store-backed key verification (design §8): when a database is
-            // configured, wire a Postgres key store and have the server verify the
-            // operator's own key against it on the first tool/resource call,
-            // caching the bound org for the process lifetime so tools act on the
-            // right tenant. Invalid/absent/revoked → the call fails closed with
-            // `unauthorized` (-32001) via `tt_auth::verify` (no reimplemented
-            // crypto, no timing oracle). Without a DB there is no key store to
-            // verify against, so we fall back to the transport's loopback bearer
-            // guard alone — mirroring the gateway's documented dev-mode posture.
-            if let Some(db_url) = config.database_url.as_deref() {
-                match tt_core::connect(db_url, 5).await {
-                    Ok(pool) => {
-                        let store: std::sync::Arc<dyn tt_auth::KeyStore> =
-                            std::sync::Arc::new(tt_auth::postgres::PostgresKeyStore::new(pool));
-                        let authenticator = auth::Authenticator::new(store, api_key.clone());
+            // Real, store-backed key verification (design §8): when an API key
+            // and a database are configured, wire a Postgres key store and have
+            // the server verify the operator's own key against it on the first
+            // tool/resource call, caching the bound org for the process lifetime
+            // so tools act on the right tenant. Invalid/absent/revoked → the
+            // call fails closed with `unauthorized` (-32001) via `tt_auth::verify`
+            // (no reimplemented crypto, no timing oracle). Without a DB there is
+            // no key store to verify against, so we fall back to the transport's
+            // loopback bearer guard alone — mirroring the gateway's documented
+            // dev-mode posture. In zero-key local mode (`--local-only` or no
+            // TT_API_KEY), all local offline tools run without a DB or key.
+            if let Some(ref key) = api_key {
+                if let Some(db_url) = config.database_url.as_deref() {
+                    match tt_core::connect(db_url, 5).await {
+                        Ok(pool) => {
+                            let store: std::sync::Arc<dyn tt_auth::KeyStore> =
+                                std::sync::Arc::new(tt_auth::postgres::PostgresKeyStore::new(pool));
+                            let authenticator = auth::Authenticator::new(store, key.clone());
 
-                        // Eagerly resolve the bound org so the cost-control tools
-                        // can be scoped to the verified tenant (set_cost_limit
-                        // must only ever touch this org). This runs the same
-                        // store-backed verify path the dispatcher uses; the
-                        // OnceCell caches it so the first dispatch reuses it.
-                        match authenticator.context().await {
-                            Ok(ctx) => {
-                                let org_id = ctx.org_id;
-                                // Read tools (get_spend_today / check_budget_remaining)
-                                // hit the gateway's tenant-authed `GET /v1/spend`
-                                // with the bound key (the gateway re-derives the
-                                // org). The WRITE tool (set_cost_limit) reports
-                                // `applied: false` until the cloud-owned cap-write
-                                // endpoint ships (a follow-up).
-                                let backend: std::sync::Arc<dyn CostControlBackend> =
-                                    std::sync::Arc::new(HttpCostBackend {
-                                        gateway_base: tt_api_base.clone(),
-                                        api_key: api_key.clone(),
-                                        http: reqwest::Client::new(),
-                                    });
-                                server
-                                    .tools
-                                    .register(Box::new(cost_control::GetSpendTodayTool {
-                                        backend: backend.clone(),
-                                        org_id,
-                                    }));
-                                server.tools.register(Box::new(
-                                    cost_control::CheckBudgetRemainingTool {
-                                        backend: backend.clone(),
-                                        org_id,
-                                    },
-                                ));
-                                server
-                                    .tools
-                                    .register(Box::new(cost_control::SetCostLimitTool {
-                                        backend,
-                                        org_id,
-                                    }));
-                                tracing::info!(
-                                    "MCP cost-control tools registered (org-scoped); read backend: gateway GET /v1/spend"
-                                );
-                                if allow_write {
-                                    // The CLI has a single configured base; both
-                                    // write targets (`POST /v1/routes` on the
-                                    // gateway, `POST /v1/admin/plans/:id/apply`
-                                    // on the plan surface) resolve against it —
-                                    // the same convention the read tools
-                                    // (simulate_plan, plan_history) already use.
-                                    server.register_write_tools(
-                                        org_id,
-                                        tt_api_base.clone(),
-                                        tt_api_base.clone(),
-                                        api_key.clone(),
-                                        reqwest::Client::new(),
-                                    );
+                            match authenticator.context().await {
+                                Ok(ctx) => {
+                                    let org_id = ctx.org_id;
+                                    let backend: std::sync::Arc<dyn CostControlBackend> =
+                                        std::sync::Arc::new(HttpCostBackend {
+                                            gateway_base: tt_api_base.clone(),
+                                            api_key: key.clone(),
+                                            http: reqwest::Client::new(),
+                                        });
+                                    server.tools.register(Box::new(
+                                        cost_control::GetSpendTodayTool {
+                                            backend: backend.clone(),
+                                            org_id,
+                                        },
+                                    ));
+                                    server.tools.register(Box::new(
+                                        cost_control::CheckBudgetRemainingTool {
+                                            backend: backend.clone(),
+                                            org_id,
+                                        },
+                                    ));
+                                    server.tools.register(Box::new(
+                                        cost_control::SetCostLimitTool { backend, org_id },
+                                    ));
                                     tracing::info!(
-                                        "MCP write tools registered (add_route, apply_plan; org-scoped)"
+                                        "MCP cost-control tools registered (org-scoped); read backend: gateway GET /v1/spend"
                                     );
+                                    if allow_write {
+                                        server.register_write_tools(
+                                            org_id,
+                                            tt_api_base.clone(),
+                                            tt_api_base.clone(),
+                                            key.clone(),
+                                            reqwest::Client::new(),
+                                        );
+                                        tracing::info!(
+                                            "MCP write tools registered (add_route, apply_plan; org-scoped)"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    if allow_write {
+                                        anyhow::bail!(
+                                            "--allow-write requires a verified operator key, but verification failed: {e}"
+                                        );
+                                    }
+                                    tracing::error!(error = %e, "MCP operator key verification failed; cost-control tools not registered");
                                 }
                             }
-                            Err(e) => {
-                                if allow_write {
-                                    anyhow::bail!(
-                                        "--allow-write requires a verified operator key, but verification failed: {e}"
-                                    );
-                                }
-                                tracing::error!(error = %e, "MCP operator key verification failed; cost-control tools not registered");
-                            }
-                        }
 
-                        server = server.with_authenticator(authenticator);
-                        tracing::info!(
-                            "MCP key store: Postgres-backed (operator key verified on first call)"
-                        );
-                    }
-                    Err(e) => {
-                        if allow_write {
-                            anyhow::bail!(
-                                "--allow-write requires store-backed key verification, but the database connection failed: {e}"
+                            server = server.with_authenticator(authenticator);
+                            tracing::info!(
+                                "MCP key store: Postgres-backed (operator key verified on first call)"
                             );
                         }
-                        tracing::error!(error = %e, "MCP db connect failed; serving with loopback bearer guard only (no store-backed verification)");
+                        Err(e) => {
+                            if allow_write {
+                                anyhow::bail!(
+                                    "--allow-write requires store-backed key verification, but the database connection failed: {e}"
+                                );
+                            }
+                            tracing::error!(error = %e, "MCP db connect failed; serving with loopback bearer guard only (no store-backed verification)");
+                        }
                     }
+                } else {
+                    if allow_write {
+                        anyhow::bail!(
+                            "--allow-write requires DATABASE_URL: write tools are org-scoped and need store-backed key verification; refusing to start a writable MCP server without it"
+                        );
+                    }
+                    tracing::warn!("DATABASE_URL not set; MCP serving with loopback bearer guard only (no store-backed key verification); cost-control tools require a verified org and are not registered");
                 }
             } else {
                 if allow_write {
                     anyhow::bail!(
-                        "--allow-write requires DATABASE_URL: write tools are org-scoped and need store-backed key verification; refusing to start a writable MCP server without it"
+                        "--allow-write requires DATABASE_URL and TT_API_KEY (cannot run in zero-key / --local-only mode)"
                     );
                 }
-                tracing::warn!("DATABASE_URL not set; MCP serving with loopback bearer guard only (no store-backed key verification); cost-control tools require a verified org and are not registered");
+                tracing::info!(
+                    "MCP starting in zero-key local offline mode (local tools enabled; set TT_API_KEY for hosted gateway tools)"
+                );
             }
 
             // Query-offload tools (`run_query`, `list_datasets`): the
@@ -1444,17 +1498,27 @@ async fn main() -> anyhow::Result<()> {
                     server.run_stdio().await?;
                 }
                 "http" => {
+                    let token = api_key.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--transport http requires TT_API_KEY for loopback bearer auth (run `tt login`, pass --tt-api-key, or use default `--transport stdio` for zero-key local mode)"
+                        )
+                    })?;
                     let addr: std::net::SocketAddr = format!("127.0.0.1:{sse_port}")
                         .parse()
                         .context("invalid HTTP bind address")?;
-                    server.run_http(addr, api_key).await?;
+                    server.run_http(addr, token).await?;
                 }
                 "sse" => {
                     // Deprecated HTTP+SSE transport (MCP 2024-11-05); prefer `http`.
+                    let token = api_key.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--transport sse requires TT_API_KEY for loopback bearer auth (run `tt login`, pass --tt-api-key, or use default `--transport stdio` for zero-key local mode)"
+                        )
+                    })?;
                     let addr: std::net::SocketAddr = format!("127.0.0.1:{sse_port}")
                         .parse()
                         .context("invalid SSE bind address")?;
-                    server.run_sse(addr, api_key).await?;
+                    server.run_sse(addr, token).await?;
                 }
                 other => {
                     anyhow::bail!(
@@ -1729,16 +1793,30 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Command::Proxy {
+            action:
+                Some(ProxyAction::Report {
+                    days,
+                    today,
+                    format,
+                    session_log,
+                }),
+            ..
+        } => {
+            tt_cli::proxy::report::run(days, today, format, session_log)?;
+        }
+        Command::Proxy {
             port,
             bind,
             mode,
             tt_api_key,
             tt_api_base,
+            upstream_gemini,
             no_tui,
             no_preview,
             session_log,
             session_budget_usd,
             enforce_session_budget,
+            action: None,
         } => {
             use tt_cli::proxy::{
                 config::{validate_session_budget_usd, Config, CredentialPolicy},
@@ -1773,6 +1851,9 @@ async fn main() -> anyhow::Result<()> {
             .with_session_budget_usd(session_budget_usd)
             .with_enforce_session_budget(enforce_session_budget)
             .with_no_color(no_color);
+            if let Some(gemini_url) = upstream_gemini {
+                cfg = cfg.with_upstream_gemini(gemini_url);
+            }
             cfg.gateway_base_url = ctx.base_url;
             cfg.validate_session_budget().map_err(anyhow::Error::msg)?;
             cfg.validate_identity_boundary()
@@ -2823,6 +2904,7 @@ async fn run_gateway(config: tt_config::Config) -> anyhow::Result<()> {
                     doc_compaction: false,
                     document_lane: false,
                     content_compress: false,
+                    canonicalize_tools: false,
                     redact: false,
                     traffic_pct: None,
                     shadow_model: None,
@@ -3272,6 +3354,54 @@ where
         && args
             .iter()
             .any(|a| a == "--merkle" || a == "--merkle-index")
+}
+
+/// Decide whether `tt proxy report` is being invoked: its stdout carries a
+/// formatted table, markdown summary card, or JSON report, so startup tracing
+/// JSON lines must be silenced unless `RUST_LOG` is explicitly set.
+fn proxy_report_emits_to_stdout<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let non_flag: Vec<&String> = args
+        .iter()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    matches!(non_flag.as_slice(), [sub, action, ..] if sub.as_str() == "proxy" && action.as_str() == "report")
+}
+
+/// Decide whether `tt mcp` is running over stdio (the default transport, and
+/// not `tt mcp install`): stdio speaks line-delimited JSON-RPC on stdout, so
+/// tracing JSON lines must never pollute stdout unless `RUST_LOG` is explicitly set.
+fn mcp_runs_over_stdio<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let first_pos = args.iter().skip(1).find(|a| !a.starts_with('-'));
+    if first_pos.is_none_or(|sub| sub != "mcp") {
+        return false;
+    }
+    let second_pos = args.iter().skip(1).filter(|a| !a.starts_with('-')).nth(1);
+    if second_pos.is_some_and(|a| a == "install") {
+        return false;
+    }
+    let mut transport: Option<String> = None;
+    let mut it = args.iter().skip(1).peekable();
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--transport=") {
+            transport = Some(v.to_string());
+        } else if a == "--transport" {
+            if let Some(v) = it.next() {
+                transport = Some(v.clone());
+            }
+        }
+    }
+    matches!(transport.as_deref(), None | Some("stdio"))
 }
 
 /// Resolve the `tt inspect` output format from an explicit `--format` value
@@ -4386,5 +4516,89 @@ mod mcp_install_cli_flag_tests {
                 McpClient::Windsurf,
             ]
         );
+    }
+
+    #[test]
+    fn proxy_parses_report_subcommand_and_upstream_gemini_flag() {
+        let report_cli = Cli::try_parse_from([
+            "tt",
+            "proxy",
+            "report",
+            "--days",
+            "30",
+            "--today",
+            "--format",
+            "markdown",
+            "--session-log",
+            "/tmp/tt-sessions",
+        ])
+        .expect("proxy report flags must parse");
+        match report_cli.command {
+            Command::Proxy {
+                action:
+                    Some(ProxyAction::Report {
+                        days,
+                        today,
+                        format,
+                        session_log,
+                    }),
+                ..
+            } => {
+                assert_eq!(days, 30);
+                assert!(today);
+                assert_eq!(format, tt_cli::proxy::report::ReportFormat::Markdown);
+                assert_eq!(
+                    session_log.as_deref(),
+                    Some(std::path::Path::new("/tmp/tt-sessions"))
+                );
+            }
+            _ => panic!("expected Command::Proxy Report"),
+        }
+
+        let gem_cli = Cli::try_parse_from([
+            "tt",
+            "proxy",
+            "--mode",
+            "bypass",
+            "--upstream-gemini",
+            "http://127.0.0.1:4000",
+        ])
+        .expect("proxy --upstream-gemini must parse");
+        match gem_cli.command {
+            Command::Proxy {
+                upstream_gemini,
+                action: None,
+                ..
+            } => {
+                assert_eq!(upstream_gemini.as_deref(), Some("http://127.0.0.1:4000"));
+            }
+            _ => panic!("expected Command::Proxy listener"),
+        }
+    }
+
+    #[test]
+    fn mcp_parses_local_only_flag_and_stdout_silencing_helpers() {
+        let cli = Cli::try_parse_from(["tt", "mcp", "--local-only"])
+            .expect("tt mcp --local-only must parse");
+        match cli.command {
+            Command::Mcp {
+                local_only,
+                action: None,
+                ..
+            } => assert!(local_only),
+            _ => panic!("expected Command::Mcp"),
+        }
+
+        assert!(proxy_report_emits_to_stdout([
+            "tt", "proxy", "report", "--format", "json"
+        ]));
+        assert!(!proxy_report_emits_to_stdout([
+            "tt", "proxy", "--mode", "bypass"
+        ]));
+        assert!(mcp_runs_over_stdio(["tt", "mcp", "--local-only"]));
+        assert!(!mcp_runs_over_stdio(["tt", "mcp", "--transport", "http"]));
+        assert!(!mcp_runs_over_stdio([
+            "tt", "mcp", "install", "--client", "cursor"
+        ]));
     }
 }

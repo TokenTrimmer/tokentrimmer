@@ -69,10 +69,11 @@ fn contains_cache_control(root: Node<'_>, source: &str, language: Language) -> b
                     return true;
                 }
             }
-            "shorthand_property_identifier" if language != Language::Python => {
-                if node.utf8_text(bytes).ok().map(str::trim) == Some("cache_control") {
-                    return true;
-                }
+            "shorthand_property_identifier"
+                if language != Language::Python
+                    && node.utf8_text(bytes).ok().map(str::trim) == Some("cache_control") =>
+            {
+                return true;
             }
             _ => {}
         }

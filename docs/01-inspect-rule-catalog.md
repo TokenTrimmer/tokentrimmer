@@ -861,19 +861,19 @@ Every rule has the following fields:
 
 ---
 
-## Shipped Tier-1 rule pack (`all_rules()` — 30 rules) & `--fix` autofixers (9 rules)
+## Shipped Tier-1 rule pack (`all_rules()` — 30 rules) & `--fix` autofixers (12 default + 1 opt-in)
 
-As of `inspect-v0.6.0`, `tt_inspect_rules_tier1::all_rules()` ships **30** deterministic Tier-1 rules and `tt-inspect --fix` (`SUPPORTED_AUTOFIX_RULES`) ships **9** AST-verified, syntax-error-rollback-protected deterministic autofixers:
+As of `inspect-v0.7.0`, `tt_inspect_rules_tier1::all_rules()` ships **30** deterministic Tier-1 rules and `tt-inspect --fix` (`SUPPORTED_AUTOFIX_RULES`) ships **12** default AST-verified, syntax-error-rollback-protected deterministic autofixers (plus opt-in `--default-max-tokens <N>` for `output-no-max-tokens`), along with `--format markdown|json|sarif|html|badge|svg` output formats and native `.pre-commit-hooks.yaml` (`tt-inspect init --pre-commit`) integration:
 
 | # | Rule ID | Severity | `--fix` Autofix |
 |---:|---|---|---|
 | 1 | `cache-anthropic-prompt-cache-missing` | high | Yes (wraps plain static `system` string literal) |
 | 2 | `cache-openai-prompt-cache-eligible` | medium | Manual |
-| 3 | `lib-anthropic-sdk-no-cache-control` | high | Manual |
+| 3 | `lib-anthropic-sdk-no-cache-control` | high | Yes (adds `cache_control` to unambiguous inline static `system` or inline `tools`) |
 | 4 | `model-flagship-for-classification` | medium | Manual |
 | 5 | `model-flagship-for-extraction` | medium | Manual |
-| 6 | `model-deprecated` | medium | Manual |
-| 7 | `output-no-max-tokens` | high | Manual |
+| 6 | `model-deprecated` | medium | Yes (migrates deprecated OpenAI/Anthropic/Google model literals to same-tier `pricing.toml` replacements, preserving quote style) |
+| 7 | `output-no-max-tokens` | high | Opt-in (`--default-max-tokens <N>` inserts `max_tokens` / `max_output_tokens` / `max_completion_tokens`) |
 | 8 | `prompt-no-output-constraint` | medium | Manual |
 | 9 | `prompt-bloated-system` | high | Manual |
 | 10 | `prompt-verbose-few-shot` | medium | Manual |
@@ -887,7 +887,7 @@ As of `inspect-v0.6.0`, `tt_inspect_rules_tier1::all_rules()` ships **30** deter
 | 18 | `output-n-greater-than-one` | medium | Yes (sets literal `n` / `candidate_count` to `1`) |
 | 19 | `model-reasoning-effort-default-high` | medium | Yes (sets explicit `"high"` / omitted `o1`/`o3`/`o4-mini` to `"medium"`) |
 | 20 | `prompt-dynamic-prefix-breaks-cache` | medium | Manual |
-| 21 | `prompt-volatile-in-system-prompt` | medium | Manual |
+| 21 | `prompt-volatile-in-system-prompt` | medium | Yes (splits unambiguous Anthropic multiline `system` with single leading/trailing volatile line into `[{static, cache_control}, {volatile}]`) |
 | 22 | `inline-data-offload-candidate` | medium | Manual |
 | 23 | `raw-document-to-vision-model` | medium | Manual |
 | 24 | `cache-anthropic-breakpoint-overflow` | high | Yes (keeps first 2 + last 2 breakpoints, trims middle) |

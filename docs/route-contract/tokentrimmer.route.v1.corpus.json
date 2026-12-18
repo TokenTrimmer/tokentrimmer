@@ -572,6 +572,56 @@
           ]
         }
       }
+    },
+    {
+      "id": "canonicalize_tools_modifier_only_is_preserved_in_both_projections_and_hash",
+      "gateway": {
+        "name": "canonicalize-tools-modifier",
+        "then": { "canonicalize_tools": true }
+      },
+      "control_plane": {
+        "name": "canonicalize-tools-modifier",
+        "priority": 100,
+        "enabled": true,
+        "conditions": {},
+        "target": { "canonicalize_tools": true }
+      },
+      "expected": {
+        "gateway": {
+          "outcome": "accepted",
+          "canonical": {
+            "schema_version": 1,
+            "name": "canonicalize-tools-modifier",
+            "priority": 100,
+            "enabled": true,
+            "conditions": {
+              "model_in": [],
+              "input_tokens_lt": null,
+              "input_tokens_gt": null,
+              "tag_equals": null
+            },
+            "target": { "canonicalize_tools": true },
+            "canonical_hash": "sha256:3426355d72866b27721bc6545df3512c71cec179b81ab272b654edfc5a881538"
+          }
+        },
+        "control_plane": {
+          "outcome": "accepted",
+          "canonical": {
+            "schema_version": 1,
+            "name": "canonicalize-tools-modifier",
+            "priority": 100,
+            "enabled": true,
+            "conditions": {
+              "model_in": [],
+              "input_tokens_lt": null,
+              "input_tokens_gt": null,
+              "tag_equals": null
+            },
+            "target": { "canonicalize_tools": true },
+            "canonical_hash": "sha256:3426355d72866b27721bc6545df3512c71cec179b81ab272b654edfc5a881538"
+          }
+        }
+      }
     }
   ]
 }

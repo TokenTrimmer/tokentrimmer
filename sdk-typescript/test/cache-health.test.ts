@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 import {
@@ -5,12 +6,24 @@ import {
   canonicalizeTools,
   classifyProviderCacheStatus,
   extractProviderCacheHealth,
+  extractProviderCacheHealthFromUsage,
   metaFromHeaders,
+  prepareAnthropicCache,
+  prepareOpenAICache,
   providerCacheHealthFromStream,
   warnOnCacheThrash,
+  wrapAnthropic,
+  wrapOpenAI,
   type CacheThrashWarning,
   type ProviderCacheHealth,
 } from '../src/index.js';
+import {
+  extractProviderCacheHealthFromUsage as standaloneExtractFromUsage,
+  prepareAnthropicCache as standalonePrepareAnthropicCache,
+  prepareOpenAICache as standalonePrepareOpenAICache,
+  wrapAnthropic as standaloneWrapAnthropic,
+  wrapOpenAI as standaloneWrapOpenAI,
+} from '../src/cache-health.js';
 
 const COMPLETION_BODY = {
   id: 'chatcmpl-cache-1',
@@ -762,5 +775,663 @@ describe('TokenTrimmer client cache-health integration', () => {
     ).toEqual(['a', 'b']);
     // Array order inside `required` is preserved.
     expect(sentBody.tools[1]!.function.parameters.required).toEqual(['b', 'a']);
+  });
+});
+
+function deepFreeze<T>(obj: T): T {
+  if (obj !== null && typeof obj === 'object') {
+    Object.freeze(obj);
+    for (const value of Object.values(obj as Record<string, unknown>)) {
+      deepFreeze(value);
+    }
+  }
+  return obj;
+}
+
+describe('standalone subpath exports', () => {
+  it('re-exports identical references from index and cache-health subpath', () => {
+    expect(prepareAnthropicCache).toBe(standalonePrepareAnthropicCache);
+    expect(prepareOpenAICache).toBe(standalonePrepareOpenAICache);
+    expect(extractProviderCacheHealthFromUsage).toBe(standaloneExtractFromUsage);
+    expect(wrapAnthropic).toBe(standaloneWrapAnthropic);
+    expect(wrapOpenAI).toBe(standaloneWrapOpenAI);
+  });
+});
+
+describe('prepareAnthropicCache', () => {
+  it('canonicalizes tools, lifts string system, places 5m/1h breakpoints, and never mutates deep-frozen input', () => {
+    const input = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 1024,
+      system: 'You are a deterministic assistant.',
+      tools: [
+        {
+          name: 'write_file',
+          description: 'Write',
+          input_schema: {
+            required: ['b', 'a'],
+            properties: { b: { type: 'string' }, a: { type: 'number' } },
+            type: 'object',
+          },
+        },
+        {
+          name: 'read_file',
+          description: 'Read',
+          input_schema: { properties: { path: { type: 'string' } }, type: 'object' },
+        },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+
+    const out5m = prepareAnthropicCache(input);
+    expect(out5m).not.toBe(input);
+    expect(out5m.tools.map((t) => t.name)).toEqual(['read_file', 'write_file']);
+    expect((out5m.tools[0] as Record<string, unknown>).cache_control).toBeUndefined();
+    expect((out5m.tools[1] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+    });
+    expect(Object.keys(out5m.tools[1]!.input_schema)).toEqual(['properties', 'required', 'type']);
+    expect(out5m.tools[1]!.input_schema.required).toEqual(['b', 'a']);
+    expect(out5m.system).toEqual([
+      {
+        type: 'text',
+        text: 'You are a deterministic assistant.',
+        cache_control: { type: 'ephemeral' },
+      },
+    ]);
+
+    const out1h = prepareAnthropicCache(input, { ttl: '1h' });
+    expect((out1h.tools[1] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+    expect(out1h.system).toEqual([
+      {
+        type: 'text',
+        text: 'You are a deterministic assistant.',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
+    ]);
+  });
+
+  it('preserves trailing cache_control on tools[last] across canonicalization', () => {
+    const input = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 512,
+      tools: [
+        { name: 'write_file', input_schema: { type: 'object' } },
+        {
+          name: 'read_file',
+          input_schema: { type: 'object' },
+          cache_control: { type: 'ephemeral', ttl: '1h' },
+        },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+
+    const out = prepareAnthropicCache(input);
+    expect(out.tools.map((t) => t.name)).toEqual(['read_file', 'write_file']);
+    expect((out.tools[0] as Record<string, unknown>).cache_control).toBeUndefined();
+    expect((out.tools[1] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+  });
+
+  it('places cache_control on system[last] block array without overwriting existing system cache_control or lifting empty string', () => {
+    const arrInput = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      system: [
+        { type: 'text', text: 'Part 1' },
+        { type: 'text', text: 'Part 2' },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    const outArr = prepareAnthropicCache(arrInput);
+    expect((outArr.system[0] as Record<string, unknown>).cache_control).toBeUndefined();
+    expect((outArr.system[1] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+    });
+
+    const existingSys = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      system: [
+        { type: 'text', text: 'Part 1', cache_control: { type: 'ephemeral', ttl: '1h' } },
+        { type: 'text', text: 'Part 2' },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    const outExisting = prepareAnthropicCache(existingSys);
+    expect((outExisting.system[0] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+    expect((outExisting.system[1] as Record<string, unknown>).cache_control).toBeUndefined();
+
+    const emptySys = prepareAnthropicCache({ model: 'claude-sonnet-4-6', system: '', messages: [] });
+    expect(emptySys.system).toBe('');
+  });
+
+  it('enforces Anthropic <= 4 breakpoint cap keeping first 2 and last 2 in tools -> system -> messages order', () => {
+    const input = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      tools: [{ name: 't1', input_schema: { type: 'object' } }],
+      system: 'Static instructions',
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'm0', cache_control: { type: 'ephemeral' } }],
+        },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'm1', cache_control: { type: 'ephemeral' } }],
+        },
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'm2', cache_control: { type: 'ephemeral' } }],
+        },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'm3', cache_control: { type: 'ephemeral' } }],
+        },
+      ],
+    });
+
+    // Total breakpoints before cap = 6: [tools[0], system[0], m0, m1, m2, m3]
+    // Kept = first 2 (tools[0], system[0]) and last 2 (m2, m3). m0 and m1 stripped.
+    const out = prepareAnthropicCache(input);
+    expect((out.tools[0] as Record<string, unknown>).cache_control).toEqual({ type: 'ephemeral' });
+    expect(((out.system as unknown as Array<Record<string, unknown>>)[0]!).cache_control).toEqual({
+      type: 'ephemeral',
+    });
+    expect((out.messages[0]!.content[0] as Record<string, unknown>).cache_control).toBeUndefined();
+    expect((out.messages[1]!.content[0] as Record<string, unknown>).cache_control).toBeUndefined();
+    expect((out.messages[2]!.content[0] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+    });
+    expect((out.messages[3]!.content[0] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+    });
+  });
+
+  it('enforces monotonic 1h -> 5m TTL ordering by promoting earlier 5m/default breakpoints', () => {
+    const input = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      tools: [{ name: 't1', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral' } }],
+      system: [{ type: 'text', text: 'sys', cache_control: { type: 'ephemeral', ttl: '5m' } }],
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'u1', cache_control: { type: 'ephemeral', ttl: '1h' } }],
+        },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'a1', cache_control: { type: 'ephemeral' } }],
+        },
+      ],
+    });
+
+    const out = prepareAnthropicCache(input);
+    expect((out.tools[0] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+    expect((out.system[0] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+    expect((out.messages[0]!.content[0] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+    // Trailing 5m/default breakpoint AFTER 1h remains valid and untouched.
+    expect((out.messages[1]!.content[0] as Record<string, unknown>).cache_control).toEqual({
+      type: 'ephemeral',
+    });
+  });
+
+  it('invokes onVolatileWarning for ISO dates, UUIDs, current_time, request_id, and session_id', () => {
+    const received: string[][] = [];
+    prepareAnthropicCache(
+      {
+        model: 'claude-sonnet-4-6',
+        system:
+          'Today is 2026-12-18T10:00:00Z. trace=550e8400-e29b-41d4-a716-446655440000 ' +
+          'current_time request_id session_id',
+        messages: [],
+      },
+      { onVolatileWarning: (markers) => received.push(markers) },
+    );
+    expect(received).toEqual([['iso_date', 'uuid', 'current_time', 'request_id', 'session_id']]);
+
+    const cleanReceived: string[][] = [];
+    prepareAnthropicCache(
+      {
+        model: 'claude-sonnet-4-6',
+        system: [{ type: 'text', text: 'You are a static deterministic assistant.' }],
+        messages: [],
+      },
+      { onVolatileWarning: (markers) => cleanReceived.push(markers) },
+    );
+    expect(cleanReceived).toEqual([]);
+  });
+
+  it('respects canonicalizeTools: false', () => {
+    const input = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      tools: [
+        { name: 'zeta', input_schema: { type: 'object' } },
+        { name: 'alpha', input_schema: { type: 'object' } },
+      ],
+      messages: [],
+    });
+    const out = prepareAnthropicCache(input, { canonicalizeTools: false });
+    expect(out.tools.map((t) => t.name)).toEqual(['zeta', 'alpha']);
+    expect((out.tools[1] as Record<string, unknown>).cache_control).toEqual({ type: 'ephemeral' });
+  });
+});
+
+describe('prepareOpenAICache', () => {
+  it('derives deterministic prompt_cache_key matching Python SHA-256 parity and canonicalizes tools without mutation', () => {
+    const turn1 = deepFreeze({
+      model: 'gpt-4o',
+      messages: [
+        { role: 'system', content: 'You are a helpful coding assistant.' },
+        { role: 'user', content: 'Turn 1' },
+      ],
+      tools: [
+        { type: 'function', function: { name: 'zebra', parameters: { b: 2, a: 1 } } },
+        { type: 'function', function: { name: 'alpha', parameters: { type: 'object' } } },
+      ],
+    });
+    const turn2 = deepFreeze({
+      model: 'gpt-4o',
+      messages: [
+        { role: 'system', content: 'You are a helpful coding assistant.' },
+        { role: 'user', content: 'Turn 1' },
+        { role: 'assistant', content: 'Sure!' },
+        { role: 'user', content: 'Turn 2 with completely different user content' },
+      ],
+      // Reordered tools + reordered schema keys should hash identically.
+      tools: [
+        { type: 'function', function: { name: 'alpha', parameters: { type: 'object' } } },
+        { type: 'function', function: { name: 'zebra', parameters: { a: 1, b: 2 } } },
+      ],
+    });
+
+    const out1 = prepareOpenAICache(turn1, { namespace: 'Code Review', retention: '24h' });
+    const out2 = prepareOpenAICache(turn2, { namespace: 'Code Review', retention: '24h' });
+
+    // Cross-language SHA-256 parity vector matching sdk-python `prepare_openai_cache`.
+    expect((out1 as Record<string, unknown>).prompt_cache_key).toBe('tt-cache-code-review-d1e939dd5879');
+    expect((out2 as Record<string, unknown>).prompt_cache_key).toBe('tt-cache-code-review-d1e939dd5879');
+    expect((out1 as Record<string, unknown>).prompt_cache_retention).toBe('24h');
+    expect(out1.tools.map((t) => t.function.name)).toEqual(['alpha', 'zebra']);
+
+    // Verify pure-TS SHA-256 matches Node crypto directly.
+    const expectedPayload = JSON.stringify({
+      instructions: '',
+      model: 'gpt-4o',
+      namespace: 'Code Review',
+      system: [{ content: 'You are a helpful coding assistant.', role: 'system' }],
+      tools: canonicalizeTools(turn1.tools),
+    });
+    const nodeDigest12 = createHash('sha256').update(expectedPayload, 'utf8').digest('hex').slice(0, 12);
+    expect((out1 as Record<string, unknown>).prompt_cache_key).toBe(`tt-cache-code-review-${nodeDigest12}`);
+  });
+
+  it('preserves caller-supplied prompt_cache_key and prompt_cache_retention, but replaces blank key', () => {
+    const explicit = prepareOpenAICache(
+      {
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: 'hi' }],
+        prompt_cache_key: 'caller-custom-key',
+        prompt_cache_retention: 'in_memory',
+      },
+      { namespace: 'ignored', retention: '24h' },
+    );
+    expect(explicit.prompt_cache_key).toBe('caller-custom-key');
+    expect(explicit.prompt_cache_retention).toBe('in_memory');
+
+    const blank = prepareOpenAICache({
+      model: 'gpt-5.4',
+      instructions: 'Be concise.',
+      input: [{ role: 'user', content: 'hi' }],
+      prompt_cache_key: '   ',
+    });
+    expect(blank.prompt_cache_key).toMatch(/^tt-cache-gpt-5-4-[0-9a-f]{12}$/);
+  });
+
+  it('produces different prompt_cache_key when system prompt or namespace changes', () => {
+    const a = prepareOpenAICache({
+      model: 'gpt-4o',
+      messages: [{ role: 'developer', content: 'Prompt A' }],
+    });
+    const b = prepareOpenAICache({
+      model: 'gpt-4o',
+      messages: [{ role: 'developer', content: 'Prompt B' }],
+    });
+    const c = prepareOpenAICache(
+      { model: 'gpt-4o', messages: [{ role: 'developer', content: 'Prompt A' }] },
+      { namespace: 'other-ns' },
+    );
+    expect((a as Record<string, unknown>).prompt_cache_key).not.toBe(
+      (b as Record<string, unknown>).prompt_cache_key,
+    );
+    expect((a as Record<string, unknown>).prompt_cache_key).not.toBe(
+      (c as Record<string, unknown>).prompt_cache_key,
+    );
+  });
+});
+
+describe('extractProviderCacheHealthFromUsage', () => {
+  it('parses native Anthropic usage including thrash, hit-and-write, write, hit, and cache_creation breakdown', () => {
+    const thrash = extractProviderCacheHealthFromUsage({
+      input_tokens: 150,
+      cache_read_input_tokens: 1000,
+      cache_creation_input_tokens: 9000,
+      output_tokens: 40,
+    });
+    expect(thrash).toEqual({
+      readTokens: 1000,
+      writeTokens: 9000,
+      status: 'thrash',
+      savedUsd: null,
+      hitRatio: 0.1,
+      isThrashing: true,
+    });
+
+    const warnings: CacheThrashWarning[] = [];
+    const emitted = warnOnCacheThrash(thrash, { onWarning: (w) => warnings.push(w) });
+    expect(emitted).not.toBeNull();
+    expect(warnings).toHaveLength(1);
+
+    const breakdown = extractProviderCacheHealthFromUsage({
+      input_tokens: 100,
+      cache_read_input_tokens: 8000,
+      cache_creation: {
+        ephemeral_5m_input_tokens: 1000,
+        ephemeral_1h_input_tokens: 1000,
+      },
+    });
+    expect(breakdown).toEqual({
+      readTokens: 8000,
+      writeTokens: 2000,
+      status: 'hit-and-write',
+      savedUsd: null,
+      hitRatio: 0.8,
+      isThrashing: false,
+    });
+  });
+
+  it('parses native OpenAI Chat Completions and Responses API usage', () => {
+    const chat = extractProviderCacheHealthFromUsage({
+      prompt_tokens: 10000,
+      completion_tokens: 120,
+      prompt_tokens_details: { cached_tokens: 7500 },
+    });
+    expect(chat).toEqual({
+      readTokens: 7500,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: null,
+      hitRatio: 0.75,
+      isThrashing: false,
+    });
+
+    const responses = extractProviderCacheHealthFromUsage({
+      input_tokens: 8000,
+      output_tokens: 200,
+      input_tokens_details: { cached_tokens: 6000 },
+    });
+    expect(responses).toEqual({
+      readTokens: 6000,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: null,
+      hitRatio: 0.75,
+      isThrashing: false,
+    });
+
+    const zeroCached = extractProviderCacheHealthFromUsage({
+      input_tokens: 8000,
+      input_tokens_details: { cached_tokens: 0 },
+    });
+    expect(zeroCached).toEqual({
+      readTokens: 0,
+      writeTokens: 0,
+      status: null,
+      savedUsd: null,
+      hitRatio: 0,
+      isThrashing: false,
+    });
+  });
+
+  it('handles missing, null, or non-cache usage cleanly', () => {
+    const empty: ProviderCacheHealth = {
+      readTokens: null,
+      writeTokens: null,
+      status: null,
+      savedUsd: null,
+      hitRatio: null,
+      isThrashing: false,
+    };
+    expect(extractProviderCacheHealthFromUsage(null)).toEqual(empty);
+    expect(extractProviderCacheHealthFromUsage(undefined)).toEqual(empty);
+    expect(extractProviderCacheHealthFromUsage({ input_tokens: 500, output_tokens: 50 })).toEqual(
+      empty,
+    );
+  });
+});
+
+describe('wrapAnthropic', () => {
+  it('prepares outbound params, inspects native usage, warns on thrash, no-ops on streams, and preserves other client members', async () => {
+    const seenParams: Array<Record<string, unknown>> = [];
+    const seenOpts: unknown[] = [];
+    const fakeAnthropic = {
+      apiKey: 'sk-ant-fake',
+      models: {
+        list: async () => ['claude-sonnet-4-6'],
+      },
+      messages: {
+        countTokens: async () => ({ input_tokens: 42 }),
+        create: async (params: Record<string, unknown>, reqOpts?: unknown) => {
+          seenParams.push(params);
+          seenOpts.push(reqOpts);
+          if (params.stream) {
+            return {
+              async *[Symbol.asyncIterator]() {
+                yield { type: 'message_start' };
+              },
+            };
+          }
+          return {
+            id: 'msg_1',
+            usage: {
+              input_tokens: 100,
+              cache_read_input_tokens: 500,
+              cache_creation_input_tokens: 8000,
+              output_tokens: 20,
+            },
+          };
+        },
+      },
+    };
+
+    const healthEvents: ProviderCacheHealth[] = [];
+    const warnings: CacheThrashWarning[] = [];
+    const volatileWarnings: string[][] = [];
+
+    const wrapped = wrapAnthropic(fakeAnthropic, {
+      ttl: '1h',
+      onVolatileWarning: (m) => volatileWarnings.push(m),
+      onCacheHealth: (h) => healthEvents.push(h),
+      warnOnCacheThrash: { context: 'direct-claude', onWarning: (w) => warnings.push(w) },
+    });
+
+    const callerInput = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 256,
+      system: 'Date: 2026-12-18',
+      tools: [
+        { name: 'z_tool', input_schema: { type: 'object' } },
+        { name: 'a_tool', input_schema: { type: 'object' } },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+
+    const res = await wrapped.messages.create(callerInput, { timeout: 5000 });
+    expect((res as { id: string }).id).toBe('msg_1');
+    expect(seenOpts[0]).toEqual({ timeout: 5000 });
+    expect((seenParams[0]!.tools as Array<{ name: string }>).map((t) => t.name)).toEqual([
+      'a_tool',
+      'z_tool',
+    ]);
+    expect((seenParams[0]!.tools as Array<Record<string, unknown>>)[1]!.cache_control).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+    expect(volatileWarnings).toEqual([['iso_date']]);
+    expect(healthEvents).toHaveLength(1);
+    expect(healthEvents[0]!.status).toBe('thrash');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]!.message).toContain('[TokenTrimmer:direct-claude]');
+
+    // Streaming response lacking .usage safely no-ops without consuming stream.
+    const stream = await wrapped.messages.create({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+    });
+    expect(healthEvents).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
+    const chunks: unknown[] = [];
+    for await (const c of stream as AsyncIterable<unknown>) chunks.push(c);
+    expect(chunks).toEqual([{ type: 'message_start' }]);
+
+    // Unrelated properties and methods are transparently preserved.
+    expect(wrapped.apiKey).toBe('sk-ant-fake');
+    expect(await wrapped.models.list()).toEqual(['claude-sonnet-4-6']);
+    expect(await wrapped.messages.countTokens()).toEqual({ input_tokens: 42 });
+    expect(wrapped.messages).toBe(wrapped.messages);
+  });
+});
+
+describe('wrapOpenAI', () => {
+  it('intercepts both chat.completions.create and responses.create, preserves withResponse and other members', async () => {
+    const seenChat: Array<Record<string, unknown>> = [];
+    const seenResponses: Array<Record<string, unknown>> = [];
+
+    const fakeOpenAI = {
+      baseURL: 'https://api.openai.com/v1',
+      embeddings: {
+        create: async () => ({ data: [{ embedding: [0.1] }] }),
+      },
+      chat: {
+        completions: {
+          create: (params: Record<string, unknown>) => {
+            seenChat.push(params);
+            const data = {
+              id: 'chatcmpl-1',
+              usage: {
+                prompt_tokens: 10000,
+                completion_tokens: 50,
+                prompt_tokens_details: { cached_tokens: 8000 },
+              },
+            };
+            const p = Promise.resolve(data);
+            return Object.assign(p, {
+              withResponse: async () => ({ data, response: new Response('{}') }),
+              asResponse: async () => new Response('{}'),
+            });
+          },
+        },
+      },
+      responses: {
+        create: async (params: Record<string, unknown>) => {
+          seenResponses.push(params);
+          if (params.stream) {
+            return {
+              async *[Symbol.asyncIterator]() {
+                yield { type: 'response.output_text.delta' };
+              },
+            };
+          }
+          return {
+            id: 'resp_1',
+            usage: {
+              input_tokens: 8000,
+              output_tokens: 100,
+              input_tokens_details: { cached_tokens: 6000 },
+            },
+          };
+        },
+      },
+    };
+
+    const healthEvents: ProviderCacheHealth[] = [];
+    const wrapped = wrapOpenAI(fakeOpenAI, {
+      namespace: 'agent-prod',
+      retention: '24h',
+      onCacheHealth: (h) => healthEvents.push(h),
+    });
+
+    // 1. chat.completions.create via withResponse()
+    const { data: chatData } = await wrapped.chat.completions
+      .create(
+        deepFreeze({
+          model: 'gpt-4o',
+          messages: [
+            { role: 'system', content: 'Static system' },
+            { role: 'user', content: 'hi' },
+          ],
+          tools: [
+            { type: 'function', function: { name: 'b_tool', parameters: { type: 'object' } } },
+            { type: 'function', function: { name: 'a_tool', parameters: { type: 'object' } } },
+          ],
+        }),
+      )
+      .withResponse();
+    expect(chatData.id).toBe('chatcmpl-1');
+    expect(seenChat[0]!.prompt_cache_key).toMatch(/^tt-cache-agent-prod-[0-9a-f]{12}$/);
+    expect(seenChat[0]!.prompt_cache_retention).toBe('24h');
+    expect(
+      (seenChat[0]!.tools as Array<{ function: { name: string } }>).map((t) => t.function.name),
+    ).toEqual(['a_tool', 'b_tool']);
+    expect(healthEvents).toHaveLength(1);
+    expect(healthEvents[0]!.readTokens).toBe(8000);
+    expect(healthEvents[0]!.hitRatio).toBeCloseTo(0.8, 10);
+
+    // 2. responses.create
+    const respData = await wrapped.responses.create({
+      model: 'gpt-5.4',
+      instructions: 'Static instructions',
+      input: 'hello',
+    });
+    expect((respData as { id: string }).id).toBe('resp_1');
+    expect(seenResponses[0]!.prompt_cache_key).toMatch(/^tt-cache-agent-prod-[0-9a-f]{12}$/);
+    expect(seenResponses[0]!.prompt_cache_retention).toBe('24h');
+    expect(healthEvents).toHaveLength(2);
+    expect(healthEvents[1]!.readTokens).toBe(6000);
+    expect(healthEvents[1]!.hitRatio).toBeCloseTo(0.75, 10);
+
+    // 3. streaming responses.create safely no-ops
+    const stream = await wrapped.responses.create({
+      model: 'gpt-5.4',
+      input: 'hello',
+      stream: true,
+    });
+    expect(healthEvents).toHaveLength(2);
+    const items: unknown[] = [];
+    for await (const item of stream as AsyncIterable<unknown>) items.push(item);
+    expect(items).toEqual([{ type: 'response.output_text.delta' }]);
+
+    // 4. transparent passthrough of unrelated properties/methods
+    expect(wrapped.baseURL).toBe('https://api.openai.com/v1');
+    expect(await wrapped.embeddings.create()).toEqual({ data: [{ embedding: [0.1] }] });
+    expect(wrapped.chat).toBe(wrapped.chat);
+    expect(wrapped.chat.completions).toBe(wrapped.chat.completions);
+    expect(wrapped.responses).toBe(wrapped.responses);
   });
 });

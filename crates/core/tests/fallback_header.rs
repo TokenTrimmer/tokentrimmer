@@ -380,6 +380,7 @@ async fn fallback_header_overrides_route_chain() {
                 doc_compaction: false,
                 document_lane: false,
                 content_compress: false,
+                canonicalize_tools: false,
                 redact: false,
                 traffic_pct: None,
                 shadow_model: None,

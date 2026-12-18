@@ -313,6 +313,7 @@ pub fn validate_route_has_effect(then: &RouteAction) -> Result<(), ValidationErr
         || then.doc_compaction
         || then.document_lane
         || then.content_compress
+        || then.canonicalize_tools
         || then.redact
         || then.format_switch.is_some()
         || then.diff
@@ -351,6 +352,7 @@ mod tests {
             doc_compaction: false,
             document_lane: false,
             content_compress: false,
+            canonicalize_tools: false,
             redact: false,
             format_switch: None,
             diff: false,

@@ -43,6 +43,13 @@ impl Resource for PlanHistoryResource {
 
 impl PlanHistoryResource {
     pub async fn fetch(&self, last: u32) -> Result<Value, McpError> {
+        if self.api_key.trim().is_empty() {
+            return Err(McpError::Unauthorized(
+                "plan_history requires TT_API_KEY (hosted gateway) — run `tt login` or set \
+                 TT_API_KEY to enable hosted gateway resources."
+                    .into(),
+            ));
+        }
         let n = last.clamp(1, MAX_LAST);
         let url = format!("{}/v1/admin/plans?last={n}", self.base_url);
         let resp = self
@@ -161,5 +168,17 @@ mod tests {
         let r = make_resource(server.base_url());
         let err = r.read().await.unwrap_err();
         assert!(matches!(err, McpError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn read_returns_actionable_error_without_api_key() {
+        let r = PlanHistoryResource {
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: String::new(),
+            http: reqwest::Client::new(),
+        };
+        let err = r.read().await.expect_err("empty api_key must fail");
+        assert!(matches!(err, McpError::Unauthorized(_)), "err = {err:?}");
+        assert!(err.to_string().contains("TT_API_KEY"));
     }
 }

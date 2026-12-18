@@ -40,25 +40,25 @@ pub struct InspectPromptCacheTool;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub(crate) struct Input {
     #[serde(default)]
-    payload: Option<Value>,
+    pub(crate) payload: Option<Value>,
     #[serde(default)]
-    provider: Option<String>,
+    pub(crate) provider: Option<String>,
     #[serde(default)]
-    model: Option<String>,
+    pub(crate) model: Option<String>,
     #[serde(default)]
-    system: Option<String>,
+    pub(crate) system: Option<String>,
     #[serde(default)]
-    tools: Option<Value>,
+    pub(crate) tools: Option<Value>,
     #[serde(default)]
-    user_message: Option<String>,
+    pub(crate) user_message: Option<String>,
     #[serde(default)]
-    turns: Option<u32>,
+    pub(crate) turns: Option<u32>,
     #[serde(default)]
-    has_cache_control: Option<bool>,
+    pub(crate) has_cache_control: Option<bool>,
     #[serde(default)]
-    avg_turn_gap_minutes: Option<f64>,
+    pub(crate) avg_turn_gap_minutes: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -177,7 +177,7 @@ fn tools_provider_signals(tools_val: &Value) -> (bool, bool) {
     (looks_anthropic, looks_openai)
 }
 
-fn extract_text_from_slice(items: &[Value]) -> String {
+pub(crate) fn extract_text_from_slice(items: &[Value]) -> String {
     items
         .iter()
         .filter_map(|item| {
@@ -196,7 +196,7 @@ fn extract_text_from_slice(items: &[Value]) -> String {
         .join("\n")
 }
 
-fn extract_text_from_value(val: &Value) -> String {
+pub(crate) fn extract_text_from_value(val: &Value) -> String {
     match val {
         Value::String(s) => s.clone(),
         Value::Array(items) => extract_text_from_slice(items),
@@ -227,7 +227,7 @@ fn extract_cached_system_text(sys_val: &Value) -> String {
     }
 }
 
-fn count_cache_control_markers(val: &Value) -> usize {
+pub(crate) fn count_cache_control_markers(val: &Value) -> usize {
     match val {
         Value::Object(map) => {
             let here = usize::from(map.get("cache_control").is_some_and(|v| !v.is_null()));
@@ -485,7 +485,7 @@ impl<'de> Visitor<'de> for RootToolsKeyOrderVisitor<'_> {
     }
 }
 
-fn raw_payload_tools_has_unsorted_keys(raw_payload_json: &str) -> bool {
+pub(crate) fn raw_payload_tools_has_unsorted_keys(raw_payload_json: &str) -> bool {
     let mut unsorted = false;
     let mut de = serde_json::Deserializer::from_str(raw_payload_json);
     let _ = de.deserialize_map(RootToolsKeyOrderVisitor(&mut unsorted));
@@ -566,7 +566,7 @@ fn contains_uuid(s: &str) -> bool {
     false
 }
 
-fn detect_volatile_markers(text: &str) -> Vec<&'static str> {
+pub(crate) fn detect_volatile_markers(text: &str) -> Vec<&'static str> {
     let mut hits = Vec::new();
     if contains_iso_date_202x(text) {
         hits.push("ISO date/timestamp (202x-xx-xx)");
@@ -592,7 +592,7 @@ fn detect_volatile_markers(text: &str) -> Vec<&'static str> {
 // Pricing catalog lookup, thresholds, and multi-turn cost math
 // ---------------------------------------------------------------------------
 
-fn count_tokens(provider: &str, model: &str, text: &str) -> u32 {
+pub(crate) fn count_tokens(provider: &str, model: &str, text: &str) -> u32 {
     if text.trim().is_empty() {
         0
     } else {
@@ -889,7 +889,7 @@ fn build_cost_projection(
     }
 }
 
-fn inspect_input(inp: Input) -> Result<InspectPromptCacheOutput, McpError> {
+pub(crate) fn inspect_input(inp: Input) -> Result<InspectPromptCacheOutput, McpError> {
     let has_any_content = inp.payload.is_some()
         || inp.tools.is_some()
         || inp.system.as_deref().is_some_and(|s| !s.trim().is_empty())

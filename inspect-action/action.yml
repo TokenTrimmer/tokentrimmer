@@ -50,20 +50,20 @@ inputs:
       build the Inspect CLI when `release-tag` is not set. Mutable branch and
       tag names are deliberately rejected.
     required: false
-    # Keep this source pin in step with the action release. It is mirrored in
-    # source-build-contract.json and the shipped examples; CI rejects drift.
-    # A full commit SHA is immutable even if a branch or lightweight tag is
-    # later force-pushed.
-    default: e059806a162999ccfffb4ccbd838c904572b5583
+    # Keep this source pin in step with the action release (inspect-v0.7.0). It
+    # is mirrored in source-build-contract.json and the shipped examples; CI
+    # rejects drift. A full commit SHA is immutable even if a branch or
+    # lightweight tag is later force-pushed.
+    default: dcc9b8b42cf610f0c7cf64a33de6f127ff3d4846
   cli-package:
     description: >-
       Cargo package built in source-build mode (`tt-inspect-cli` for the fast,
       lightweight post-split Inspect binary, or `tt-cli` for legacy pins).
     required: false
-    default: tt-cli
+    default: tt-inspect-cli
   release-tag:
     description: >-
-      Optional GitHub Release tag (e.g. `inspect-v0.1.0`) serving prebuilt
+      Optional GitHub Release tag (e.g. `inspect-v0.7.0`) serving prebuilt
       `tt-inspect` binaries for ~2s CI installs. Requires `release-sha256` to
       fail closed on archive verification.
     required: false
@@ -99,6 +99,15 @@ inputs:
       summary to both the sticky PR comment and job step summary. Never fails
       the cost-diff gate, and skips gracefully if an older pinned CLI does not
       support `--format markdown`.
+    required: false
+    default: 'true'
+  include-fix-preview:
+    description: >-
+      When `true`, include a collapsible `--fix-dry-run` unified diff preview in
+      the sticky PR comment (and job step summary) when autofixable findings are
+      detected. Bounded to 150 diff lines so PR comments stay crisp; never fails
+      the cost-diff gate, and skips gracefully if an older pinned CLI does not
+      support `--fix-dry-run`.
     required: false
     default: 'true'
 
@@ -217,6 +226,7 @@ runs:
         FAIL_ON_INCREASE: ${{ inputs.fail-on-cost-increase }}
         BUDGET_FILE: ${{ inputs.budget-file }}
         INCLUDE_FINDINGS: ${{ inputs.include-findings }}
+        INCLUDE_FIX_PREVIEW: ${{ inputs.include-fix-preview }}
       run: |
         set -euo pipefail
 
@@ -265,6 +275,7 @@ runs:
 
         # Optional static-analysis findings summary (never gates the cost-diff check,
         # and degrades gracefully if an older pinned CLI lacks `--format markdown`).
+        findings_count=""
         if [ "$INCLUDE_FINDINGS" = "true" ]; then
           findings_md="$(mktemp -t tt-findings.XXXXXX.md)"
           findings_err="$(mktemp -t tt-findings-err.XXXXXX.log)"
@@ -297,6 +308,39 @@ runs:
             } >> "$report"
           fi
           rm -f "$findings_md" "$findings_err"
+        fi
+
+        # Optional collapsible `--fix-dry-run` unified diff preview (never gates
+        # the cost-diff check, bounded to 150 diff lines so PR comments stay crisp,
+        # and skips gracefully if an older pinned CLI lacks `--fix-dry-run`).
+        if [ "$INCLUDE_FIX_PREVIEW" = "true" ] && [ "$findings_count" != "0" ]; then
+          fix_diff="$(mktemp -t tt-fix-preview.XXXXXX.diff)"
+          fix_err="$(mktemp -t tt-fix-preview-err.XXXXXX.log)"
+          set +e
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color > "$fix_diff" 2> "$fix_err"
+          fix_rc=$?
+          set -e
+          if grep -qiE "unexpected argument|unrecognized" "$fix_err"; then
+            echo "::notice::Skipping auto-fix preview: installed CLI exited $fix_rc without --fix-dry-run support."
+          elif [ -s "$fix_diff" ] && grep -q '^--- a/' "$fix_diff" && grep -q '^+++ b/' "$fix_diff"; then
+            total_diff_lines="$(wc -l < "$fix_diff" | tr -d ' ')"
+            max_diff_lines=150
+            {
+              echo ""
+              echo "<details>"
+              echo "<summary>Auto-fix preview — run <code>tt-inspect . --fix</code></summary>"
+              echo ""
+              echo '```diff'
+              head -n "$max_diff_lines" "$fix_diff"
+              if [ "$total_diff_lines" -gt "$max_diff_lines" ]; then
+                echo "... (truncated $((total_diff_lines - max_diff_lines)) more diff line(s); run \`tt-inspect . --fix-dry-run\` locally for full preview)"
+              fi
+              echo '```'
+              echo ""
+              echo "</details>"
+            } >> "$report"
+          fi
+          rm -f "$fix_diff" "$fix_err"
         fi
 
         # Mirror the report into the job step summary.

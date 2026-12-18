@@ -5823,3 +5823,199 @@ mod l2_insert_embed_reuse_tests {
         assert!(hit.is_some(), "fallback embedding should be stored");
     }
 }
+
+#[cfg(test)]
+mod route_canonicalize_tools_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tt_routing::{
+        CachingRoutingStore, InMemoryRoutingStore, Route, RouteAction, RouteConditions,
+    };
+    use tt_shared::{
+        context::{ProviderCredentials, SecretString},
+        messages::{Message, MessageContent, Tool, ToolFunction},
+        pricing::{Capability, ModelInfo},
+        ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, EmbeddingsRequest,
+        EmbeddingsResponse, ModelPricing, Provider, ProviderError, RequestContext,
+    };
+
+    struct DummyToolsProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for DummyToolsProvider {
+        fn id(&self) -> &'static str {
+            "anthropic"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![ModelInfo {
+                id: "claude-sonnet-4-6".into(),
+                provider: "anthropic".into(),
+                capabilities: vec![Capability::Text, Capability::Tools],
+                max_input_tokens: 200_000,
+                max_output_tokens: 8192,
+            }]
+        }
+        fn pricing(&self, _model: &str) -> Option<ModelPricing> {
+            None
+        }
+        async fn chat_completion(
+            &self,
+            _req: ChatCompletionRequest,
+            _ctx: &RequestContext,
+        ) -> Result<ChatCompletionResponse, ProviderError> {
+            Err(ProviderError::Unsupported("unused".into()))
+        }
+        async fn chat_completion_stream(
+            &self,
+            _req: ChatCompletionRequest,
+            _ctx: &RequestContext,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<ChatCompletionChunk, ProviderError>>,
+            ProviderError,
+        > {
+            Err(ProviderError::Unsupported("unused".into()))
+        }
+        async fn embeddings(
+            &self,
+            _req: EmbeddingsRequest,
+            _ctx: &RequestContext,
+        ) -> Result<EmbeddingsResponse, ProviderError> {
+            Err(ProviderError::Unsupported("unused".into()))
+        }
+    }
+
+    fn sample_req_with_unsorted_tools() -> ChatCompletionRequest {
+        let mut req = ChatCompletionRequest {
+            model: "claude-sonnet-4-6".into(),
+            messages: vec![Message::User {
+                content: MessageContent::Text("hi".into()),
+                name: None,
+            }],
+            tools: vec![
+                Tool {
+                    r#type: "function".into(),
+                    function: ToolFunction {
+                        name: "zeta_tool".into(),
+                        description: Some("Z".into()),
+                        parameters: serde_json::json!({
+                            "type": "object",
+                            "properties": { "z": { "type": "string" }, "a": { "type": "number" } }
+                        }),
+                    },
+                },
+                Tool {
+                    r#type: "function".into(),
+                    function: ToolFunction {
+                        name: "alpha_tool".into(),
+                        description: Some("A".into()),
+                        parameters: serde_json::json!({
+                            "properties": { "path": { "type": "string" } },
+                            "type": "object"
+                        }),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        req.tt_extras.insert(
+            "anthropic_cache_control".into(),
+            serde_json::json!({
+                "tools": {
+                    "1": { "type": "ephemeral", "ttl": "1h" }
+                }
+            }),
+        );
+        req
+    }
+
+    async fn run_prepare_with_route_flag(canonicalize_tools: bool) -> ChatCompletionRequest {
+        let provider: Arc<dyn Provider> = Arc::new(DummyToolsProvider);
+        let mut registry = crate::ProviderRegistry::new();
+        registry.register(Arc::clone(&provider));
+
+        let org_id = Uuid::now_v7();
+        let store = Arc::new(InMemoryRoutingStore::new());
+        store.set_routes(
+            org_id,
+            vec![Route {
+                id: Uuid::now_v7(),
+                name: "canon-route".into(),
+                priority: 100,
+                enabled: true,
+                paused: false,
+                when: RouteConditions {
+                    model_in: vec!["claude-sonnet-4-6".into()],
+                    ..Default::default()
+                },
+                then: RouteAction {
+                    target_model: Some("claude-sonnet-4-6".into()),
+                    canonicalize_tools,
+                    ..Default::default()
+                },
+            }],
+        );
+        let state = crate::AppState::new(registry)
+            .with_routing_store(Arc::new(CachingRoutingStore::new(store)));
+
+        let mut ctx = RequestContext {
+            budget_dispatch: tt_shared::context::BudgetDispatchState::default(),
+            trace_id: Uuid::now_v7(),
+            org_id,
+            api_key_id: Uuid::now_v7(),
+            credentials: ProviderCredentials {
+                api_key: SecretString::new("sk-ant-test"),
+                base_url: None,
+                extra_headers: vec![],
+            },
+            tag: None,
+            deadline: None,
+            run_id: None,
+            node_id: None,
+        };
+        let mut req = sample_req_with_unsorted_tools();
+        let headers = HeaderMap::new();
+
+        let prepared = preparation::prepare(
+            &state,
+            &mut ctx,
+            &mut req,
+            &headers,
+            provider,
+            None,
+            None,
+            None,
+            "idem-1".into(),
+            "sk-ant-test".into(),
+            org_id,
+            "anthropic".into(),
+            false,
+            None,
+            false,
+            None,
+            Instant::now(),
+            false,
+            false,
+        )
+        .await
+        .expect("prepare must succeed");
+        prepared.req
+    }
+
+    #[tokio::test]
+    async fn route_canonicalize_tools_true_sorts_tools_and_preserves_trailing_breakpoint() {
+        let prepared = run_prepare_with_route_flag(true).await;
+        assert_eq!(prepared.tools[0].function.name, "alpha_tool");
+        assert_eq!(prepared.tools[1].function.name, "zeta_tool");
+        // Trailing breakpoint marker remains anchored on index 1 (last slot).
+        let tools_cc = &prepared.tt_extras["anthropic_cache_control"]["tools"];
+        assert!(tools_cc.get("0").is_none());
+        assert_eq!(tools_cc["1"]["ttl"], "1h");
+    }
+
+    #[tokio::test]
+    async fn route_canonicalize_tools_false_leaves_tool_order_untouched() {
+        let prepared = run_prepare_with_route_flag(false).await;
+        assert_eq!(prepared.tools[0].function.name, "zeta_tool");
+        assert_eq!(prepared.tools[1].function.name, "alpha_tool");
+    }
+}

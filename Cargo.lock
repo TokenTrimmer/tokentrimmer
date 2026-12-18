@@ -6577,6 +6577,7 @@ dependencies = [
  "tracing",
  "tt-auth",
  "tt-context",
+ "tt-inspect-cli",
  "tt-inspect-core",
  "tt-inspect-rules-tier1",
  "tt-plan-core",

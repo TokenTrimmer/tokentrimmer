@@ -7,7 +7,7 @@ use thiserror::Error;
 use tokio::signal;
 
 use crate::proxy::config::Config;
-use crate::proxy::routes::{anthropic, models, openai};
+use crate::proxy::routes::{anthropic, gemini, models, openai};
 use crate::proxy::session::SessionLog;
 
 #[derive(Debug, Error)]
@@ -20,6 +20,28 @@ pub enum ListenerError {
     HttpClient(#[source] reqwest::Error),
 }
 
+/// Build the local proxy Axum router with all OpenAI, Anthropic, and Gemini
+/// routes mounted.
+pub fn build_router(state: anthropic::AppState) -> Router {
+    Router::new()
+        .route(
+            "/v1/messages",
+            axum::routing::post(anthropic::post_messages),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(openai::post_chat_completions),
+        )
+        .route("/v1/responses", axum::routing::post(openai::post_responses))
+        .route(
+            "/v1beta/models/*rest",
+            axum::routing::post(gemini::post_models),
+        )
+        .route("/v1/models", get(models::get_models))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(state)
+}
+
 pub async fn run(config: Config) -> Result<(), ListenerError> {
     let log = SessionLog::new(&config.session_log_dir)
         .map_err(|e| ListenerError::SessionLog(e.to_string()))?;
@@ -30,19 +52,7 @@ pub async fn run(config: Config) -> Result<(), ListenerError> {
         log: log.clone(),
     };
 
-    let app = Router::new()
-        .route(
-            "/v1/messages",
-            axum::routing::post(anthropic::post_messages),
-        )
-        .route(
-            "/v1/chat/completions",
-            axum::routing::post(openai::post_chat_completions),
-        )
-        .route("/v1/responses", axum::routing::post(openai::post_responses))
-        .route("/v1/models", get(models::get_models))
-        .route("/health", get(|| async { "ok" }))
-        .with_state(state);
+    let app = build_router(state);
 
     tracing::info!(addr=%config.bind, "tt proxy listening");
     let listener = tokio::net::TcpListener::bind(config.bind).await?;

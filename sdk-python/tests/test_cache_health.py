@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 import httpx
 import pytest
@@ -23,8 +23,13 @@ from tokentrimmer import (
     canonicalize_tools,
     classify_provider_cache_status,
     extract_provider_cache_health,
+    extract_provider_cache_health_from_usage,
+    prepare_anthropic_cache,
+    prepare_openai_cache,
     provider_cache_health_from_stream,
     warn_on_cache_thrash,
+    wrap_anthropic,
+    wrap_openai,
 )
 
 GATEWAY = "http://gw.test/v1"
@@ -62,11 +67,18 @@ def test_top_level_exports():
         "ProviderCacheStatus",
         "ProviderCacheHealth",
         "CacheThrashWarning",
+        "AnthropicCacheTtl",
+        "OpenAIPromptCacheRetention",
         "classify_provider_cache_status",
         "extract_provider_cache_health",
+        "extract_provider_cache_health_from_usage",
         "provider_cache_health_from_stream",
         "warn_on_cache_thrash",
         "canonicalize_tools",
+        "prepare_anthropic_cache",
+        "prepare_openai_cache",
+        "wrap_anthropic",
+        "wrap_openai",
     }
     assert expected.issubset(set(tokentrimmer.__all__))
     for name in expected:
@@ -812,3 +824,604 @@ def test_client_canonicalize_tools_opt_in_does_not_mutate_caller_input():
     assert list(zebra_params.keys()) == ["properties", "required", "type"]
     assert list(zebra_params["properties"].keys()) == ["a", "b"]
     assert zebra_params["required"] == ["b", "a"]
+
+
+# --- prepare_anthropic_cache ------------------------------------------------
+
+
+def test_prepare_anthropic_cache_canonicalizes_lifts_system_and_never_mutates():
+    original = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "system": "You are a deterministic assistant.",
+        "tools": [
+            {
+                "name": "write_file",
+                "description": "Write",
+                "input_schema": {
+                    "required": ["b", "a"],
+                    "properties": {"b": {"type": "string"}, "a": {"type": "number"}},
+                    "type": "object",
+                },
+            },
+            {
+                "name": "read_file",
+                "description": "Read",
+                "input_schema": {"properties": {"path": {"type": "string"}}, "type": "object"},
+            },
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    snapshot = copy.deepcopy(original)
+
+    out_5m = prepare_anthropic_cache(original)
+    assert original == snapshot
+    assert out_5m is not original
+    assert [t["name"] for t in out_5m["tools"]] == ["read_file", "write_file"]
+    assert "cache_control" not in out_5m["tools"][0]
+    assert out_5m["tools"][1]["cache_control"] == {"type": "ephemeral"}
+    assert list(out_5m["tools"][1]["input_schema"].keys()) == ["properties", "required", "type"]
+    assert out_5m["tools"][1]["input_schema"]["required"] == ["b", "a"]
+    assert out_5m["system"] == [
+        {
+            "type": "text",
+            "text": "You are a deterministic assistant.",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+    out_1h = prepare_anthropic_cache(original, ttl="1h")
+    assert original == snapshot
+    assert out_1h["tools"][1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert out_1h["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+
+
+def test_prepare_anthropic_cache_preserves_trailing_tool_breakpoint_and_system_blocks():
+    original = {
+        "model": "claude-sonnet-4-6",
+        "tools": [
+            {"name": "write_file", "input_schema": {"type": "object"}},
+            {
+                "name": "read_file",
+                "input_schema": {"type": "object"},
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
+            },
+        ],
+        "system": [
+            {"type": "text", "text": "Part 1"},
+            {"type": "text", "text": "Part 2"},
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    snapshot = copy.deepcopy(original)
+    out = prepare_anthropic_cache(original)
+    assert original == snapshot
+    assert [t["name"] for t in out["tools"]] == ["read_file", "write_file"]
+    assert "cache_control" not in out["tools"][0]
+    assert out["tools"][1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in out["system"][0]
+    assert out["system"][1]["cache_control"] == {"type": "ephemeral"}
+
+    empty_sys = prepare_anthropic_cache({"model": "claude-sonnet-4-6", "system": "", "messages": []})
+    assert empty_sys["system"] == ""
+
+
+def test_prepare_anthropic_cache_enforces_4_breakpoint_cap_and_monotonic_ttl():
+    original = {
+        "model": "claude-sonnet-4-6",
+        "tools": [{"name": "t1", "input_schema": {"type": "object"}}],
+        "system": "Static instructions",
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "m0", "cache_control": {"type": "ephemeral"}}],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "m1",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "m2",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "m3", "cache_control": {"type": "ephemeral"}}],
+            },
+        ],
+    }
+    snapshot = copy.deepcopy(original)
+
+    # 6 breakpoints: [tools[0] 5m, system[0] 5m, m0 5m, m1 1h, m2 1h, m3 5m]
+    # Keep first 2 (tools[0], system[0]) and last 2 (m2, m3).
+    # Monotonic TTL promotes tools[0] and system[0] to 1h because m2 is 1h; m3 stays 5m/default.
+    out = prepare_anthropic_cache(original)
+    assert original == snapshot
+    assert out["tools"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert out["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in out["messages"][0]["content"][0]
+    assert "cache_control" not in out["messages"][1]["content"][0]
+    assert out["messages"][2]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert out["messages"][3]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_prepare_anthropic_cache_volatile_warning_and_no_canonicalize():
+    received: list[list[str]] = []
+    prepare_anthropic_cache(
+        {
+            "model": "claude-sonnet-4-6",
+            "system": (
+                "Date 2026-12-18T10:00:00Z id=550e8400-e29b-41d4-a716-446655440000 "
+                "current_time request_id session_id"
+            ),
+            "messages": [],
+        },
+        on_volatile_warning=received.append,
+    )
+    assert received == [["iso_date", "uuid", "current_time", "request_id", "session_id"]]
+
+    clean: list[list[str]] = []
+    out = prepare_anthropic_cache(
+        {
+            "model": "claude-sonnet-4-6",
+            "system": [{"type": "text", "text": "Static deterministic system prompt."}],
+            "tools": [
+                {"name": "zeta", "input_schema": {"type": "object"}},
+                {"name": "alpha", "input_schema": {"type": "object"}},
+            ],
+            "messages": [],
+        },
+        canonicalize_tools=False,
+        on_volatile_warning=clean.append,
+    )
+    assert clean == []
+    assert [t["name"] for t in out["tools"]] == ["zeta", "alpha"]
+    assert out["tools"][1]["cache_control"] == {"type": "ephemeral"}
+
+
+# --- prepare_openai_cache ---------------------------------------------------
+
+
+def test_prepare_openai_cache_deterministic_cross_sdk_parity_and_non_mutation():
+    turn1 = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "You are a helpful coding assistant."},
+            {"role": "user", "content": "Turn 1"},
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "zebra", "parameters": {"b": 2, "a": 1}}},
+            {"type": "function", "function": {"name": "alpha", "parameters": {"type": "object"}}},
+        ],
+    }
+    turn2 = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "You are a helpful coding assistant."},
+            {"role": "user", "content": "Turn 1"},
+            {"role": "assistant", "content": "Sure!"},
+            {"role": "user", "content": "Turn 2 with completely different user content"},
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "alpha", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "zebra", "parameters": {"a": 1, "b": 2}}},
+        ],
+    }
+    snapshot = copy.deepcopy(turn1)
+
+    out1 = prepare_openai_cache(turn1, namespace="Code Review", retention="24h")
+    out2 = prepare_openai_cache(turn2, namespace="Code Review", retention="24h")
+
+    assert turn1 == snapshot
+    # Exact cross-language parity with sdk-typescript `prepareOpenAICache`.
+    assert out1["prompt_cache_key"] == "tt-cache-code-review-d1e939dd5879"
+    assert out2["prompt_cache_key"] == "tt-cache-code-review-d1e939dd5879"
+    assert out1["prompt_cache_retention"] == "24h"
+    assert [t["function"]["name"] for t in out1["tools"]] == ["alpha", "zebra"]
+
+
+def test_prepare_openai_cache_respects_existing_key_and_replaces_blank():
+    explicit = prepare_openai_cache(
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "prompt_cache_key": "caller-custom-key",
+            "prompt_cache_retention": "in_memory",
+        },
+        namespace="ignored",
+        retention="24h",
+    )
+    assert explicit["prompt_cache_key"] == "caller-custom-key"
+    assert explicit["prompt_cache_retention"] == "in_memory"
+
+    blank = prepare_openai_cache(
+        MappingProxyType(
+            {
+                "model": "gpt-5.4",
+                "instructions": "Be concise.",
+                "input": [{"role": "user", "content": "hi"}],
+                "prompt_cache_key": "   ",
+            }
+        )
+    )
+    assert blank["prompt_cache_key"].startswith("tt-cache-gpt-5-4-")
+    assert len(blank["prompt_cache_key"].split("-")[-1]) == 12
+
+
+# --- extract_provider_cache_health_from_usage -------------------------------
+
+
+def test_extract_provider_cache_health_from_usage_native_shapes():
+    # Anthropic dict
+    anth_thrash = extract_provider_cache_health_from_usage(
+        {
+            "input_tokens": 150,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 9000,
+            "output_tokens": 40,
+        }
+    )
+    assert anth_thrash == ProviderCacheHealth(
+        read_tokens=1000,
+        write_tokens=9000,
+        status="thrash",
+        saved_usd=None,
+        hit_ratio=pytest.approx(0.1),
+        is_thrashing=True,
+    )
+    warnings: list[CacheThrashWarning] = []
+    assert warn_on_cache_thrash(anth_thrash, on_warning=warnings.append) is not None
+    assert len(warnings) == 1
+
+    # Anthropic attribute object with cache_creation breakdown
+    anth_obj = SimpleNamespace(
+        input_tokens=100,
+        cache_read_input_tokens=8000,
+        cache_creation_input_tokens=None,
+        cache_creation=SimpleNamespace(
+            ephemeral_5m_input_tokens=1000,
+            ephemeral_1h_input_tokens=1000,
+        ),
+    )
+    assert extract_provider_cache_health_from_usage(anth_obj) == ProviderCacheHealth(
+        read_tokens=8000,
+        write_tokens=2000,
+        status="hit-and-write",
+        saved_usd=None,
+        hit_ratio=pytest.approx(0.8),
+        is_thrashing=False,
+    )
+
+    # OpenAI Chat Completions attribute object
+    oai_chat = SimpleNamespace(
+        prompt_tokens=10000,
+        completion_tokens=120,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=7500),
+    )
+    assert extract_provider_cache_health_from_usage(oai_chat) == ProviderCacheHealth(
+        read_tokens=7500,
+        write_tokens=0,
+        status="hit",
+        saved_usd=None,
+        hit_ratio=pytest.approx(0.75),
+        is_thrashing=False,
+    )
+
+    # OpenAI Responses API attribute object
+    oai_resp = SimpleNamespace(
+        input_tokens=8000,
+        output_tokens=200,
+        input_tokens_details=SimpleNamespace(cached_tokens=6000),
+    )
+    assert extract_provider_cache_health_from_usage(oai_resp) == ProviderCacheHealth(
+        read_tokens=6000,
+        write_tokens=0,
+        status="hit",
+        saved_usd=None,
+        hit_ratio=pytest.approx(0.75),
+        is_thrashing=False,
+    )
+
+    # Unmeasured / None
+    empty = ProviderCacheHealth(
+        read_tokens=None,
+        write_tokens=None,
+        status=None,
+        saved_usd=None,
+        hit_ratio=None,
+        is_thrashing=False,
+    )
+    assert extract_provider_cache_health_from_usage(None) == empty
+    assert extract_provider_cache_health_from_usage({"input_tokens": 500, "output_tokens": 50}) == empty
+
+
+# --- wrap_anthropic & wrap_openai (sync + async) ----------------------------
+
+
+def test_wrap_anthropic_sync_and_context_manager():
+    seen_calls: list[dict] = []
+    entered = []
+
+    class FakeMessages:
+        def count_tokens(self):
+            return {"input_tokens": 42}
+
+        def create(self, **kwargs):
+            seen_calls.append(kwargs)
+            if kwargs.get("stream"):
+                return iter([{"type": "message_start"}])
+            return SimpleNamespace(
+                id="msg_sync_1",
+                usage=SimpleNamespace(
+                    input_tokens=100,
+                    cache_read_input_tokens=500,
+                    cache_creation_input_tokens=8000,
+                    output_tokens=25,
+                ),
+            )
+
+    class FakeAnthropic:
+        api_key = "sk-ant-fake"
+
+        def __init__(self):
+            self.messages = FakeMessages()
+
+        def __enter__(self):
+            entered.append("enter")
+            return self
+
+        def __exit__(self, *_exc):
+            entered.append("exit")
+            return False
+
+    health_events: list[ProviderCacheHealth] = []
+    warnings: list[CacheThrashWarning] = []
+    volatile_events: list[list[str]] = []
+
+    with wrap_anthropic(
+        FakeAnthropic(),
+        ttl="1h",
+        on_volatile_warning=volatile_events.append,
+        warn_on_cache_thrash=warnings.append,
+        on_cache_health=health_events.append,
+        context="py-sync-claude",
+    ) as client:
+        res = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=256,
+            system="Date: 2026-12-18",
+            tools=[
+                {"name": "z_tool", "input_schema": {"type": "object"}},
+                {"name": "a_tool", "input_schema": {"type": "object"}},
+            ],
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        assert res.id == "msg_sync_1"
+        assert [t["name"] for t in seen_calls[0]["tools"]] == ["a_tool", "z_tool"]
+        assert seen_calls[0]["tools"][1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+        assert volatile_events == [["iso_date"]]
+        assert len(health_events) == 1
+        assert health_events[0].status == "thrash"
+        assert len(warnings) == 1
+        assert "[TokenTrimmer:py-sync-claude]" in warnings[0].message
+
+        # Stream lacking .usage safely no-ops
+        stream = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+        )
+        assert list(stream) == [{"type": "message_start"}]
+        assert len(health_events) == 1
+        assert len(warnings) == 1
+
+        # Passthrough of unrelated attributes/methods
+        assert client.api_key == "sk-ant-fake"
+        assert client.messages.count_tokens() == {"input_tokens": 42}
+
+    assert entered == ["enter", "exit"]
+
+
+@pytest.mark.asyncio
+async def test_wrap_anthropic_async():
+    seen_calls: list[dict] = []
+    entered = []
+
+    class FakeAsyncMessages:
+        async def create(self, **kwargs):
+            seen_calls.append(kwargs)
+            return SimpleNamespace(
+                id="msg_async_1",
+                usage=SimpleNamespace(
+                    input_tokens=50,
+                    cache_read_input_tokens=9000,
+                    cache_creation_input_tokens=0,
+                ),
+            )
+
+    class FakeAsyncAnthropic:
+        def __init__(self):
+            self.messages = FakeAsyncMessages()
+
+        async def __aenter__(self):
+            entered.append("aenter")
+            return self
+
+        async def __aexit__(self, *_exc):
+            entered.append("aexit")
+            return False
+
+    health_events: list[ProviderCacheHealth] = []
+    warnings: list[CacheThrashWarning] = []
+
+    async with wrap_anthropic(
+        FakeAsyncAnthropic(),
+        warn_on_cache_thrash=warnings.append,
+        on_cache_health=health_events.append,
+    ) as client:
+        res = await client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=128,
+            system="Static prompt",
+            messages=[{"role": "user", "content": "hello"}],
+        )
+        assert res.id == "msg_async_1"
+
+    assert entered == ["aenter", "aexit"]
+    assert seen_calls[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert len(health_events) == 1
+    assert health_events[0].status == "hit"
+    assert warnings == []
+
+
+def test_wrap_openai_sync_chat_and_responses():
+    seen_chat: list[dict] = []
+    seen_responses: list[dict] = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            seen_chat.append(kwargs)
+            return SimpleNamespace(
+                id="chatcmpl-sync-1",
+                usage=SimpleNamespace(
+                    prompt_tokens=10000,
+                    completion_tokens=50,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=8000),
+                ),
+            )
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            seen_responses.append(kwargs)
+            if kwargs.get("stream"):
+                return iter([{"type": "response.output_text.delta"}])
+            return SimpleNamespace(
+                id="resp-sync-1",
+                usage=SimpleNamespace(
+                    input_tokens=8000,
+                    output_tokens=100,
+                    input_tokens_details=SimpleNamespace(cached_tokens=6000),
+                ),
+            )
+
+    class FakeOpenAI:
+        base_url = "https://api.openai.com/v1"
+
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+            self.responses = FakeResponses()
+            self.embeddings = SimpleNamespace(create=lambda: {"data": []})
+
+    health_events: list[ProviderCacheHealth] = []
+    wrapped = wrap_openai(
+        FakeOpenAI(),
+        namespace="py-agent",
+        retention="24h",
+        on_cache_health=health_events.append,
+    )
+
+    chat_res = wrapped.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "system", "content": "Static"}, {"role": "user", "content": "hi"}],
+        tools=[
+            {"type": "function", "function": {"name": "b_tool", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "a_tool", "parameters": {"type": "object"}}},
+        ],
+    )
+    assert chat_res.id == "chatcmpl-sync-1"
+    assert seen_chat[0]["prompt_cache_key"].startswith("tt-cache-py-agent-")
+    assert seen_chat[0]["prompt_cache_retention"] == "24h"
+    assert [t["function"]["name"] for t in seen_chat[0]["tools"]] == ["a_tool", "b_tool"]
+    assert len(health_events) == 1
+    assert health_events[0].hit_ratio == pytest.approx(0.8)
+
+    resp_res = wrapped.responses.create(
+        model="gpt-5.4",
+        instructions="Static instructions",
+        input="hello",
+    )
+    assert resp_res.id == "resp-sync-1"
+    assert seen_responses[0]["prompt_cache_key"].startswith("tt-cache-py-agent-")
+    assert seen_responses[0]["prompt_cache_retention"] == "24h"
+    assert len(health_events) == 2
+    assert health_events[1].hit_ratio == pytest.approx(0.75)
+
+    # Stream safely no-ops
+    stream = wrapped.responses.create(model="gpt-5.4", input="hi", stream=True)
+    assert list(stream) == [{"type": "response.output_text.delta"}]
+    assert len(health_events) == 2
+
+    # Unrelated properties/methods preserved
+    assert wrapped.base_url == "https://api.openai.com/v1"
+    assert wrapped.embeddings.create() == {"data": []}
+
+
+@pytest.mark.asyncio
+async def test_wrap_openai_async_chat_and_responses():
+    seen_chat: list[dict] = []
+    seen_responses: list[dict] = []
+
+    class FakeAsyncCompletions:
+        async def create(self, **kwargs):
+            seen_chat.append(kwargs)
+            return SimpleNamespace(
+                id="chatcmpl-async-1",
+                usage=SimpleNamespace(
+                    prompt_tokens=4000,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=3000),
+                ),
+            )
+
+    class FakeAsyncResponses:
+        async def create(self, **kwargs):
+            seen_responses.append(kwargs)
+            return SimpleNamespace(
+                id="resp-async-1",
+                usage=SimpleNamespace(
+                    input_tokens=4000,
+                    input_tokens_details=SimpleNamespace(cached_tokens=2000),
+                ),
+            )
+
+    class FakeAsyncOpenAI:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=FakeAsyncCompletions())
+            self.responses = FakeAsyncResponses()
+
+    health_events: list[ProviderCacheHealth] = []
+    wrapped = wrap_openai(
+        FakeAsyncOpenAI(),
+        namespace="py-async",
+        retention="in_memory",
+        on_cache_health=health_events.append,
+    )
+
+    c = await wrapped.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "developer", "content": "Dev prompt"}, {"role": "user", "content": "hi"}],
+    )
+    r = await wrapped.responses.create(
+        model="gpt-5.4",
+        instructions="Resp instructions",
+        input="hi",
+    )
+    assert c.id == "chatcmpl-async-1"
+    assert r.id == "resp-async-1"
+    assert seen_chat[0]["prompt_cache_key"].startswith("tt-cache-py-async-")
+    assert seen_chat[0]["prompt_cache_retention"] == "in_memory"
+    assert seen_responses[0]["prompt_cache_key"].startswith("tt-cache-py-async-")
+    assert seen_responses[0]["prompt_cache_retention"] == "in_memory"
+    assert [h.hit_ratio for h in health_events] == [pytest.approx(0.75), pytest.approx(0.5)]

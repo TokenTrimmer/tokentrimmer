@@ -188,6 +188,7 @@ fn failover_routing_store_with_ceiling(max_cost_usd: Option<f64>) -> Arc<Caching
                 doc_compaction: false,
                 document_lane: false,
                 content_compress: false,
+                canonicalize_tools: false,
                 redact: false,
                 traffic_pct: None,
                 shadow_model: None,

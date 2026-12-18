@@ -37,6 +37,15 @@ impl Tool for SimulatePlanTool {
     }
 
     async fn call(&self, params: Value) -> Result<Value, McpError> {
+        if self.api_key.trim().is_empty() {
+            return Err(McpError::Unauthorized(
+                "simulate_plan requires TT_API_KEY (hosted gateway) — run `tt login` or set \
+                 TT_API_KEY to enable hosted gateway tools. Local offline tools (inspect_diff, \
+                 inspect_prompt_cache, fix_prompt_cache_payload, preview_cost, find_route_for, \
+                 get_budget_and_cache_health) work without an API key."
+                    .into(),
+            ));
+        }
         let url = format!("{}/v1/admin/plans", self.base_url);
         let resp = self
             .http
@@ -122,5 +131,22 @@ mod tests {
         let t = make_tool(server.base_url());
         let err = t.call(json!({ "proposed_config": {} })).await.unwrap_err();
         assert!(matches!(err, McpError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn returns_actionable_error_without_api_key_and_makes_no_network_call() {
+        let t = SimulatePlanTool {
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: String::new(),
+            http: reqwest::Client::new(),
+        };
+        let err = t
+            .call(json!({ "proposed_config": {} }))
+            .await
+            .expect_err("empty api_key must fail without network call");
+        assert!(matches!(err, McpError::Unauthorized(_)), "err = {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("TT_API_KEY"), "msg = {msg}");
+        assert!(msg.contains("tt login"), "msg = {msg}");
     }
 }

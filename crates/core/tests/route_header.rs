@@ -169,6 +169,7 @@ fn route(name: &str, priority: u32, tag: Option<&str>, target: &str) -> Route {
             doc_compaction: false,
             document_lane: false,
             content_compress: false,
+            canonicalize_tools: false,
             redact: false,
             traffic_pct: None,
             shadow_model: None,

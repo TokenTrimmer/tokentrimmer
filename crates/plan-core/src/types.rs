@@ -378,6 +378,11 @@ pub struct RouteAction {
     /// and therefore does not project its isolated estimate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub content_compress: bool,
+    /// Mirror of `tt_routing::RouteAction::canonicalize_tools`. Retained for
+    /// exact configured-action round-trip; lossless tool canonicalization
+    /// improves live prompt-cache stability and is not projected in replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub canonicalize_tools: bool,
     /// Mirror of `tt_routing::RouteAction::redact`. The request-redaction
     /// guardrail is a runtime-only SAFETY transform (it strips PII/secrets from
     /// the outbound prompt); the replay engine does not model it (no cost/savings
@@ -1149,6 +1154,7 @@ mod tests {
             doc_compaction: true,
             document_lane: true,
             content_compress: true,
+            canonicalize_tools: true,
             redact: true,
             format_switch: Some("csv".to_string()),
             diff: false, // mutually exclusive with format_switch on a real route
@@ -1190,6 +1196,7 @@ mod tests {
         assert!(plan_action.doc_compaction);
         assert!(plan_action.document_lane);
         assert!(plan_action.content_compress);
+        assert!(plan_action.canonicalize_tools);
         assert!(plan_action.redact);
         assert_eq!(plan_action.format_switch.as_deref(), Some("csv"));
         assert!(!plan_action.diff);

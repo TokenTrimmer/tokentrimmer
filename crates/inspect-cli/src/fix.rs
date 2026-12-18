@@ -33,6 +33,22 @@
 //!    `reasoning_effort` / `reasoning.effort` with `"medium"` (preserving quote
 //!    style), or inserts `reasoning_effort="medium"` /
 //!    `reasoning={"effort": "medium"}` when omitted on `o1`/`o3`/`o4-mini`.
+//! 10. `model-deprecated`: replaces deprecated OpenAI, Anthropic, and Google
+//!     model string literals inside LLM calls with their same-tier modern
+//!     replacement from `pricing.toml`, preserving exact quote style.
+//! 11. `lib-anthropic-sdk-no-cache-control`: adds an ephemeral `cache_control`
+//!     breakpoint on an unambiguous inline static `system` string literal or
+//!     inline `tools` array literal in Anthropic `messages.create` calls.
+//! 12. `prompt-volatile-in-system-prompt`: for unambiguous Anthropic
+//!     `messages.create` / `messages.stream` calls where `system` is a multiline
+//!     string / f-string / template literal with a volatile token strictly on a
+//!     single leading or trailing line, splits into a 2-block `system` array
+//!     (`[{static, cache_control: ephemeral}, {volatile}]`).
+//!
+//! Opt-in autofixer (only active when `--default-max-tokens <N>` is passed):
+//! - `output-no-max-tokens`: inserts `max_tokens` (Anthropic),
+//!   `max_output_tokens` (OpenAI Responses), or `max_completion_tokens`
+//!   (OpenAI Chat Completions) with the requested ceiling.
 //!
 //! Safety invariants:
 //! - Only patches unambiguous AST shapes; complex or uncertain expressions are
@@ -49,22 +65,15 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use tt_inspect_core::ast::is_llm_create_callee;
+use tt_inspect_core::output::{
+    SarifArtifactChange, SarifReplacement, SarifResultFix, AUTOFIXABLE_RULE_IDS,
+};
 use tt_inspect_core::parse::parse_cached;
 use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Engine, Finding, Language};
 
-/// Rule IDs with deterministic autofix support.
-pub const SUPPORTED_AUTOFIX_RULES: &[&str] = &[
-    RULE_OPENAI_CACHE_KEY,
-    RULE_NON_DETERMINISTIC_TOOLS,
-    RULE_ANTHROPIC_BREAKPOINT_OVERFLOW,
-    RULE_OUTPUT_N_GT_ONE,
-    RULE_ANTHROPIC_TTL_ORDER,
-    RULE_ANTHROPIC_TOOLS_NOT_CACHED,
-    RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
-    RULE_OPENAI_RESPONSES_STORE_DEFAULT,
-    RULE_MODEL_REASONING_EFFORT_HIGH,
-];
+/// Rule IDs with default deterministic autofix support (12 rules).
+pub const SUPPORTED_AUTOFIX_RULES: &[&str] = AUTOFIXABLE_RULE_IDS;
 
 const RULE_OPENAI_CACHE_KEY: &str = "cache-openai-prompt-cache-key-missing";
 const RULE_NON_DETERMINISTIC_TOOLS: &str = "cache-non-deterministic-tools";
@@ -75,6 +84,10 @@ const RULE_ANTHROPIC_TOOLS_NOT_CACHED: &str = "cache-anthropic-tools-not-cached"
 const RULE_ANTHROPIC_PROMPT_CACHE_MISSING: &str = "cache-anthropic-prompt-cache-missing";
 const RULE_OPENAI_RESPONSES_STORE_DEFAULT: &str = "openai-responses-store-default-true";
 const RULE_MODEL_REASONING_EFFORT_HIGH: &str = "model-reasoning-effort-default-high";
+const RULE_MODEL_DEPRECATED: &str = "model-deprecated";
+const RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL: &str = "lib-anthropic-sdk-no-cache-control";
+const RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT: &str = "prompt-volatile-in-system-prompt";
+const RULE_OUTPUT_NO_MAX_TOKENS: &str = "output-no-max-tokens";
 
 const MAX_ANTHROPIC_BREAKPOINTS: usize = 4;
 const DIFF_CONTEXT_LINES: usize = 3;
@@ -89,6 +102,16 @@ pub enum FixMode {
     Apply,
     /// Compute patches and unified diffs in memory without modifying disk.
     DryRun,
+}
+
+/// Optional configuration controlling opt-in autofixers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FixOptions {
+    /// When `Some(n)` (`n > 0`), also autofix `output-no-max-tokens` using `n`
+    /// (`max_tokens` for Anthropic `messages.create`, `max_output_tokens` for
+    /// OpenAI `responses.create`, `max_completion_tokens` for OpenAI
+    /// `chat.completions.create`).
+    pub default_max_tokens: Option<u32>,
 }
 
 /// A single atomic UTF-8 byte-range replacement in a source file.
@@ -194,12 +217,52 @@ pub fn default_engine() -> Engine {
     engine
 }
 
+fn scan_paths_dedup(engine: &Engine, paths: &[PathBuf]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let mut seen: HashSet<(String, u32, String)> = HashSet::new();
+    for path in paths {
+        for f in engine.scan(path) {
+            if seen.insert((f.file.clone(), f.line, f.rule_id.clone())) {
+                findings.push(f);
+            }
+        }
+    }
+    findings.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    findings
+}
+
 /// Scan `path` with Tier-1 rules, compute deterministic AST-verified patches,
 /// write them if `mode == FixMode::Apply`, and re-scan to report remaining
 /// findings.
 pub fn fix_path(path: &Path, mode: FixMode) -> anyhow::Result<FixReport> {
+    fix_path_with_options(path, mode, FixOptions::default())
+}
+
+/// Like [`fix_path`], with explicit [`FixOptions`] (e.g. opt-in
+/// `--default-max-tokens`).
+pub fn fix_path_with_options(
+    path: &Path,
+    mode: FixMode,
+    opts: FixOptions,
+) -> anyhow::Result<FixReport> {
+    fix_paths_with_options(&[path.to_path_buf()], mode, opts)
+}
+
+/// Scan one or more file/directory `paths`, compute deterministic AST-verified
+/// patches across all matched files, write them if `mode == FixMode::Apply`,
+/// and re-scan to report remaining findings.
+pub fn fix_paths_with_options(
+    paths: &[PathBuf],
+    mode: FixMode,
+    opts: FixOptions,
+) -> anyhow::Result<FixReport> {
     let engine = default_engine();
-    let initial_findings = engine.scan(path);
+    let initial_findings = scan_paths_dedup(&engine, paths);
 
     let mut by_file: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
     for finding in &initial_findings {
@@ -252,7 +315,7 @@ pub fn fix_path(path: &Path, mode: FixMode) -> anyhow::Result<FixReport> {
             }
         };
 
-        let outcome = fix_source(&original, language, file_str, file_findings);
+        let outcome = fix_source_with_options(&original, language, file_str, file_findings, opts);
         skipped_manual.extend(outcome.skipped_manual);
 
         if !outcome.applied_edits.is_empty() && outcome.fixed != original {
@@ -278,7 +341,7 @@ pub fn fix_path(path: &Path, mode: FixMode) -> anyhow::Result<FixReport> {
     }
 
     let remaining_findings = match mode {
-        FixMode::Apply => engine.scan(path),
+        FixMode::Apply => scan_paths_dedup(&engine, paths),
         FixMode::DryRun => rescan_in_memory(&initial_findings, &in_memory_fixed),
     };
 
@@ -322,14 +385,58 @@ fn rescan_in_memory(
     remaining
 }
 
+fn rule_fix_priority(rule_id: &str) -> u8 {
+    match rule_id {
+        RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT => 0,
+        RULE_OUTPUT_NO_MAX_TOKENS => 2,
+        RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL => 3,
+        _ => 1,
+    }
+}
+
+fn edits_already_cover_span(edits: &[TextEdit], start: usize, end: usize) -> bool {
+    edits.iter().any(|e| {
+        if e.start == e.end {
+            e.start >= start && e.start <= end
+        } else {
+            e.start < end && start < e.end
+        }
+    })
+}
+
+fn edits_already_insert_at(edits: &[TextEdit], pos: usize) -> bool {
+    edits.iter().any(|e| {
+        (e.start == e.end && e.start == pos) || (e.start < e.end && pos >= e.start && pos < e.end)
+    })
+}
+
+fn edits_already_add_cache_control(edits: &[TextEdit]) -> bool {
+    edits
+        .iter()
+        .any(|e| e.replacement.contains("cache_control"))
+}
+
 /// Compute and AST-verify deterministic autofixes for a single source string
-/// given the findings emitted for it.
+/// given the findings emitted for it (using default [`FixOptions`]).
 #[must_use]
 pub fn fix_source(
     source: &str,
     language: Language,
     path: &str,
     findings: &[Finding],
+) -> SourceFixOutcome {
+    fix_source_with_options(source, language, path, findings, FixOptions::default())
+}
+
+/// Compute and AST-verify deterministic autofixes for a single source string
+/// with explicit [`FixOptions`].
+#[must_use]
+pub fn fix_source_with_options(
+    source: &str,
+    language: Language,
+    path: &str,
+    findings: &[Finding],
+    opts: FixOptions,
 ) -> SourceFixOutcome {
     if !matches!(
         language,
@@ -379,7 +486,12 @@ pub fn fix_source(
     let mut openai_key_ordinal = 0usize;
 
     let mut ordered_findings: Vec<&Finding> = findings.iter().collect();
-    ordered_findings.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.rule_id.cmp(&b.rule_id)));
+    ordered_findings.sort_by(|a, b| {
+        rule_fix_priority(&a.rule_id)
+            .cmp(&rule_fix_priority(&b.rule_id))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
 
     for finding in ordered_findings {
         match finding.rule_id.as_str() {
@@ -494,8 +606,10 @@ pub fn fix_source(
                     finding,
                     &call_nodes,
                     &mut handled_calls,
+                    &candidate_edits,
                 ) {
-                    Ok(edit) => candidate_edits.push(edit),
+                    Ok(Some(edit)) => candidate_edits.push(edit),
+                    Ok(None) => {}
                     Err(reason) => skipped_manual.push(SkippedFinding {
                         file: finding.file.clone(),
                         line: finding.line,
@@ -538,6 +652,88 @@ pub fn fix_source(
                     }),
                 }
             }
+            RULE_MODEL_DEPRECATED => {
+                match plan_model_deprecated_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL => {
+                if edits_already_add_cache_control(&candidate_edits) {
+                    continue;
+                }
+                match plan_lib_anthropic_sdk_no_cache_control_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT => {
+                match plan_prompt_volatile_in_system_prompt_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OUTPUT_NO_MAX_TOKENS => match opts.default_max_tokens {
+                Some(limit) if limit > 0 => {
+                    match plan_output_no_max_tokens_fix(
+                        source,
+                        language,
+                        finding,
+                        &call_nodes,
+                        &mut handled_calls,
+                        &candidate_edits,
+                        limit,
+                    ) {
+                        Ok(edit) => candidate_edits.push(edit),
+                        Err(reason) => skipped_manual.push(SkippedFinding {
+                            file: finding.file.clone(),
+                            line: finding.line,
+                            rule_id: finding.rule_id.clone(),
+                            reason,
+                        }),
+                    }
+                }
+                _ => skipped_manual.push(SkippedFinding {
+                    file: finding.file.clone(),
+                    line: finding.line,
+                    rule_id: finding.rule_id.clone(),
+                    reason: "opt-in autofixer disabled (pass --default-max-tokens <N> to enable)"
+                        .to_string(),
+                }),
+            },
             _ => {
                 skipped_manual.push(SkippedFinding {
                     file: finding.file.clone(),
@@ -2581,27 +2777,13 @@ fn plan_anthropic_ttl_order_fix<'a>(
 // Autofixer 6: cache-anthropic-tools-not-cached
 // ---------------------------------------------------------------------------
 
-fn plan_anthropic_tools_not_cached_fix<'a>(
-    source: &'a str,
+fn plan_anthropic_inline_tools_cache_edit(
+    source: &str,
+    call: Node<'_>,
     language: Language,
-    finding: &Finding,
-    calls: &[CallNode<'a>],
-    handled: &mut HashSet<(&'static str, usize, usize)>,
+    rule_id: &str,
 ) -> Result<TextEdit, String> {
-    let call = calls
-        .iter()
-        .find(|c| {
-            c.start_line == finding.line
-                && (c.callee.ends_with("messages.create") || c.callee.ends_with("messages.stream"))
-                && !handled.contains(&(
-                    RULE_ANTHROPIC_TOOLS_NOT_CACHED,
-                    c.node.start_byte(),
-                    c.node.end_byte(),
-                ))
-        })
-        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
-
-    let tools_node = find_tools_value_node(source, call.node, language)
+    let tools_node = find_tools_value_node(source, call, language)
         .ok_or_else(|| "could not locate `tools` argument in Anthropic call".to_string())?;
     let tools_val = unwrap_ts_wrappers(tools_node);
 
@@ -2645,13 +2827,41 @@ fn plan_anthropic_tools_not_cached_fix<'a>(
         Language::Markdown => return Err("unsupported language".to_string()),
     };
 
-    let edit = insert_entry_at_container_end(
+    insert_entry_at_container_end(
         source,
         last_elem,
         language,
         prop_text,
-        RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+        rule_id,
         "add ephemeral cache_control breakpoint to last tool definition".to_string(),
+    )
+}
+
+fn plan_anthropic_tools_not_cached_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && (c.callee.ends_with("messages.create") || c.callee.ends_with("messages.stream"))
+                && !handled.contains(&(
+                    RULE_ANTHROPIC_TOOLS_NOT_CACHED,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
+
+    let edit = plan_anthropic_inline_tools_cache_edit(
+        source,
+        call.node,
+        language,
+        RULE_ANTHROPIC_TOOLS_NOT_CACHED,
     )?;
 
     handled.insert((
@@ -2730,28 +2940,13 @@ fn is_plain_non_interpolated_string_literal(
     }
 }
 
-fn plan_anthropic_prompt_cache_missing_fix<'a>(
-    source: &'a str,
+fn plan_anthropic_inline_system_cache_edit(
+    source: &str,
+    call: Node<'_>,
     language: Language,
-    finding: &Finding,
-    calls: &[CallNode<'a>],
-    handled: &mut HashSet<(&'static str, usize, usize)>,
+    rule_id: &str,
 ) -> Result<TextEdit, String> {
-    let call = calls
-        .iter()
-        .find(|c| {
-            c.start_line == finding.line
-                && (c.callee.ends_with("messages.create") || c.callee.ends_with("messages.stream"))
-                && !handled.contains(&(
-                    RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
-                    c.node.start_byte(),
-                    c.node.end_byte(),
-                ))
-        })
-        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
-
-    let Some((_, _, Some(sys_val))) = find_call_named_arg(source, call.node, language, "system")
-    else {
+    let Some((_, _, Some(sys_val))) = find_call_named_arg(source, call, language, "system") else {
         return Err("could not locate inline `system` argument in Anthropic call".to_string());
     };
 
@@ -2777,19 +2972,62 @@ fn plan_anthropic_prompt_cache_missing_fix<'a>(
         Language::Markdown => return Err("unsupported language".to_string()),
     };
 
+    Ok(TextEdit {
+        start: sys_val.start_byte(),
+        end: sys_val.end_byte(),
+        replacement,
+        rule_id: rule_id.to_string(),
+        description: "wrap static system prompt literal in cached content block".to_string(),
+    })
+}
+
+fn plan_anthropic_prompt_cache_missing_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<Option<TextEdit>, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && (c.callee.ends_with("messages.create") || c.callee.ends_with("messages.stream"))
+                && !handled.contains(&(
+                    RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
+
+    if let Some((_, _, Some(sys_val))) = find_call_named_arg(source, call.node, language, "system")
+    {
+        if edits_already_cover_span(existing_edits, sys_val.start_byte(), sys_val.end_byte()) {
+            handled.insert((
+                RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+                call.node.start_byte(),
+                call.node.end_byte(),
+            ));
+            return Ok(None);
+        }
+    }
+
+    let edit = plan_anthropic_inline_system_cache_edit(
+        source,
+        call.node,
+        language,
+        RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
+    )?;
+
     handled.insert((
         RULE_ANTHROPIC_PROMPT_CACHE_MISSING,
         call.node.start_byte(),
         call.node.end_byte(),
     ));
 
-    Ok(TextEdit {
-        start: sys_val.start_byte(),
-        end: sys_val.end_byte(),
-        replacement,
-        rule_id: RULE_ANTHROPIC_PROMPT_CACHE_MISSING.to_string(),
-        description: "wrap static system prompt literal in cached content block".to_string(),
-    })
+    Ok(Some(edit))
 }
 
 // ---------------------------------------------------------------------------
@@ -3094,6 +3332,905 @@ fn plan_model_reasoning_effort_fix<'a>(
         call.node.end_byte(),
     ));
     Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 10: model-deprecated
+// ---------------------------------------------------------------------------
+
+fn is_model_deprecated_callee(callee: &str) -> bool {
+    is_llm_create_callee(callee)
+        || callee.ends_with("messages.stream")
+        || callee.ends_with("responses.stream")
+        || callee.ends_with("GenerativeModel")
+        || callee.ends_with("getGenerativeModel")
+}
+
+/// Map a known deprecated model ID to its same-tier modern replacement present
+/// in `crates/shared/data/pricing.toml`.
+#[must_use]
+pub fn deprecated_model_replacement(model: &str) -> Option<&'static str> {
+    match model {
+        // OpenAI GPT-4 legacy -> gpt-5.4
+        "gpt-4-0314"
+        | "gpt-4-0613"
+        | "gpt-4-32k-0314"
+        | "gpt-4-32k-0613"
+        | "gpt-4-turbo-preview"
+        | "gpt-4-1106-preview"
+        | "gpt-4-0125-preview"
+        | "gpt-4-vision-preview" => Some("gpt-5.4"),
+        // OpenAI GPT-3.5 / legacy text-* -> gpt-5.4-mini
+        "gpt-3.5-turbo-0301" | "gpt-3.5-turbo-0613" | "text-davinci-003" | "text-davinci-002"
+        | "text-curie-001" | "text-babbage-001" | "text-ada-001" => Some("gpt-5.4-mini"),
+        // Anthropic Claude 3 Opus -> claude-opus-4-7
+        "claude-3-opus-20240229" => Some("claude-opus-4-7"),
+        // Anthropic Claude 3.5 Sonnet / 3 Sonnet / 2.x / 1.x -> claude-sonnet-4-6
+        "claude-3-5-sonnet-20240620"
+        | "claude-3-sonnet-20240229"
+        | "claude-2"
+        | "claude-2.0"
+        | "claude-2.1"
+        | "claude-1"
+        | "claude-1-100k" => Some("claude-sonnet-4-6"),
+        // Anthropic Claude 3 Haiku / Instant -> claude-haiku-4-5
+        "claude-3-haiku-20240307" | "claude-instant-1" | "claude-instant-1-100k" => {
+            Some("claude-haiku-4-5")
+        }
+        // Google Gemini Pro / PaLM bison -> gemini-3.1-pro
+        "gemini-1.5-pro-001" | "gemini-1.0-pro" | "text-bison-001" | "text-bison@001" => {
+            Some("gemini-3.1-pro")
+        }
+        // Google Gemini Flash -> gemini-3.5-flash
+        "gemini-1.5-flash-001" => Some("gemini-3.5-flash"),
+        _ => {
+            if model.starts_with("gpt-3.5-turbo-") || model.starts_with("text-davinci-") {
+                Some("gpt-5.4-mini")
+            } else if model.starts_with("claude-2") || model.starts_with("claude-1") {
+                Some("claude-sonnet-4-6")
+            } else if model.starts_with("claude-instant-") {
+                Some("claude-haiku-4-5")
+            } else if model.starts_with("text-bison") {
+                Some("gemini-3.1-pro")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn find_deprecated_model_value_node<'a>(
+    source: &'a str,
+    call: CallNode<'a>,
+    language: Language,
+) -> Option<Node<'a>> {
+    if let Some((_, _, Some(val))) = find_call_named_arg(source, call.node, language, "model") {
+        return Some(val);
+    }
+    if let Some((_, _, Some(val))) = find_call_named_arg(source, call.node, language, "model_name")
+    {
+        return Some(val);
+    }
+    if call.callee.ends_with("GenerativeModel") || call.callee.ends_with("getGenerativeModel") {
+        let args = call.node.child_by_field_name("arguments")?;
+        let first = non_comment_named_children(args).into_iter().next()?;
+        if !matches!(
+            first.kind(),
+            "keyword_argument" | "dictionary_splat" | "list_splat" | "object"
+        ) {
+            return Some(first);
+        }
+    }
+    None
+}
+
+fn plan_model_deprecated_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_model_deprecated_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_MODEL_DEPRECATED,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && is_model_deprecated_callee(c.callee)
+                    && !handled.contains(&(
+                        RULE_MODEL_DEPRECATED,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| "could not locate LLM call node for model-deprecated".to_string())?;
+
+    let val_node = find_deprecated_model_value_node(source, *call, language)
+        .ok_or_else(|| "could not locate inline `model` argument in LLM call".to_string())?;
+    let inner = unwrap_ts_wrappers(val_node);
+    let Some(model_id) = plain_simple_string_value(inner, source, language) else {
+        return Err("non-literal `model` argument; skipping for manual review".to_string());
+    };
+    let Some(target_model) = deprecated_model_replacement(model_id) else {
+        return Err(format!(
+            "no deterministic modern replacement mapped for deprecated model `{model_id}`"
+        ));
+    };
+
+    let replacement = replace_string_preserving_quotes(source, inner, target_model)?;
+    handled.insert((
+        RULE_MODEL_DEPRECATED,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(TextEdit {
+        start: inner.start_byte(),
+        end: inner.end_byte(),
+        replacement,
+        rule_id: RULE_MODEL_DEPRECATED.to_string(),
+        description: format!("migrate deprecated model `{model_id}` to `{target_model}`"),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 11: lib-anthropic-sdk-no-cache-control
+// ---------------------------------------------------------------------------
+
+fn plan_lib_anthropic_sdk_no_cache_control_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let mut anthropic_calls: Vec<&CallNode<'a>> = calls
+        .iter()
+        .filter(|c| {
+            (c.callee.ends_with("messages.create") || c.callee.ends_with("messages.stream"))
+                && !handled.contains(&(
+                    RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .collect();
+
+    if anthropic_calls.is_empty() {
+        return Err("could not locate Anthropic messages.create call node in AST".to_string());
+    }
+
+    // Prefer the call at finding.line first, then fall back to remaining calls
+    // in document order (the rule is file-level and may report a comment/first line).
+    anthropic_calls.sort_by_key(|c| {
+        let exact = usize::from(c.start_line != finding.line);
+        (exact, c.node.start_byte())
+    });
+
+    for call in anthropic_calls {
+        if let Ok(edit) = plan_anthropic_inline_system_cache_edit(
+            source,
+            call.node,
+            language,
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+        ) {
+            handled.insert((
+                RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+                call.node.start_byte(),
+                call.node.end_byte(),
+            ));
+            return Ok(edit);
+        }
+        if let Ok(edit) = plan_anthropic_inline_tools_cache_edit(
+            source,
+            call.node,
+            language,
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+        ) {
+            handled.insert((
+                RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+                call.node.start_byte(),
+                call.node.end_byte(),
+            ));
+            return Ok(edit);
+        }
+    }
+
+    Err(
+        "no Anthropic call has an unambiguous inline static `system` string literal or inline `tools` array literal; skipping for manual review"
+            .to_string(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 12: prompt-volatile-in-system-prompt
+// ---------------------------------------------------------------------------
+
+fn volatile_interpolated_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\{|\$\{)[^{}]*?(datetime|utcnow|now\(|\.now\b|today|timestamp|uuid|uuid4|randuuid|random|date\.now|time\.time|toisostring|monotonic|perf_counter|new\s+date)",
+        )
+        .expect("volatile-interpolated regex is valid")
+    })
+}
+
+fn volatile_iso_timestamp_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}").expect("iso-timestamp regex is valid")
+    })
+}
+
+fn volatile_uuid_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+            .expect("uuid regex is valid")
+    })
+}
+
+fn volatile_hex_token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b[0-9a-fA-F]{32,}\b").expect("hex-token regex is valid"))
+}
+
+fn line_has_volatile_token(line: &str) -> bool {
+    volatile_interpolated_regex().is_match(line)
+        || volatile_uuid_regex().is_match(line)
+        || volatile_iso_timestamp_regex().is_match(line)
+        || volatile_hex_token_regex().is_match(line)
+}
+
+fn line_has_prompt_context_word(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("system") || lower.contains("prompt") || lower.contains("instruction")
+}
+
+/// Split `body` into logical lines on either real newlines (`\r\n`/`\n`) or
+/// unescaped `\n` escape sequences, ignoring separators inside `{...}` or
+/// `${...}` interpolations.
+fn split_logical_lines(body: &str, use_real_newlines: bool, js_template: bool) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < len {
+        if brace_depth == 0 {
+            if js_template && bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                brace_depth = 1;
+                i += 2;
+                continue;
+            }
+            if !js_template && bytes[i] == b'{' {
+                if i + 1 < len && bytes[i + 1] == b'{' {
+                    i += 2;
+                    continue;
+                }
+                brace_depth = 1;
+                i += 1;
+                continue;
+            }
+            if use_real_newlines {
+                if bytes[i] == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
+                    parts.push(&body[start..i]);
+                    i += 2;
+                    start = i;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    parts.push(&body[start..i]);
+                    i += 1;
+                    start = i;
+                    continue;
+                }
+            } else if bytes[i] == b'\\' && i + 1 < len {
+                if bytes[i + 1] == b'n' {
+                    parts.push(&body[start..i]);
+                    i += 2;
+                    start = i;
+                    continue;
+                }
+                // Skip escaped pair (e.g. `\\`, `\"`, `\t`) so `\\n` is NOT split.
+                i += 2;
+                continue;
+            }
+        } else {
+            if bytes[i] == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                brace_depth += 1;
+            } else if bytes[i] == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+        }
+        i += 1;
+    }
+
+    parts.push(&body[start..]);
+    parts
+}
+
+fn ends_with_odd_backslashes(s: &str) -> bool {
+    s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// Extract `(static_segment, volatile_line)` iff `lines` has >= 2 non-empty
+/// lines and exactly ONE volatile line strictly at the leading or trailing
+/// non-empty position.
+fn split_static_and_boundary_volatile(
+    lines: &[&str],
+    join_sep: &str,
+) -> Result<(String, String), String> {
+    let non_empty: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if non_empty.len() < 2 {
+        return Err(
+            "system prompt does not have separate static and volatile lines; skipping for manual review"
+                .to_string(),
+        );
+    }
+
+    let volatile_idxs: Vec<usize> = non_empty
+        .iter()
+        .copied()
+        .filter(|&idx| line_has_volatile_token(lines[idx]))
+        .collect();
+    if volatile_idxs.len() != 1 {
+        return Err(
+            "system prompt has zero or multiple volatile lines; skipping for manual review"
+                .to_string(),
+        );
+    }
+
+    let v_idx = volatile_idxs[0];
+    let first_ne = non_empty[0];
+    let last_ne = *non_empty.last().unwrap();
+
+    let static_slice = if v_idx == first_ne {
+        let static_start = non_empty[1];
+        &lines[static_start..=last_ne]
+    } else if v_idx == last_ne {
+        let static_end = non_empty[non_empty.len() - 2];
+        &lines[first_ne..=static_end]
+    } else {
+        return Err(
+            "volatile token sits mid-prompt rather than on a single leading or trailing line; skipping for manual review"
+                .to_string(),
+        );
+    };
+
+    let static_text = static_slice.join(join_sep);
+    let volatile_text = lines[v_idx].trim().to_string();
+
+    if static_text.trim().is_empty() || volatile_text.is_empty() {
+        return Err("empty static or volatile segment after split; skipping".to_string());
+    }
+    if line_has_prompt_context_word(&volatile_text) {
+        return Err(
+            "volatile line itself contains prompt-context keywords; skipping for manual review"
+                .to_string(),
+        );
+    }
+    if ends_with_odd_backslashes(&static_text) || ends_with_odd_backslashes(&volatile_text) {
+        return Err("segment ends with dangling backslash; skipping for safety".to_string());
+    }
+
+    Ok((static_text, volatile_text))
+}
+
+struct ParsedPythonString<'a> {
+    is_f: bool,
+    is_raw: bool,
+    delim: &'static str,
+    body: &'a str,
+}
+
+fn parse_python_string_literal(raw: &str) -> Result<ParsedPythonString<'_>, String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let mut prefix_end = 0usize;
+    let mut is_f = false;
+    let mut is_raw = false;
+
+    while prefix_end < bytes.len() && prefix_end < 2 {
+        match bytes[prefix_end] {
+            b'"' | b'\'' => break,
+            b'f' | b'F' => {
+                is_f = true;
+                prefix_end += 1;
+            }
+            b'r' | b'R' => {
+                is_raw = true;
+                prefix_end += 1;
+            }
+            b'u' | b'U' => {
+                prefix_end += 1;
+            }
+            _ => return Err("unsupported Python string prefix (e.g. bytes); skipping".to_string()),
+        }
+    }
+
+    let rest = &trimmed[prefix_end..];
+    let delim = if rest.starts_with("\"\"\"") && rest.ends_with("\"\"\"") && rest.len() >= 6 {
+        "\"\"\""
+    } else if rest.starts_with("'''") && rest.ends_with("'''") && rest.len() >= 6 {
+        "'''"
+    } else if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+        "\""
+    } else if rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2 {
+        "'"
+    } else {
+        return Err("unrecognized Python string delimiter; skipping".to_string());
+    };
+
+    let body = &rest[delim.len()..rest.len() - delim.len()];
+    Ok(ParsedPythonString {
+        is_f,
+        is_raw,
+        delim,
+        body,
+    })
+}
+
+fn split_python_volatile_system(
+    source: &str,
+    sys_val: Node<'_>,
+) -> Result<(String, String), String> {
+    if sys_val.has_error() || sys_val.kind() != "string" {
+        return Err(
+            "`system` is not a single Python string/f-string literal; skipping for manual review"
+                .to_string(),
+        );
+    }
+
+    let raw = sys_val
+        .utf8_text(source.as_bytes())
+        .map_err(|_| "non-UTF-8 system literal".to_string())?;
+    let parsed = parse_python_string_literal(raw)?;
+
+    let is_triple = parsed.delim.len() == 3;
+    let use_real_newlines = is_triple && parsed.body.contains('\n');
+    if !use_real_newlines && parsed.is_raw {
+        return Err("single-line raw Python string has no newline separator; skipping".to_string());
+    }
+
+    let join_sep = if use_real_newlines { "\n" } else { "\\n" };
+    let lines = split_logical_lines(parsed.body, use_real_newlines, false);
+    let (static_text, volatile_text) = split_static_and_boundary_volatile(&lines, join_sep)?;
+
+    if parsed.is_f && (static_text.contains('{') || static_text.contains('}')) {
+        return Err(
+            "static section of f-string contains additional interpolations/braces; skipping for manual review"
+                .to_string(),
+        );
+    }
+
+    if is_triple {
+        let q_char = parsed.delim.chars().next().unwrap();
+        if static_text.starts_with(q_char)
+            || static_text.ends_with(q_char)
+            || volatile_text.starts_with(q_char)
+            || volatile_text.ends_with(q_char)
+        {
+            return Err("triple-quoted split hits boundary quote; skipping for safety".to_string());
+        }
+    }
+
+    let raw_prefix = if parsed.is_raw { "r" } else { "" };
+    let static_lit = format!("{raw_prefix}{}{static_text}{}", parsed.delim, parsed.delim);
+
+    let vol_needs_f = parsed.is_f && (volatile_text.contains('{') || volatile_text.contains('}'));
+    let vol_f_prefix = if vol_needs_f { "f" } else { "" };
+    let vol_delim = if is_triple
+        && !volatile_text.contains('"')
+        && !volatile_text.contains('\n')
+        && !volatile_text.contains('\r')
+    {
+        "\""
+    } else {
+        parsed.delim
+    };
+    let volatile_lit = format!("{raw_prefix}{vol_f_prefix}{vol_delim}{volatile_text}{vol_delim}");
+
+    Ok((static_lit, volatile_lit))
+}
+
+fn split_js_volatile_system(source: &str, sys_val: Node<'_>) -> Result<(String, String), String> {
+    let node = unwrap_ts_wrappers(sys_val);
+    if node.has_error() {
+        return Err("syntax error in `system` expression; skipping".to_string());
+    }
+    let raw = node
+        .utf8_text(source.as_bytes())
+        .map_err(|_| "non-UTF-8 system literal".to_string())?
+        .trim();
+
+    match node.kind() {
+        "template_string" => {
+            if !(raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2) {
+                return Err("malformed template literal; skipping".to_string());
+            }
+            let body = &raw[1..raw.len() - 1];
+            let use_real_newlines = body.contains('\n');
+            let join_sep = if use_real_newlines { "\n" } else { "\\n" };
+            let lines = split_logical_lines(body, use_real_newlines, true);
+            let (static_text, volatile_text) =
+                split_static_and_boundary_volatile(&lines, join_sep)?;
+
+            if static_text.contains("${") {
+                return Err(
+                    "static section of template literal contains additional `${...}` interpolation; skipping for manual review"
+                        .to_string(),
+                );
+            }
+
+            let static_lit = format!("`{static_text}`");
+            let volatile_lit = format!("`{volatile_text}`");
+            Ok((static_lit, volatile_lit))
+        }
+        "string" => {
+            let quote = if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+                "\""
+            } else if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+                "'"
+            } else {
+                return Err("unrecognized JS/TS string quote; skipping".to_string());
+            };
+            let body = &raw[1..raw.len() - 1];
+            let lines = split_logical_lines(body, false, false);
+            let (static_text, volatile_text) = split_static_and_boundary_volatile(&lines, "\\n")?;
+            Ok((
+                format!("{quote}{static_text}{quote}"),
+                format!("{quote}{volatile_text}{quote}"),
+            ))
+        }
+        _ => Err(
+            "`system` is not a single JS/TS string or template literal; skipping for manual review"
+                .to_string(),
+        ),
+    }
+}
+
+fn plan_prompt_volatile_in_system_prompt_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    // Match an Anthropic `messages.create` / `messages.stream` call whose inline
+    // `system` argument spans `finding.line`.
+    let mut matched: Option<(CallNode<'a>, Node<'a>, Node<'a>)> = None;
+    for call in calls {
+        if !(call.callee.ends_with("messages.create") || call.callee.ends_with("messages.stream")) {
+            continue;
+        }
+        if handled.contains(&(
+            RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT,
+            call.node.start_byte(),
+            call.node.end_byte(),
+        )) {
+            continue;
+        }
+        let Some((_, entry_node, Some(sys_val))) =
+            find_call_named_arg(source, call.node, language, "system")
+        else {
+            continue;
+        };
+        let entry_start_line = entry_node.start_position().row as u32 + 1;
+        let val_end_line = sys_val.end_position().row as u32 + 1;
+        if finding.line >= entry_start_line && finding.line <= val_end_line {
+            matched = Some((*call, entry_node, sys_val));
+            break;
+        }
+    }
+
+    let Some((call, entry_node, sys_val)) = matched else {
+        return Err(
+            "volatile prompt finding is not inside an unambiguous Anthropic messages.create `system` argument; skipping for manual review"
+                .to_string(),
+        );
+    };
+
+    let (static_lit, volatile_lit) = match language {
+        Language::Python => split_python_volatile_system(source, sys_val)?,
+        Language::Typescript | Language::Javascript => split_js_volatile_system(source, sys_val)?,
+        Language::Markdown => return Err("unsupported language".to_string()),
+    };
+
+    let base_indent = line_indent_at(source, entry_node.start_byte());
+    let nl = line_ending_at(source, sys_val.start_byte());
+    let replacement = match language {
+        Language::Python => {
+            let item_indent = format!("{base_indent}    ");
+            format!(
+                "[{nl}{item_indent}{{\"type\": \"text\", \"text\": {static_lit}, \"cache_control\": {{\"type\": \"ephemeral\"}}}},{nl}{item_indent}{{\"type\": \"text\", \"text\": {volatile_lit}}},{nl}{base_indent}]"
+            )
+        }
+        Language::Typescript | Language::Javascript => {
+            let item_indent = format!("{base_indent}  ");
+            format!(
+                "[{nl}{item_indent}{{ type: \"text\", text: {static_lit}, cache_control: {{ type: \"ephemeral\" }} }},{nl}{item_indent}{{ type: \"text\", text: {volatile_lit} }},{nl}{base_indent}]"
+            )
+        }
+        Language::Markdown => return Err("unsupported language".to_string()),
+    };
+
+    handled.insert((
+        RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(TextEdit {
+        start: sys_val.start_byte(),
+        end: sys_val.end_byte(),
+        replacement,
+        rule_id: RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT.to_string(),
+        description:
+            "split system prompt into cached static block and trailing uncached volatile block"
+                .to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in Autofixer: output-no-max-tokens (only when `--default-max-tokens <N>`)
+// ---------------------------------------------------------------------------
+
+const MAX_TOKENS_ARG_NAMES: &[&str] = &[
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "maxTokens",
+    "maxOutputTokens",
+];
+
+fn max_tokens_param_for_callee(callee: &str) -> Option<&'static str> {
+    if callee.ends_with("messages.create") || callee.ends_with("messages.stream") {
+        Some("max_tokens")
+    } else if callee.ends_with("responses.create") || callee.ends_with("responses.stream") {
+        Some("max_output_tokens")
+    } else if callee.ends_with("chat.completions.create") {
+        Some("max_completion_tokens")
+    } else if callee.ends_with("completions.create") {
+        Some("max_tokens")
+    } else {
+        None
+    }
+}
+
+fn plan_output_no_max_tokens_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+    limit: u32,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_llm_create_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_OUTPUT_NO_MAX_TOKENS,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && is_llm_create_callee(c.callee)
+                    && !handled.contains(&(
+                        RULE_OUTPUT_NO_MAX_TOKENS,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| "could not locate LLM call node for output-no-max-tokens".to_string())?;
+
+    let Some(param_name) = max_tokens_param_for_callee(call.callee) else {
+        return Err(format!(
+            "callee `{}` uses provider-specific config nesting for output limits; skipping for manual review",
+            call.callee
+        ));
+    };
+
+    for existing_key in MAX_TOKENS_ARG_NAMES {
+        if find_call_named_arg(source, call.node, language, existing_key).is_some() {
+            return Err(format!("{existing_key} already present on call"));
+        }
+    }
+
+    let (container, is_map) = resolve_call_insert_container(call.node, language)?;
+    let entry_text = match (language, is_map) {
+        (Language::Python, false) => format!("{param_name}={limit}"),
+        (Language::Python, true) => format!("\"{param_name}\": {limit}"),
+        (Language::Typescript | Language::Javascript, _) => format!("{param_name}: {limit}"),
+        (Language::Markdown, _) => return Err("unsupported language".to_string()),
+    };
+    let desc = format!("add {param_name}={limit} output token limit");
+
+    // Pick a clean non-overlapping anchor: prefer right after `model` (if free),
+    // else container end (if free), else before the first sibling.
+    let mut chosen: Option<TextEdit> = None;
+
+    if let Some((_, model_entry, _)) = find_call_named_arg(source, call.node, language, "model") {
+        let siblings = non_comment_named_children(container);
+        if let Some(model_idx) = siblings.iter().position(|s| {
+            s.start_byte() == model_entry.start_byte() && s.end_byte() == model_entry.end_byte()
+        }) {
+            if model_idx + 1 < siblings.len() {
+                if let Ok(candidate) = insert_entry_after_sibling(
+                    source,
+                    model_entry,
+                    siblings[model_idx + 1],
+                    &entry_text,
+                    RULE_OUTPUT_NO_MAX_TOKENS,
+                    desc.clone(),
+                ) {
+                    if !edits_already_insert_at(existing_edits, candidate.start) {
+                        chosen = Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    if chosen.is_none() {
+        if let Ok(candidate) = insert_entry_at_container_end(
+            source,
+            container,
+            language,
+            &entry_text,
+            RULE_OUTPUT_NO_MAX_TOKENS,
+            desc.clone(),
+        ) {
+            if !edits_already_cover_span(existing_edits, candidate.start, candidate.end) {
+                chosen = Some(candidate);
+            }
+        }
+    }
+
+    if chosen.is_none() {
+        let siblings = non_comment_named_children(container);
+        if let Some(first) = siblings.first().copied() {
+            let candidate = insert_entry_before_sibling(
+                source,
+                first,
+                &entry_text,
+                RULE_OUTPUT_NO_MAX_TOKENS,
+                desc,
+            );
+            if !edits_already_insert_at(existing_edits, candidate.start) {
+                chosen = Some(candidate);
+            }
+        }
+    }
+
+    let edit = chosen.ok_or_else(|| {
+        "all insertion positions on call already modified by other edits; skipping".to_string()
+    })?;
+
+    handled.insert((
+        RULE_OUTPUT_NO_MAX_TOKENS,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// SARIF 2.1.0 deterministic fix conversion (`--fix-dry-run --format sarif`)
+// ---------------------------------------------------------------------------
+
+/// Compute 1-based `(line, utf8_char_column)` and 0-based `utf8_char_offset`
+/// for a byte offset inside `source`.
+fn byte_offset_to_sarif_pos(source: &str, byte_pos: usize) -> (u32, u32, usize) {
+    let clamped = byte_pos.min(source.len());
+    let prefix = &source[..clamped];
+    let mut line = 1u32;
+    let mut col = 1u32;
+    let mut char_offset = 0usize;
+    for ch in prefix.chars() {
+        char_offset += 1;
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col, char_offset)
+}
+
+/// Build SARIF 2.1.0 [`SarifResultFix`] entries linking deterministic edits in
+/// `report` back to their originating `report.initial_findings` indices.
+#[must_use]
+pub fn sarif_fixes_from_report(report: &FixReport) -> Vec<SarifResultFix> {
+    let mut out = Vec::new();
+
+    for file_fix in &report.file_fixes {
+        let file_uri = file_fix.path.to_string_lossy().into_owned();
+
+        // Group edits by target finding index so multi-edit fixes (e.g.
+        // breakpoint overflow or TTL promotion) attach as one coherent SARIF fix.
+        let mut edits_by_finding: BTreeMap<usize, Vec<&TextEdit>> = BTreeMap::new();
+
+        for edit in &file_fix.applied_edits {
+            let edit_line = byte_offset_to_line(&file_fix.original, edit.start);
+            let best_idx = report
+                .initial_findings
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.file == file_uri && f.rule_id == edit.rule_id)
+                .min_by_key(|(_, f)| f.line.abs_diff(edit_line))
+                .map(|(idx, _)| idx);
+
+            if let Some(idx) = best_idx {
+                edits_by_finding.entry(idx).or_default().push(edit);
+            }
+        }
+
+        for (finding_index, edits) in edits_by_finding {
+            let mut descriptions: Vec<&str> = Vec::new();
+            let mut replacements = Vec::with_capacity(edits.len());
+
+            for edit in edits {
+                if !descriptions.contains(&edit.description.as_str()) {
+                    descriptions.push(edit.description.as_str());
+                }
+                let (start_line, start_column, start_chars) =
+                    byte_offset_to_sarif_pos(&file_fix.original, edit.start);
+                let (end_line, end_column, end_chars) =
+                    byte_offset_to_sarif_pos(&file_fix.original, edit.end);
+                replacements.push(SarifReplacement {
+                    start_line,
+                    start_column,
+                    end_line,
+                    end_column,
+                    char_offset: start_chars,
+                    char_length: end_chars.saturating_sub(start_chars),
+                    inserted_text: edit.replacement.clone(),
+                });
+            }
+
+            out.push(SarifResultFix {
+                finding_index,
+                description: descriptions.join("; "),
+                artifact_changes: vec![SarifArtifactChange {
+                    artifact_uri: file_uri.clone(),
+                    replacements,
+                }],
+            });
+        }
+    }
+
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -4142,8 +5279,12 @@ resp = client.chat.completions.create(
     // -----------------------------------------------------------------------
 
     #[test]
-    fn supported_autofix_rules_has_9_entries() {
-        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 9);
+    fn supported_autofix_rules_has_12_entries_and_matches_core() {
+        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 12);
+        assert_eq!(
+            SUPPORTED_AUTOFIX_RULES,
+            tt_inspect_core::output::AUTOFIXABLE_RULE_IDS
+        );
     }
 
     #[test]
@@ -4740,7 +5881,582 @@ client.responses.create(model="o3", reasoning=cfg, store=False, input="hi")
     }
 
     // -----------------------------------------------------------------------
-    // Existing should-detect fixtures round-trip verification (all 9 rules)
+    // 10. model-deprecated (OpenAI, Anthropic, Google; Py & TS/JS + quote style)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn deprecated_model_replacements_all_exist_in_pricing_catalog() {
+        let cases = [
+            ("gpt-4-turbo-preview", "gpt-5.4"),
+            ("gpt-4-0613", "gpt-5.4"),
+            ("gpt-4-1106-preview", "gpt-5.4"),
+            ("gpt-4-0125-preview", "gpt-5.4"),
+            ("gpt-4-vision-preview", "gpt-5.4"),
+            ("gpt-3.5-turbo-0613", "gpt-5.4-mini"),
+            ("text-davinci-003", "gpt-5.4-mini"),
+            ("claude-3-opus-20240229", "claude-opus-4-7"),
+            ("claude-3-5-sonnet-20240620", "claude-sonnet-4-6"),
+            ("claude-3-sonnet-20240229", "claude-sonnet-4-6"),
+            ("claude-2.1", "claude-sonnet-4-6"),
+            ("claude-1-100k", "claude-sonnet-4-6"),
+            ("claude-3-haiku-20240307", "claude-haiku-4-5"),
+            ("claude-instant-1", "claude-haiku-4-5"),
+            ("gemini-1.5-pro-001", "gemini-3.1-pro"),
+            ("gemini-1.0-pro", "gemini-3.1-pro"),
+            ("text-bison-001", "gemini-3.1-pro"),
+            ("gemini-1.5-flash-001", "gemini-3.5-flash"),
+        ];
+        for (deprecated, expected) in cases {
+            assert_eq!(
+                deprecated_model_replacement(deprecated),
+                Some(expected),
+                "unexpected mapping for {deprecated}"
+            );
+            assert!(
+                crate::pricing::lookup(expected).is_ok(),
+                "replacement `{expected}` must exist in pricing.toml"
+            );
+        }
+    }
+
+    #[test]
+    fn autofix_model_deprecated_python_ts_js_preserves_quotes_and_skips_dynamic() {
+        // Python double-quoted OpenAI + single-quoted Anthropic + Gemini GenerativeModel.
+        let py_oai = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4-turbo-preview",
+    max_completion_tokens=256,
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let fixed_py_oai = assert_round_trip(
+            py_oai,
+            Language::Python,
+            "src/chat.py",
+            RULE_MODEL_DEPRECATED,
+        );
+        assert!(fixed_py_oai.contains(r#"model="gpt-5.4","#));
+
+        let py_anth = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model='claude-3-opus-20240229',
+    max_tokens=512,
+    messages=[{'role': 'user', 'content': 'hi'}],
+)
+"#;
+        let fixed_py_anth = assert_round_trip(
+            py_anth,
+            Language::Python,
+            "src/claude.py",
+            RULE_MODEL_DEPRECATED,
+        );
+        assert!(fixed_py_anth.contains("model='claude-opus-4-7',"));
+
+        let py_gem = r#"import google.generativeai as genai
+model = genai.GenerativeModel('gemini-1.5-flash-001')
+"#;
+        let fixed_py_gem = assert_round_trip(
+            py_gem,
+            Language::Python,
+            "src/gemini.py",
+            RULE_MODEL_DEPRECATED,
+        );
+        assert!(fixed_py_gem.contains("GenerativeModel('gemini-3.5-flash')"));
+
+        // TypeScript single-quoted Anthropic + backtick Google.
+        let ts_anth = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+await client.messages.create({
+  model: 'claude-3-5-sonnet-20240620',
+  max_tokens: 512,
+  messages: [{ role: 'user', content: 'hi' }],
+});
+"#;
+        let fixed_ts_anth = assert_round_trip(
+            ts_anth,
+            Language::Typescript,
+            "src/claude.ts",
+            RULE_MODEL_DEPRECATED,
+        );
+        assert!(fixed_ts_anth.contains("model: 'claude-sonnet-4-6',"));
+
+        let js_oai = r#"const OpenAI = require("openai");
+const client = new OpenAI();
+client.chat.completions.create({
+  model: `gpt-3.5-turbo-0613`,
+  max_completion_tokens: 128,
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        // JS backtick literal with synthetic finding preserves backticks cleanly.
+        let synthetic_bt = Finding {
+            rule_id: RULE_MODEL_DEPRECATED.to_string(),
+            severity: tt_inspect_core::Severity::Medium,
+            file: "src/chat.js".to_string(),
+            line: 3,
+            message: "synthetic".to_string(),
+            confidence: 0.95,
+            fix_hint: None,
+        };
+        let out_bt = fix_source(js_oai, Language::Javascript, "src/chat.js", &[synthetic_bt]);
+        assert_eq!(out_bt.applied_edits.len(), 1);
+        assert!(out_bt.fixed.contains("model: `gpt-5.4-mini`,"));
+
+        // Dynamic model variable -> skipped_manual!
+        let py_dyn = r#"from openai import OpenAI
+client = OpenAI()
+client.chat.completions.create(model=MODEL_ID, messages=[])
+"#;
+        let synthetic_dyn = Finding {
+            rule_id: RULE_MODEL_DEPRECATED.to_string(),
+            severity: tt_inspect_core::Severity::Medium,
+            file: "src/dyn.py".to_string(),
+            line: 3,
+            message: "synthetic".to_string(),
+            confidence: 0.95,
+            fix_hint: None,
+        };
+        let out_dyn = fix_source(py_dyn, Language::Python, "src/dyn.py", &[synthetic_dyn]);
+        assert!(out_dyn.applied_edits.is_empty());
+        assert!(out_dyn
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_MODEL_DEPRECATED));
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. lib-anthropic-sdk-no-cache-control (Python & TS/JS + manual skip)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_lib_anthropic_sdk_no_cache_control_python_ts_js_and_skip_dynamic() {
+        // Python with short inline static `system` string literal.
+        let py_sys = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    system="You are a helpful coding assistant.",
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let fixed_py_sys = assert_round_trip(
+            py_sys,
+            Language::Python,
+            "src/assistant.py",
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+        );
+        assert!(fixed_py_sys.contains(
+            r#"system=[{"type": "text", "text": "You are a helpful coding assistant.", "cache_control": {"type": "ephemeral"}}]"#
+        ));
+
+        // TypeScript with inline static `system` string literal.
+        let ts_sys = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+await client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  system: "You are a concise SQL reviewer.",
+  messages: [{ role: "user", content: "SELECT 1" }],
+});
+"#;
+        let fixed_ts_sys = assert_round_trip(
+            ts_sys,
+            Language::Typescript,
+            "src/sql.ts",
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+        );
+        assert!(fixed_ts_sys.contains(
+            r#"system: [{ type: "text", text: "You are a concise SQL reviewer.", cache_control: { type: "ephemeral" } }]"#
+        ));
+
+        // JavaScript with inline `tools` array literal (no `system`), tested in isolation.
+        let js_tools = r#"const Anthropic = require("@anthropic-ai/sdk");
+const client = new Anthropic();
+client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 512,
+  tools: [{ name: "ping", input_schema: { type: "object" } }],
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let lib_only = findings_for_rule(
+            js_tools,
+            Language::Javascript,
+            "src/tools.js",
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+        );
+        assert_eq!(lib_only.len(), 1);
+        let out_js_tools = fix_source(js_tools, Language::Javascript, "src/tools.js", &lib_only);
+        assert_eq!(out_js_tools.applied_edits.len(), 1);
+        assert_eq!(
+            out_js_tools.applied_edits[0].rule_id,
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL
+        );
+        assert!(out_js_tools
+            .fixed
+            .contains(r#"cache_control: { type: "ephemeral" }"#));
+        assert!(findings_for_rule(
+            &out_js_tools.fixed,
+            Language::Javascript,
+            "src/tools.js",
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL
+        )
+        .is_empty());
+
+        // Dynamic system variable and no inline tools -> skipped_manual!
+        let py_dyn = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    system=build_system_prompt(),
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let f_dyn = run_all_rules(py_dyn, Language::Python, "src/dyn.py");
+        assert!(f_dyn
+            .iter()
+            .any(|f| f.rule_id == RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL));
+        let out_dyn = fix_source(py_dyn, Language::Python, "src/dyn.py", &f_dyn);
+        assert!(out_dyn.applied_edits.is_empty());
+        assert_eq!(out_dyn.fixed, py_dyn);
+        assert!(out_dyn
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL));
+    }
+
+    // -----------------------------------------------------------------------
+    // 12. prompt-volatile-in-system-prompt (Py & TS/JS leading/trailing + skip)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_prompt_volatile_in_system_prompt_python_ts_js_and_skips_complex() {
+        // Python single-line f-string with trailing volatile line separated by `\n`.
+        let py_trailing = r#"import anthropic
+from datetime import datetime
+
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    system=f"You are a helpful coding assistant.\nCurrent time: {datetime.now()}",
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let fixed_py_trailing = assert_round_trip(
+            py_trailing,
+            Language::Python,
+            "src/chat.py",
+            RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT,
+        );
+        assert!(fixed_py_trailing.contains(
+            r#"{"type": "text", "text": "You are a helpful coding assistant.", "cache_control": {"type": "ephemeral"}}"#
+        ));
+        assert!(fixed_py_trailing
+            .contains(r#"{"type": "text", "text": f"Current time: {datetime.now()}"}"#));
+        // Also clears lib-anthropic-sdk-no-cache-control in the same pass!
+        assert!(findings_for_rule(
+            &fixed_py_trailing,
+            Language::Python,
+            "src/chat.py",
+            RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL
+        )
+        .is_empty());
+
+        // Python triple-quoted multiline f-string with leading volatile date.today() line.
+        let py_leading = r#"import anthropic
+from datetime import date
+
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    system=f"""Today: {date.today()}
+You are a strict compliance auditor.
+Always cite policy sections.""",
+    messages=[{"role": "user", "content": "audit"}],
+)
+"#;
+        let fixed_py_leading = assert_round_trip(
+            py_leading,
+            Language::Python,
+            "src/audit.py",
+            RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT,
+        );
+        assert!(fixed_py_leading.contains(
+            "\"type\": \"text\", \"text\": \"\"\"You are a strict compliance auditor.\nAlways cite policy sections.\"\"\", \"cache_control\": {\"type\": \"ephemeral\"}"
+        ));
+        assert!(fixed_py_leading.contains(r#"{"type": "text", "text": f"Today: {date.today()}"}"#));
+
+        // TypeScript template literal with trailing volatile crypto.randomUUID() separated by `\n`.
+        let ts_trailing = r#"import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic();
+await client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  system: `You are a principal Rust engineer.\nRequest ID: ${crypto.randomUUID()}`,
+  messages: [{ role: "user", content: "review" }],
+});
+"#;
+        let fixed_ts_trailing = assert_round_trip(
+            ts_trailing,
+            Language::Typescript,
+            "src/review.ts",
+            RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT,
+        );
+        assert!(fixed_ts_trailing.contains(
+            r#"{ type: "text", text: `You are a principal Rust engineer.`, cache_control: { type: "ephemeral" } }"#
+        ));
+        assert!(fixed_ts_trailing
+            .contains(r#"{ type: "text", text: `Request ID: ${crypto.randomUUID()}` }"#));
+
+        // JavaScript multiline template literal with leading `new Date().toISOString()`.
+        let js_leading = r#"const Anthropic = require("@anthropic-ai/sdk");
+
+const client = new Anthropic();
+client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 512,
+  system: `Timestamp: ${new Date().toISOString()}
+You summarize engineering RFCs.
+Respond in bullet points.`,
+  messages: [{ role: "user", content: "summarize" }],
+});
+"#;
+        let fixed_js_leading = assert_round_trip(
+            js_leading,
+            Language::Javascript,
+            "src/rfc.js",
+            RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT,
+        );
+        assert!(fixed_js_leading.contains(
+            "{ type: \"text\", text: `You summarize engineering RFCs.\nRespond in bullet points.`, cache_control: { type: \"ephemeral\" } }"
+        ));
+        assert!(fixed_js_leading
+            .contains(r#"{ type: "text", text: `Timestamp: ${new Date().toISOString()}` }"#));
+
+        // Mid-paragraph volatile interpolation -> skipped_manual!
+        let py_mid = r#"import anthropic
+from datetime import datetime
+
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    system=f"You are helpful. Today is {datetime.now()} and you must be brief.",
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let f_mid = run_all_rules(py_mid, Language::Python, "src/mid.py");
+        assert!(f_mid
+            .iter()
+            .any(|f| f.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        let out_mid = fix_source(py_mid, Language::Python, "src/mid.py", &f_mid);
+        assert!(!out_mid
+            .applied_edits
+            .iter()
+            .any(|e| e.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        assert!(out_mid
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+
+        // Volatile line in the middle of a 3-line template -> skipped_manual!
+        let ts_middle_line = r#"import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic();
+await client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  system: `Line 1 static\nNow: ${Date.now()}\nLine 3 static`,
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let f_ml = run_all_rules(ts_middle_line, Language::Typescript, "src/mid.ts");
+        assert!(f_ml
+            .iter()
+            .any(|f| f.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        let out_ml = fix_source(ts_middle_line, Language::Typescript, "src/mid.ts", &f_ml);
+        assert!(!out_ml
+            .applied_edits
+            .iter()
+            .any(|e| e.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        assert!(out_ml
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+    }
+
+    // -----------------------------------------------------------------------
+    // Bonus opt-in: --default-max-tokens <N> for output-no-max-tokens
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn opt_in_default_max_tokens_patches_provider_specific_param_and_is_off_by_default() {
+        let py_oai_chat = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-5.4",
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        // Default FixOptions (None) must NOT touch output-no-max-tokens.
+        let initial = run_all_rules(py_oai_chat, Language::Python, "src/chat.py");
+        assert!(initial
+            .iter()
+            .any(|f| f.rule_id == RULE_OUTPUT_NO_MAX_TOKENS));
+        let default_out = fix_source(py_oai_chat, Language::Python, "src/chat.py", &initial);
+        assert!(!default_out
+            .applied_edits
+            .iter()
+            .any(|e| e.rule_id == RULE_OUTPUT_NO_MAX_TOKENS));
+        assert!(default_out
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_OUTPUT_NO_MAX_TOKENS));
+
+        // With FixOptions { default_max_tokens: Some(1024) }: inserts max_completion_tokens=1024!
+        let opts = FixOptions {
+            default_max_tokens: Some(1024),
+        };
+        let opt_out =
+            fix_source_with_options(py_oai_chat, Language::Python, "src/chat.py", &initial, opts);
+        assert!(opt_out
+            .applied_edits
+            .iter()
+            .any(|e| e.rule_id == RULE_OUTPUT_NO_MAX_TOKENS));
+        assert!(opt_out.fixed.contains("    max_completion_tokens=1024,\n"));
+        assert!(!parse_cached(&opt_out.fixed, Language::Python)
+            .unwrap()
+            .root_node()
+            .has_error());
+        assert!(findings_for_rule(
+            &opt_out.fixed,
+            Language::Python,
+            "src/chat.py",
+            RULE_OUTPUT_NO_MAX_TOKENS
+        )
+        .is_empty());
+
+        // Second pass with same FixOptions is strictly idempotent.
+        let second_f = run_all_rules(&opt_out.fixed, Language::Python, "src/chat.py");
+        let second_out = fix_source_with_options(
+            &opt_out.fixed,
+            Language::Python,
+            "src/chat.py",
+            &second_f,
+            opts,
+        );
+        assert!(second_out.applied_edits.is_empty());
+
+        // Anthropic messages.create -> max_tokens: 512 (TypeScript).
+        let ts_anth = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+await client.messages.create({
+  model: "claude-sonnet-4-6",
+  system: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }],
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let f_anth = run_all_rules(ts_anth, Language::Typescript, "src/anth.ts");
+        let out_anth = fix_source_with_options(
+            ts_anth,
+            Language::Typescript,
+            "src/anth.ts",
+            &f_anth,
+            FixOptions {
+                default_max_tokens: Some(512),
+            },
+        );
+        assert!(out_anth.fixed.contains("  max_tokens: 512,\n"));
+        assert!(findings_for_rule(
+            &out_anth.fixed,
+            Language::Typescript,
+            "src/anth.ts",
+            RULE_OUTPUT_NO_MAX_TOKENS
+        )
+        .is_empty());
+
+        // OpenAI responses.create on o3 -> combines max_output_tokens + reasoning + store=False cleanly!
+        let py_resp = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.responses.create(
+    model="o3",
+    input="Analyze this.",
+)
+"#;
+        let f_resp = run_all_rules(py_resp, Language::Python, "src/resp.py");
+        let out_resp =
+            fix_source_with_options(py_resp, Language::Python, "src/resp.py", &f_resp, opts);
+        assert!(!out_resp.rolled_back_on_syntax_error);
+        assert!(out_resp.fixed.contains("max_output_tokens=1024"));
+        assert!(out_resp.fixed.contains(r#"reasoning={"effort": "medium"}"#));
+        assert!(out_resp.fixed.contains("store=False"));
+        assert!(findings_for_rule(
+            &out_resp.fixed,
+            Language::Python,
+            "src/resp.py",
+            RULE_OUTPUT_NO_MAX_TOKENS
+        )
+        .is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // SARIF fixes conversion (`--fix-dry-run --format sarif`)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sarif_fixes_from_report_maps_edits_to_valid_sarif_artifact_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file = src_dir.join("legacy.py");
+        std::fs::write(
+            &file,
+            r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4-turbo-preview",
+    max_completion_tokens=256,
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#,
+        )
+        .unwrap();
+
+        let report = fix_path(&src_dir, FixMode::DryRun).unwrap();
+        let sarif_fixes = sarif_fixes_from_report(&report);
+        assert!(
+            !sarif_fixes.is_empty(),
+            "expected at least one SARIF fix from dry-run report"
+        );
+
+        let sarif_json = tt_inspect_core::output::format_sarif_with_fixes(
+            &report.initial_findings,
+            &sarif_fixes,
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&sarif_json).expect("SARIF with fixes must be valid JSON");
+        let results = parsed["runs"][0]["results"].as_array().unwrap();
+        let dep_result = results
+            .iter()
+            .find(|r| r["ruleId"] == RULE_MODEL_DEPRECATED)
+            .expect("model-deprecated result present");
+        assert_eq!(dep_result["properties"]["autofixable"], true);
+        let fixes = dep_result["fixes"].as_array().expect("fixes attached");
+        assert_eq!(fixes.len(), 1);
+        let repl = &fixes[0]["artifactChanges"][0]["replacements"][0];
+        assert_eq!(repl["deletedRegion"]["startLine"], 4);
+        assert_eq!(repl["insertedContent"]["text"], "\"gpt-5.4\"");
+    }
+
+    // -----------------------------------------------------------------------
+    // Existing should-detect fixtures round-trip verification (all 12 rules)
     // -----------------------------------------------------------------------
 
     #[test]
@@ -4764,6 +6480,29 @@ client.responses.create(model="o3", reasoning=cfg, store=False, input="hi")
             (RULE_ANTHROPIC_PROMPT_CACHE_MISSING, &[]),
             (RULE_OPENAI_RESPONSES_STORE_DEFAULT, &[]),
             (RULE_MODEL_REASONING_EFFORT_HIGH, &[]),
+            (RULE_MODEL_DEPRECATED, &[]),
+            (
+                RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
+                &[
+                    "02_from_import.py",
+                    "04_typescript_class.ts",
+                    "05_multiple_calls.py",
+                ],
+            ),
+            (
+                RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT,
+                &[
+                    "01_py_system_now_midstring.py",
+                    "02_py_system_uuid_end.py",
+                    "03_ts_system_isostring_mid.ts",
+                    "04_js_system_date_now.js",
+                    "05_py_system_literal_iso_timestamp.py",
+                    "06_py_system_literal_uuid.py",
+                    "07_ts_system_datetime_now_template.ts",
+                    "08_py_prompt_template_utcnow.py",
+                    "09_py_system_literal_hex_token.py",
+                ],
+            ),
         ];
 
         let mut total_fixed = 0usize;
@@ -4815,9 +6554,9 @@ client.responses.create(model="o3", reasoning=cfg, store=False, input="hi")
         }
 
         assert!(
-            total_fixed >= 50,
-            "expected at least 50 fixtures fixed cleanly across all 9 autofixers, got {total_fixed}"
+            total_fixed >= 60,
+            "expected at least 60 fixtures fixed cleanly across all 12 autofixers, got {total_fixed}"
         );
-        assert_eq!(total_expected_manual, 2);
+        assert_eq!(total_expected_manual, 14);
     }
 }

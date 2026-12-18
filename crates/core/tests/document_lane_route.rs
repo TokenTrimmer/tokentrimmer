@@ -285,6 +285,7 @@ fn lane_route(target: Option<&str>, fallbacks: Vec<String>, panel: Option<RouteP
             doc_compaction: false,
             document_lane: true,
             content_compress: false,
+            canonicalize_tools: false,
             redact: false,
             format_switch: None,
             diff: false,

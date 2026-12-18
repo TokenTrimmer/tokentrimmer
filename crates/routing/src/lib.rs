@@ -318,6 +318,16 @@ pub struct RouteAction {
     /// (back-compat, mirrors `compress`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub content_compress: bool,
+    /// Opt the matched request into **lossless deterministic tool-schema
+    /// canonicalization**: stably sort `tools` by tool name, recursively
+    /// canonicalize JSON Schema object keys, and preserve any trailing
+    /// Anthropic `cache_control` breakpoint on the last tool slot. Equivalent
+    /// to sending `X-TokenTrimmer-Canonicalize-Tools: 1`, applied across both
+    /// `/v1/chat/completions` and `/v1/messages` (which delegates to the chat
+    /// pipeline). **Off by default** — no behavior change unless a route
+    /// enables it; omitted from JSON when false (back-compat).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub canonicalize_tools: bool,
     /// Opt the matched request into the **request-redaction guardrail**
     /// (request-pass pipeline): a conservative SAFETY transform that replaces
     /// PII/secrets in the OUTBOUND request (user prose, system blocks,
@@ -1105,6 +1115,7 @@ mod tests {
                 doc_compaction: false,
                 document_lane: false,
                 content_compress: false,
+                canonicalize_tools: false,
                 redact: false,
                 traffic_pct: None,
                 shadow_model: None,
@@ -1829,6 +1840,7 @@ mod tests {
             doc_compaction: false,
             document_lane: false,
             content_compress: false,
+            canonicalize_tools: false,
             redact: false,
             traffic_pct: None,
             shadow_model: None,
@@ -1876,6 +1888,7 @@ mod tests {
             doc_compaction: false,
             document_lane: false,
             content_compress: false,
+            canonicalize_tools: false,
             redact: false,
             traffic_pct: None,
             shadow_model: None,
@@ -1915,6 +1928,7 @@ mod tests {
             doc_compaction: false,
             document_lane: false,
             content_compress: false,
+            canonicalize_tools: false,
             redact: false,
             traffic_pct: None,
             shadow_model: None,
@@ -2067,6 +2081,48 @@ mod tests {
         // A modifier-only route carrying ONLY content_compress is a valid effect.
         let modifier_only = RouteAction {
             content_compress: true,
+            ..Default::default()
+        };
+        assert!(crate::validate::validate_route_has_effect(&modifier_only).is_ok());
+    }
+
+    /// `canonicalize_tools` defaults to false, is omitted from JSON when false
+    /// (back-compat), `{"canonicalize_tools":true}` deserializes set, and a
+    /// `canonicalize_tools`-only modifier route (no target_model) is a valid effect.
+    #[test]
+    fn route_action_canonicalize_tools_defaults_false_omits_and_is_an_effect() {
+        let parsed: RouteAction = serde_json::from_str(r#"{"target_model":"m"}"#).unwrap();
+        assert!(
+            !parsed.canonicalize_tools,
+            "canonicalize_tools must default false"
+        );
+
+        let on: RouteAction = serde_json::from_str(r#"{"canonicalize_tools":true}"#).unwrap();
+        assert!(
+            on.canonicalize_tools,
+            "explicit true must deserialize as set"
+        );
+
+        let off = RouteAction {
+            target_model: Some("x".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&off).unwrap(),
+            r#"{"target_model":"x"}"#,
+            "canonicalize_tools:false must be omitted from the wire form"
+        );
+
+        let enabled = RouteAction {
+            canonicalize_tools: true,
+            ..off
+        };
+        assert!(serde_json::to_string(&enabled)
+            .unwrap()
+            .contains("\"canonicalize_tools\":true"));
+
+        let modifier_only = RouteAction {
+            canonicalize_tools: true,
             ..Default::default()
         };
         assert!(crate::validate::validate_route_has_effect(&modifier_only).is_ok());

@@ -295,6 +295,7 @@ export type RouteAction = {
   agentic_budget?: AgenticBudget | null;
   auto_pause?: boolean;
   batch?: boolean;
+  canonicalize_tools?: boolean;
   compress?: boolean;
   content_compress?: boolean;
   diff?: boolean;

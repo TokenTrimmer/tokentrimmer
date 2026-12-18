@@ -8,7 +8,7 @@
 TokenTrimmer is four products that ship together:
 
 - **Gateway** — [OpenAI-compatible](COMPATIBILITY.md) HTTP proxy with rule-based routing, two-layer caching (L1 Redis exact-match + L2 pgvector semantic), cross-provider failover with circuit breakers, and per-request cost telemetry via `x-tokentrimmer-*` response headers.
-- **Inspect** — Static analyzer that scans Python, TypeScript, and JavaScript codebases for token-waste patterns (30 Tier-1 rules, 9 AST-safe `--fix` autofixers: oversized prompts, missing prompt caching, Anthropic TTL ordering, unbounded agent loops, flagship models on classification work, …).
+- **Inspect** — Static analyzer that scans Python, TypeScript, and JavaScript codebases for token-waste patterns (30 Tier-1 rules, 12 AST-safe `--fix` autofixers + opt-in `--default-max-tokens`, HTML/SVG/Shields badge/SARIF reports, and native `.pre-commit-hooks.yaml` hooks).
 - **Plan** — Deterministic replay simulator that projects how a proposed config change would have affected cost, savings, and cache hit rate, with bootstrap confidence intervals.
 - **Reporting** — Dashboard, weekly digest, monthly PDF (closed-source, hosted-only).
 
@@ -18,7 +18,7 @@ This repo is the **open-source core** (Apache 2.0): the Gateway, the `tt` CLI, t
 
 ## Status
 
-Alpha. The open-source core is implemented and tested: the Gateway (routing, L1/L2 caching, failover), all 30 Tier-1 Inspect rules (with 9 deterministic AST-safe autofixers), the Plan replay engine, the full `tt` CLI, the MCP server, retrieval, and the three SDKs all ship from this repo, gated by CI (fmt, clippy `-D warnings`, tests, and a self-inspect run).
+Alpha. The open-source core is implemented and tested: the Gateway (routing, L1/L2 caching, failover), all 30 Tier-1 Inspect rules (with 12 deterministic AST-safe autofixers), the Plan replay engine, the full `tt` CLI, the MCP server, retrieval, and the three SDKs all ship from this repo, gated by CI (fmt, clippy `-D warnings`, tests, and a self-inspect run).
 
 Two things to know up front, so you don't find out the hard way:
 
@@ -52,9 +52,17 @@ cargo install --locked tt-cli
 # Scan a codebase for token waste
 tt inspect ./my-project --fail-on=high
 
-# Emit SARIF 2.1.0 for the GitHub Code Scanning / Security tab
-tt inspect ./my-project --format sarif > results.sarif
+# Standalone `tt-inspect`: AST-safe autofix preview/apply, reports, badges & pre-commit
+tt-inspect ./my-project --fix-dry-run          # unified diff preview (12 AST-safe autofixers)
+tt-inspect ./my-project --fix                  # apply fixes in place (+ optional --default-max-tokens 1024)
+tt-inspect ./my-project --format html > audit.html   # self-contained dark HTML audit report
+tt-inspect ./my-project --format badge > badge.json  # Shields.io Endpoint Schema JSON
+tt-inspect ./my-project --format svg > badge.svg     # inline SVG status badge
+tt-inspect ./my-project --fix-dry-run --format sarif > results.sarif  # SARIF 2.1.0 with artifactChanges
+tt-inspect init --pre-commit                   # scaffold budgets, GitHub Action, and .pre-commit-config.yaml
 ```
+
+For native [pre-commit](https://pre-commit.com/) integration, this repo ships a root [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) (`tt-inspect` and manual `tt-inspect-fix` hooks).
 
 ### Local development
 
