@@ -108,6 +108,14 @@ enum Command {
         /// With --from-db: telemetry window size in days.
         #[arg(long, default_value_t = 7)]
         window_days: i64,
+        /// Apply deterministic, AST-verified autofixes in place, then re-scan
+        /// and report applied vs remaining findings.
+        #[arg(long, conflicts_with_all = ["cost_diff", "suggest_plan"])]
+        fix: bool,
+        /// Preview deterministic autofixes as a unified diff without modifying
+        /// any files on disk.
+        #[arg(long, conflicts_with_all = ["cost_diff", "suggest_plan"])]
+        fix_dry_run: bool,
     },
     /// Replay historical telemetry against a proposed config and project
     /// cost/savings/cache-hit-rate impact with bootstrap confidence intervals.
@@ -1022,6 +1030,8 @@ async fn main() -> anyhow::Result<()> {
             from_db,
             org,
             window_days,
+            fix,
+            fix_dry_run,
         } => {
             if cost_diff {
                 run_cost_diff(
@@ -1041,7 +1051,14 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await?;
             } else {
-                run_inspect(&path, &fail_on, output.as_deref(), format.as_deref())?;
+                run_inspect(
+                    &path,
+                    &fail_on,
+                    output.as_deref(),
+                    format.as_deref(),
+                    fix,
+                    fix_dry_run,
+                )?;
             }
         }
         Command::Plan {
@@ -3256,18 +3273,43 @@ fn run_inspect(
     fail_on: &str,
     output: Option<&str>,
     format: Option<&str>,
+    fix: bool,
+    fix_dry_run: bool,
 ) -> anyhow::Result<()> {
+    use tt_inspect_cli::fix::{format_dry_run_output, format_fix_summary, FixMode};
     use tt_inspect_core::Severity;
+
+    if fix_dry_run {
+        let report = tt_inspect_cli::fix::fix_path(std::path::Path::new(path), FixMode::DryRun)?;
+        let diff_out = format_dry_run_output(&report);
+        match output {
+            Some(p) if !p.is_empty() && p != "-" => {
+                std::fs::write(p, &diff_out)
+                    .map_err(|e| anyhow::anyhow!("failed to write diff preview to {p}: {e}"))?;
+                tt_cli::ui::note(&format!("wrote dry-run diff preview to {p}"));
+            }
+            _ => {
+                print!("{diff_out}");
+            }
+        }
+        eprint!("{}", format_fix_summary(&report));
+        return Ok(());
+    }
 
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
-    let mut engine = tt_inspect_core::Engine::new();
-    // Register all 10 P0 production rules.
-    for rule in tt_inspect_rules_tier1::all_rules() {
-        engine.add_rule(rule);
-    }
-
-    let findings = engine.scan(std::path::Path::new(path));
+    let findings = if fix {
+        let report = tt_inspect_cli::fix::fix_path(std::path::Path::new(path), FixMode::Apply)?;
+        eprint!("{}", format_fix_summary(&report));
+        report.remaining_findings
+    } else {
+        let mut engine = tt_inspect_core::Engine::new();
+        // Register all P0 production rules.
+        for rule in tt_inspect_rules_tier1::all_rules() {
+            engine.add_rule(rule);
+        }
+        engine.scan(std::path::Path::new(path))
+    };
 
     let formatted = match inspect_output_format(format, output)? {
         OutputFormat::Json => tt_inspect_core::output::format_json(&findings),

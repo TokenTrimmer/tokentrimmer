@@ -1,0 +1,2913 @@
+//! Deterministic, AST-verified autofix engine for `tt-inspect --fix` and
+//! `tt-inspect --fix-dry-run`.
+//!
+//! Supported deterministic autofixers (Python, TypeScript, JavaScript):
+//! 1. `cache-openai-prompt-cache-key-missing`: inserts a stable kebab-case
+//!    `prompt_cache_key` derived from the file path into OpenAI
+//!    `chat.completions.create(...)` / `responses.create(...)` calls.
+//! 2. `cache-non-deterministic-tools`: wraps unambiguous unordered `tools`
+//!    expressions (`list(X.values())`, `X.values()`, `list(set(X))`,
+//!    `[*set(X)]`, `Object.values(X)`, `[...new Set(X)]`,
+//!    `Array.from(new Set(X))`, `X.filter(...)`) with deterministic sorting.
+//! 3. `cache-anthropic-breakpoint-overflow`: trims excess middle
+//!    `cache_control` breakpoints on Anthropic calls with >4 breakpoints,
+//!    preserving the first 2 (static tools/system prefix) and last 2 (latest
+//!    conversation turns).
+//! 4. `output-n-greater-than-one`: replaces literal integer `n > 1` /
+//!    `candidate_count > 1` / `candidateCount > 1` arguments inside LLM calls
+//!    with `1`.
+//!
+//! Safety invariants:
+//! - Only patches unambiguous AST shapes; complex or uncertain expressions are
+//!   left untouched and reported in [`FixReport::skipped_manual`].
+//! - Edits are validated for strict non-overlap and applied in reverse byte
+//!   order.
+//! - Every patched file is re-parsed with tree-sitter (`parse_cached`) before
+//!   being accepted; if syntax errors increase relative to the original AST,
+//!   the entire file patch is rolled back cleanly.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use tt_inspect_core::parse::parse_cached;
+use tt_inspect_core::tree_sitter::{Node, Tree};
+use tt_inspect_core::{Engine, Finding, Language};
+
+/// Rule IDs with deterministic autofix support.
+pub const SUPPORTED_AUTOFIX_RULES: &[&str] = &[
+    RULE_OPENAI_CACHE_KEY,
+    RULE_NON_DETERMINISTIC_TOOLS,
+    RULE_ANTHROPIC_BREAKPOINT_OVERFLOW,
+    RULE_OUTPUT_N_GT_ONE,
+];
+
+const RULE_OPENAI_CACHE_KEY: &str = "cache-openai-prompt-cache-key-missing";
+const RULE_NON_DETERMINISTIC_TOOLS: &str = "cache-non-deterministic-tools";
+const RULE_ANTHROPIC_BREAKPOINT_OVERFLOW: &str = "cache-anthropic-breakpoint-overflow";
+const RULE_OUTPUT_N_GT_ONE: &str = "output-n-greater-than-one";
+
+const MAX_ANTHROPIC_BREAKPOINTS: usize = 4;
+const DIFF_CONTEXT_LINES: usize = 3;
+
+const JS_SORT_SUFFIX: &str =
+    r#".toSorted((a, b) => String(a?.name ?? "").localeCompare(String(b?.name ?? "")))"#;
+
+/// Controls whether autofixes are written to disk or only previewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixMode {
+    /// Apply validated patches to disk in place and re-scan.
+    Apply,
+    /// Compute patches and unified diffs in memory without modifying disk.
+    DryRun,
+}
+
+/// A single atomic UTF-8 byte-range replacement in a source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    /// Inclusive start byte offset in the original source.
+    pub start: usize,
+    /// Exclusive end byte offset in the original source.
+    pub end: usize,
+    /// Replacement UTF-8 text.
+    pub replacement: String,
+    /// Rule ID that emitted this edit.
+    pub rule_id: String,
+    /// Short human-readable summary of the change.
+    pub description: String,
+}
+
+/// A finding that was intentionally left untouched for manual review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedFinding {
+    pub file: String,
+    pub line: u32,
+    pub rule_id: String,
+    pub reason: String,
+}
+
+/// Result of autofixing a single source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFixResult {
+    pub path: PathBuf,
+    pub original: String,
+    pub fixed: String,
+    pub applied_edits: Vec<TextEdit>,
+    /// Unified-style line diff preview with file header, line numbers, and rule IDs.
+    pub diff: String,
+    /// `true` iff the fixed content was written to disk (`FixMode::Apply`).
+    pub written: bool,
+}
+
+/// Outcome of applying autofixes to a single in-memory source string.
+#[derive(Debug, Clone)]
+pub struct SourceFixOutcome {
+    pub fixed: String,
+    pub applied_edits: Vec<TextEdit>,
+    pub skipped_manual: Vec<SkippedFinding>,
+    pub diff: String,
+    pub rolled_back_on_syntax_error: bool,
+}
+
+/// Aggregate result of running autofix across a file or directory.
+#[derive(Debug, Clone)]
+pub struct FixReport {
+    pub mode: FixMode,
+    pub initial_findings: Vec<Finding>,
+    pub file_fixes: Vec<FileFixResult>,
+    pub skipped_manual: Vec<SkippedFinding>,
+    pub remaining_findings: Vec<Finding>,
+}
+
+impl FixReport {
+    /// Total number of individual edits applied (or planned in dry-run).
+    #[must_use]
+    pub fn total_edits(&self) -> usize {
+        self.file_fixes.iter().map(|f| f.applied_edits.len()).sum()
+    }
+
+    /// Number of files modified (or that would be modified in dry-run).
+    #[must_use]
+    pub fn files_changed(&self) -> usize {
+        self.file_fixes.len()
+    }
+}
+
+/// Output of [`apply_edits_with_ast_guard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstGuardedApply {
+    pub fixed: String,
+    pub applied: Vec<TextEdit>,
+    pub skipped_conflicts: Vec<TextEdit>,
+}
+
+/// Failure modes for [`apply_edits_with_ast_guard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AstGuardError {
+    /// Original source could not be parsed by tree-sitter.
+    OriginalParseFailed(String),
+    /// Patched source could not be parsed by tree-sitter.
+    PatchedParseFailed(String),
+    /// Patched source introduced new tree-sitter syntax errors.
+    SyntaxErrorsIncreased {
+        original_errors: usize,
+        patched_errors: usize,
+    },
+}
+
+/// Build an [`Engine`] loaded with all Tier-1 rules.
+#[must_use]
+pub fn default_engine() -> Engine {
+    let mut engine = Engine::new();
+    for rule in tt_inspect_rules_tier1::all_rules() {
+        engine.add_rule(rule);
+    }
+    engine
+}
+
+/// Scan `path` with Tier-1 rules, compute deterministic AST-verified patches,
+/// write them if `mode == FixMode::Apply`, and re-scan to report remaining
+/// findings.
+pub fn fix_path(path: &Path, mode: FixMode) -> anyhow::Result<FixReport> {
+    let engine = default_engine();
+    let initial_findings = engine.scan(path);
+
+    let mut by_file: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
+    for finding in &initial_findings {
+        by_file
+            .entry(finding.file.clone())
+            .or_default()
+            .push(finding.clone());
+    }
+
+    let mut file_fixes = Vec::new();
+    let mut skipped_manual = Vec::new();
+    let mut in_memory_fixed: HashMap<String, (Language, String)> = HashMap::new();
+
+    for (file_str, file_findings) in &by_file {
+        let file_path = PathBuf::from(file_str);
+        let lang = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(Language::from_extension);
+
+        let Some(language) = lang.filter(|l| {
+            matches!(
+                l,
+                Language::Python | Language::Typescript | Language::Javascript
+            )
+        }) else {
+            for f in file_findings {
+                skipped_manual.push(SkippedFinding {
+                    file: f.file.clone(),
+                    line: f.line,
+                    rule_id: f.rule_id.clone(),
+                    reason: "unsupported language for AST autofix".to_string(),
+                });
+            }
+            continue;
+        };
+
+        let original = match std::fs::read_to_string(&file_path) {
+            Ok(s) => s,
+            Err(e) => {
+                for f in file_findings {
+                    skipped_manual.push(SkippedFinding {
+                        file: f.file.clone(),
+                        line: f.line,
+                        rule_id: f.rule_id.clone(),
+                        reason: format!("failed to read file: {e}"),
+                    });
+                }
+                continue;
+            }
+        };
+
+        let outcome = fix_source(&original, language, file_str, file_findings);
+        skipped_manual.extend(outcome.skipped_manual);
+
+        if !outcome.applied_edits.is_empty() && outcome.fixed != original {
+            let written = if mode == FixMode::Apply {
+                std::fs::write(&file_path, &outcome.fixed).map_err(|e| {
+                    anyhow::anyhow!("failed to write fixed file {}: {e}", file_path.display())
+                })?;
+                true
+            } else {
+                false
+            };
+
+            in_memory_fixed.insert(file_str.clone(), (language, outcome.fixed.clone()));
+            file_fixes.push(FileFixResult {
+                path: file_path,
+                original,
+                fixed: outcome.fixed,
+                applied_edits: outcome.applied_edits,
+                diff: outcome.diff,
+                written,
+            });
+        }
+    }
+
+    let remaining_findings = match mode {
+        FixMode::Apply => engine.scan(path),
+        FixMode::DryRun => rescan_in_memory(&initial_findings, &in_memory_fixed),
+    };
+
+    Ok(FixReport {
+        mode,
+        initial_findings,
+        file_fixes,
+        skipped_manual,
+        remaining_findings,
+    })
+}
+
+/// Re-evaluate rules in memory for dry-run modified files while keeping
+/// unmodified files' initial findings intact.
+fn rescan_in_memory(
+    initial_findings: &[Finding],
+    modified: &HashMap<String, (Language, String)>,
+) -> Vec<Finding> {
+    let rules = tt_inspect_rules_tier1::all_rules();
+    let mut remaining: Vec<Finding> = initial_findings
+        .iter()
+        .filter(|f| !modified.contains_key(&f.file))
+        .cloned()
+        .collect();
+
+    for (file_str, (lang, fixed_src)) in modified {
+        for rule in &rules {
+            if !rule.supported_languages().contains(lang) {
+                continue;
+            }
+            remaining.extend(rule.check(fixed_src, *lang, file_str));
+        }
+    }
+
+    remaining.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    remaining
+}
+
+/// Compute and AST-verify deterministic autofixes for a single source string
+/// given the findings emitted for it.
+#[must_use]
+pub fn fix_source(
+    source: &str,
+    language: Language,
+    path: &str,
+    findings: &[Finding],
+) -> SourceFixOutcome {
+    if !matches!(
+        language,
+        Language::Python | Language::Typescript | Language::Javascript
+    ) {
+        let skipped = findings
+            .iter()
+            .map(|f| SkippedFinding {
+                file: f.file.clone(),
+                line: f.line,
+                rule_id: f.rule_id.clone(),
+                reason: "unsupported language for AST autofix".to_string(),
+            })
+            .collect();
+        return SourceFixOutcome {
+            fixed: source.to_string(),
+            applied_edits: Vec::new(),
+            skipped_manual: skipped,
+            diff: String::new(),
+            rolled_back_on_syntax_error: false,
+        };
+    }
+
+    let Ok(tree) = parse_cached(source, language) else {
+        let skipped = findings
+            .iter()
+            .map(|f| SkippedFinding {
+                file: f.file.clone(),
+                line: f.line,
+                rule_id: f.rule_id.clone(),
+                reason: "failed to parse source with tree-sitter".to_string(),
+            })
+            .collect();
+        return SourceFixOutcome {
+            fixed: source.to_string(),
+            applied_edits: Vec::new(),
+            skipped_manual: skipped,
+            diff: String::new(),
+            rolled_back_on_syntax_error: false,
+        };
+    };
+
+    let call_nodes = collect_call_nodes(&tree, source);
+    let mut candidate_edits: Vec<TextEdit> = Vec::new();
+    let mut skipped_manual: Vec<SkippedFinding> = Vec::new();
+    let mut handled_calls: HashSet<(&str, usize, usize)> = HashSet::new();
+    let mut openai_key_ordinal = 0usize;
+
+    let mut ordered_findings: Vec<&Finding> = findings.iter().collect();
+    ordered_findings.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.rule_id.cmp(&b.rule_id)));
+
+    for finding in ordered_findings {
+        match finding.rule_id.as_str() {
+            RULE_OPENAI_CACHE_KEY => {
+                match plan_openai_prompt_cache_key_fix(
+                    source,
+                    language,
+                    Path::new(path),
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                    &mut openai_key_ordinal,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_NON_DETERMINISTIC_TOOLS => {
+                match plan_non_deterministic_tools_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_ANTHROPIC_BREAKPOINT_OVERFLOW => {
+                match plan_anthropic_breakpoint_overflow_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edits) => candidate_edits.extend(edits),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OUTPUT_N_GT_ONE => {
+                match plan_output_n_gt_one_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edits) => candidate_edits.extend(edits),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            _ => {
+                skipped_manual.push(SkippedFinding {
+                    file: finding.file.clone(),
+                    line: finding.line,
+                    rule_id: finding.rule_id.clone(),
+                    reason: "no deterministic autofixer for rule (manual review required)"
+                        .to_string(),
+                });
+            }
+        }
+    }
+
+    if candidate_edits.is_empty() {
+        return SourceFixOutcome {
+            fixed: source.to_string(),
+            applied_edits: Vec::new(),
+            skipped_manual,
+            diff: String::new(),
+            rolled_back_on_syntax_error: false,
+        };
+    }
+
+    match apply_edits_with_ast_guard(source, language, candidate_edits.clone()) {
+        Ok(result) => {
+            for conflict in result.skipped_conflicts {
+                let line = byte_offset_to_line(source, conflict.start);
+                skipped_manual.push(SkippedFinding {
+                    file: path.to_string(),
+                    line,
+                    rule_id: conflict.rule_id,
+                    reason: "overlapping edit skipped for safety".to_string(),
+                });
+            }
+            let diff = if result.fixed != source {
+                format_unified_diff(path, source, &result.fixed, &result.applied)
+            } else {
+                String::new()
+            };
+            SourceFixOutcome {
+                fixed: result.fixed,
+                applied_edits: result.applied,
+                skipped_manual,
+                diff,
+                rolled_back_on_syntax_error: false,
+            }
+        }
+        Err(err) => {
+            let reason = match err {
+                AstGuardError::OriginalParseFailed(e) => {
+                    format!("original AST parse failed ({e}); patch rolled back")
+                }
+                AstGuardError::PatchedParseFailed(e) => {
+                    format!("patched AST parse failed ({e}); patch rolled back")
+                }
+                AstGuardError::SyntaxErrorsIncreased {
+                    original_errors,
+                    patched_errors,
+                } => format!(
+                    "patched file increased tree-sitter syntax errors ({original_errors} -> {patched_errors}); patch rolled back"
+                ),
+            };
+            let mut reported_rules: HashSet<(String, u32)> = HashSet::new();
+            for edit in candidate_edits {
+                let line = byte_offset_to_line(source, edit.start);
+                if reported_rules.insert((edit.rule_id.clone(), line)) {
+                    skipped_manual.push(SkippedFinding {
+                        file: path.to_string(),
+                        line,
+                        rule_id: edit.rule_id,
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            SourceFixOutcome {
+                fixed: source.to_string(),
+                applied_edits: Vec::new(),
+                skipped_manual,
+                diff: String::new(),
+                rolled_back_on_syntax_error: true,
+            }
+        }
+    }
+}
+
+/// Validate non-overlapping byte ranges, apply edits in reverse byte order,
+/// and re-parse with tree-sitter to ensure syntax errors do not increase.
+pub fn apply_edits_with_ast_guard(
+    source: &str,
+    language: Language,
+    mut edits: Vec<TextEdit>,
+) -> Result<AstGuardedApply, AstGuardError> {
+    let orig_tree = parse_cached(source, language)
+        .map_err(|e| AstGuardError::OriginalParseFailed(e.to_string()))?;
+    let orig_has_error = orig_tree.root_node().has_error();
+    let orig_error_count = count_syntax_errors(&orig_tree);
+
+    edits.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+
+    let mut accepted: Vec<TextEdit> = Vec::with_capacity(edits.len());
+    let mut skipped_conflicts: Vec<TextEdit> = Vec::new();
+
+    for edit in edits {
+        if edit.start > edit.end
+            || edit.end > source.len()
+            || !source.is_char_boundary(edit.start)
+            || !source.is_char_boundary(edit.end)
+        {
+            skipped_conflicts.push(edit);
+            continue;
+        }
+        if let Some(prev) = accepted.last() {
+            let overlaps =
+                edit.start < prev.end || (prev.start == prev.end && edit.start == prev.start);
+            if overlaps {
+                skipped_conflicts.push(edit);
+                continue;
+            }
+        }
+        accepted.push(edit);
+    }
+
+    let mut fixed = source.to_string();
+    // Apply strictly in reverse byte-offset order so earlier offsets stay valid.
+    for edit in accepted.iter().rev() {
+        fixed.replace_range(edit.start..edit.end, &edit.replacement);
+    }
+
+    let patched_tree = parse_cached(&fixed, language)
+        .map_err(|e| AstGuardError::PatchedParseFailed(e.to_string()))?;
+    let patched_has_error = patched_tree.root_node().has_error();
+    let patched_error_count = count_syntax_errors(&patched_tree);
+
+    if (!orig_has_error && patched_has_error) || patched_error_count > orig_error_count {
+        return Err(AstGuardError::SyntaxErrorsIncreased {
+            original_errors: orig_error_count,
+            patched_errors: patched_error_count,
+        });
+    }
+
+    Ok(AstGuardedApply {
+        fixed,
+        applied: accepted,
+        skipped_conflicts,
+    })
+}
+
+fn count_syntax_errors(tree: &Tree) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            count += 1;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// AST call-node collection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct CallNode<'a> {
+    node: Node<'a>,
+    callee: &'a str,
+    start_line: u32,
+    callee_end_line: u32,
+}
+
+fn collect_call_nodes<'a>(tree: &'a Tree, source: &'a str) -> Vec<CallNode<'a>> {
+    let src = source.as_bytes();
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call" || node.kind() == "call_expression" {
+            if let Some(func) = node.child_by_field_name("function") {
+                let callee = func.utf8_text(src).unwrap_or("");
+                out.push(CallNode {
+                    node,
+                    callee,
+                    start_line: node.start_position().row as u32 + 1,
+                    callee_end_line: func.end_position().row as u32 + 1,
+                });
+            }
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node<'a>> = node.children(&mut cursor).collect();
+        // Push in reverse so stack pops left-to-right (source byte order).
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    out.sort_by_key(|c| (c.node.start_byte(), c.node.end_byte()));
+    out
+}
+
+fn unquote_string_literal(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn pair_key_name<'a>(pair: Node<'a>, source: &'a str) -> Option<&'a str> {
+    let key = pair.child_by_field_name("key")?;
+    let raw = key.utf8_text(source.as_bytes()).ok()?.trim();
+    match key.kind() {
+        "property_identifier" | "identifier" => Some(raw),
+        "string" => unquote_string_literal(raw),
+        _ => unquote_string_literal(raw),
+    }
+}
+
+fn non_comment_named_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .collect()
+}
+
+fn line_ending_at(source: &str, byte_pos: usize) -> &'static str {
+    if let Some(rel) = source[byte_pos..].find('\n') {
+        let abs = byte_pos + rel;
+        if abs > 0 && source.as_bytes()[abs - 1] == b'\r' {
+            return "\r\n";
+        }
+    }
+    "\n"
+}
+
+fn line_indent_at(source: &str, byte_pos: usize) -> &str {
+    let start = line_start_byte(source, byte_pos);
+    let bytes = source.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    &source[start..i]
+}
+
+fn line_start_byte(source: &str, byte_pos: usize) -> usize {
+    let clamped = byte_pos.min(source.len());
+    match source[..clamped].rfind('\n') {
+        Some(nl) => nl + 1,
+        None => 0,
+    }
+}
+
+fn byte_offset_to_line(source: &str, byte_pos: usize) -> u32 {
+    let clamped = byte_pos.min(source.len());
+    source[..clamped].bytes().filter(|&b| b == b'\n').count() as u32 + 1
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 1: cache-openai-prompt-cache-key-missing
+// ---------------------------------------------------------------------------
+
+/// Derive a deterministic, sanitized kebab-case `prompt_cache_key`
+/// (`[a-z0-9-]`, <= 64 chars) from `path` (and `ordinal` when a file has
+/// multiple flagged calls).
+///
+/// Example: `src/agents/triage.py` (ordinal 0) -> `"triage-v1"`.
+#[must_use]
+pub fn derive_prompt_cache_key(path: &Path, ordinal: usize) -> String {
+    const GENERIC_STEMS: &[&str] = &["index", "main", "app", "client", "__init__", "mod", "lib"];
+    const GENERIC_PARENTS: &[&str] = &["src", "lib", "app", "pkg", "packages", "apps"];
+
+    let raw_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_kebab)
+        .unwrap_or_default();
+
+    let use_parent = raw_stem.is_empty() || GENERIC_STEMS.contains(&raw_stem.as_str());
+    let parent_name = if use_parent {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.starts_with('.'))
+            .map(sanitize_kebab)
+            .filter(|s| !s.is_empty() && !GENERIC_PARENTS.contains(&s.as_str()))
+    } else {
+        None
+    };
+
+    let mut base = if let Some(parent) = parent_name {
+        parent
+    } else if !raw_stem.is_empty() && raw_stem != "init" {
+        raw_stem
+    } else {
+        "openai-prompt".to_string()
+    };
+
+    if base.len() > 48 {
+        base.truncate(48);
+        base = base.trim_end_matches('-').to_string();
+    }
+    if base.is_empty() {
+        base = "openai-prompt".to_string();
+    }
+
+    if ordinal == 0 {
+        format!("{base}-v1")
+    } else {
+        let num = ordinal + 1;
+        format!("{base}-{num}-v1")
+    }
+}
+
+fn sanitize_kebab(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_alphanumeric() {
+            out.push(lc);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn is_openai_cache_key_callee(callee: &str) -> bool {
+    callee.ends_with("chat.completions.create") || callee.ends_with("responses.create")
+}
+
+fn plan_openai_prompt_cache_key_fix<'a>(
+    source: &'a str,
+    language: Language,
+    path: &Path,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    ordinal: &mut usize,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_openai_cache_key_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_OPENAI_CACHE_KEY,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate unambiguous OpenAI call node in AST".to_string())?;
+
+    let span = (call.node.start_byte(), call.node.end_byte());
+    let key = derive_prompt_cache_key(path, *ordinal);
+
+    let edit = match language {
+        Language::Python => plan_openai_key_python(source, call.node, &key)?,
+        Language::Typescript | Language::Javascript => plan_openai_key_js(source, call.node, &key)?,
+        Language::Markdown => return Err("unsupported language".to_string()),
+    };
+
+    handled.insert((RULE_OPENAI_CACHE_KEY, span.0, span.1));
+    *ordinal += 1;
+    Ok(edit)
+}
+
+fn plan_openai_key_python(source: &str, call: Node<'_>, key: &str) -> Result<TextEdit, String> {
+    let args = call
+        .child_by_field_name("arguments")
+        .ok_or_else(|| "Python call missing argument_list".to_string())?;
+    let args_bytes = source.as_bytes();
+    if args.start_byte() >= args_bytes.len() || args_bytes[args.start_byte()] != b'(' {
+        return Err("Python argument_list does not begin with '('".to_string());
+    }
+
+    let children = non_comment_named_children(args);
+    // Reject if a positional argument exists (inserting a keyword arg before a
+    // positional argument is a Python SyntaxError).
+    let has_positional = children
+        .iter()
+        .any(|c| !matches!(c.kind(), "keyword_argument" | "dictionary_splat"));
+    if has_positional {
+        return Err("Python call contains positional arguments; skipping for safety".to_string());
+    }
+
+    // Double-check we don't already have prompt_cache_key.
+    for child in &children {
+        if child.kind() == "keyword_argument" {
+            if let Some(name) = child.child_by_field_name("name") {
+                if name.utf8_text(args_bytes).ok() == Some("prompt_cache_key") {
+                    return Err("prompt_cache_key already present".to_string());
+                }
+            }
+        }
+    }
+
+    let open_paren_after = args.start_byte() + 1;
+    let first_child = children.first().copied();
+    let nl = line_ending_at(source, open_paren_after);
+
+    let (insert_pos, replacement) = if let Some(first) = first_child {
+        let between = &source[open_paren_after..first.start_byte()];
+        if let Some(rel_nl) = between.find('\n') {
+            let after_nl = open_paren_after + rel_nl + 1;
+            let indent = line_indent_at(source, first.start_byte());
+            let indent_str = if indent.is_empty() {
+                format!("{}    ", line_indent_at(source, call.start_byte()))
+            } else {
+                indent.to_string()
+            };
+            (
+                after_nl,
+                format!("{indent_str}prompt_cache_key=\"{key}\",{nl}"),
+            )
+        } else {
+            // Single-line call: `create(model="...", tools=...)`
+            let mut pos = open_paren_after;
+            while pos < first.start_byte() && matches!(args_bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            (pos, format!("prompt_cache_key=\"{key}\", "))
+        }
+    } else {
+        return Err("Python call has empty argument list".to_string());
+    };
+
+    Ok(TextEdit {
+        start: insert_pos,
+        end: insert_pos,
+        replacement,
+        rule_id: RULE_OPENAI_CACHE_KEY.to_string(),
+        description: format!("add prompt_cache_key=\"{key}\""),
+    })
+}
+
+fn plan_openai_key_js(source: &str, call: Node<'_>, key: &str) -> Result<TextEdit, String> {
+    let args = call
+        .child_by_field_name("arguments")
+        .ok_or_else(|| "JS/TS call missing arguments node".to_string())?;
+    let arg_children = non_comment_named_children(args);
+    let first_arg = arg_children
+        .first()
+        .copied()
+        .ok_or_else(|| "JS/TS call has no arguments".to_string())?;
+
+    if first_arg.kind() != "object" {
+        return Err(
+            "first argument is not an object literal; cannot safely insert prompt_cache_key"
+                .to_string(),
+        );
+    }
+
+    let bytes = source.as_bytes();
+    if first_arg.start_byte() >= bytes.len() || bytes[first_arg.start_byte()] != b'{' {
+        return Err("JS/TS object literal does not begin with '{'".to_string());
+    }
+
+    let props = non_comment_named_children(first_arg);
+    for prop in &props {
+        match prop.kind() {
+            "pair" => {
+                if pair_key_name(*prop, source) == Some("prompt_cache_key") {
+                    return Err("prompt_cache_key already present".to_string());
+                }
+            }
+            "shorthand_property_identifier" => {
+                if prop.utf8_text(bytes).ok() == Some("prompt_cache_key") {
+                    return Err("prompt_cache_key already present".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let open_brace_after = first_arg.start_byte() + 1;
+    let first_prop = props
+        .first()
+        .copied()
+        .ok_or_else(|| "JS/TS payload object is empty".to_string())?;
+    let nl = line_ending_at(source, open_brace_after);
+
+    let between = &source[open_brace_after..first_prop.start_byte()];
+    let (insert_pos, replacement) = if let Some(rel_nl) = between.find('\n') {
+        let after_nl = open_brace_after + rel_nl + 1;
+        let indent = line_indent_at(source, first_prop.start_byte());
+        let indent_str = if indent.is_empty() {
+            format!("{}  ", line_indent_at(source, call.start_byte()))
+        } else {
+            indent.to_string()
+        };
+        (
+            after_nl,
+            format!("{indent_str}prompt_cache_key: \"{key}\",{nl}"),
+        )
+    } else if bytes.get(open_brace_after) == Some(&b' ') {
+        (open_brace_after, format!(" prompt_cache_key: \"{key}\","))
+    } else {
+        (open_brace_after, format!("prompt_cache_key: \"{key}\", "))
+    };
+
+    Ok(TextEdit {
+        start: insert_pos,
+        end: insert_pos,
+        replacement,
+        rule_id: RULE_OPENAI_CACHE_KEY.to_string(),
+        description: format!("add prompt_cache_key: \"{key}\""),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 2: cache-non-deterministic-tools
+// ---------------------------------------------------------------------------
+
+fn is_non_deterministic_tools_callee(callee: &str) -> bool {
+    callee.ends_with("messages.create")
+        || callee.ends_with("messages.stream")
+        || callee.ends_with("chat.completions.create")
+        || callee.ends_with("responses.create")
+}
+
+fn plan_non_deterministic_tools_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_non_deterministic_tools_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_NON_DETERMINISTIC_TOOLS,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate flagged LLM call node in AST".to_string())?;
+
+    let tools_val = find_tools_value_node(source, call.node, language)
+        .ok_or_else(|| "could not locate unambiguous `tools` argument node".to_string())?;
+
+    let replacement = match language {
+        Language::Python => rewrite_python_tools_expr(source, tools_val),
+        Language::Typescript | Language::Javascript => rewrite_js_tools_expr(source, tools_val),
+        Language::Markdown => None,
+    }
+    .ok_or_else(|| {
+        "complex or dynamic `tools` expression (comprehension/spread/etc.); requires manual refactor"
+            .to_string()
+    })?;
+
+    handled.insert((
+        RULE_NON_DETERMINISTIC_TOOLS,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+
+    Ok(TextEdit {
+        start: tools_val.start_byte(),
+        end: tools_val.end_byte(),
+        replacement,
+        rule_id: RULE_NON_DETERMINISTIC_TOOLS.to_string(),
+        description: "sort `tools` deterministically by tool name".to_string(),
+    })
+}
+
+fn find_tools_value_node<'a>(
+    source: &'a str,
+    call: Node<'a>,
+    language: Language,
+) -> Option<Node<'a>> {
+    let args = call.child_by_field_name("arguments")?;
+    let bytes = source.as_bytes();
+
+    match language {
+        Language::Python => {
+            for child in non_comment_named_children(args) {
+                if child.kind() == "keyword_argument" {
+                    let name = child.child_by_field_name("name")?;
+                    if name.utf8_text(bytes).ok() == Some("tools") {
+                        return child.child_by_field_name("value");
+                    }
+                } else if child.kind() == "dictionary_splat" {
+                    if let Some(dict) = non_comment_named_children(child)
+                        .into_iter()
+                        .find(|n| n.kind() == "dictionary")
+                    {
+                        for pair in non_comment_named_children(dict) {
+                            if pair.kind() == "pair" && pair_key_name(pair, source) == Some("tools")
+                            {
+                                return pair.child_by_field_name("value");
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Language::Typescript | Language::Javascript => {
+            let first_arg = non_comment_named_children(args).into_iter().next()?;
+            if first_arg.kind() != "object" {
+                return None;
+            }
+            for prop in non_comment_named_children(first_arg) {
+                if prop.kind() == "pair" && pair_key_name(prop, source) == Some("tools") {
+                    return prop.child_by_field_name("value");
+                }
+            }
+            None
+        }
+        Language::Markdown => None,
+    }
+}
+
+fn is_python_values_call(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "call" {
+        return false;
+    }
+    let Some(func) = node.child_by_field_name("function") else {
+        return false;
+    };
+    if func.kind() != "attribute" {
+        return false;
+    }
+    let Some(attr) = func.child_by_field_name("attribute") else {
+        return false;
+    };
+    if attr.utf8_text(source.as_bytes()).ok() != Some("values") {
+        return false;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return false;
+    };
+    non_comment_named_children(args).is_empty()
+}
+
+fn is_python_set_call(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "call" {
+        return false;
+    }
+    let Some(func) = node.child_by_field_name("function") else {
+        return false;
+    };
+    if func.utf8_text(source.as_bytes()).ok() != Some("set") {
+        return false;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return false;
+    };
+    let arg_children = non_comment_named_children(args);
+    arg_children.len() == 1
+        && !matches!(
+            arg_children[0].kind(),
+            "keyword_argument" | "dictionary_splat" | "list_splat"
+        )
+}
+
+fn rewrite_python_tools_expr(source: &str, expr: Node<'_>) -> Option<String> {
+    if expr.has_error() {
+        return None;
+    }
+    let bytes = source.as_bytes();
+
+    // Case 1: `X.values()`
+    if is_python_values_call(expr, source) {
+        let inner = expr.utf8_text(bytes).ok()?.trim();
+        return Some(format!(
+            "sorted({inner}, key=lambda t: t.get(\"name\", \"\"))"
+        ));
+    }
+
+    // Case 2: `set(X)`
+    if is_python_set_call(expr, source) {
+        let inner = expr.utf8_text(bytes).ok()?.trim();
+        return Some(format!(
+            "sorted({inner}, key=lambda t: t.get(\"name\", \"\"))"
+        ));
+    }
+
+    // Case 3: `list(X.values())` or `list(set(X))`
+    if expr.kind() == "call" {
+        let func = expr.child_by_field_name("function")?;
+        if func.utf8_text(bytes).ok() == Some("list") {
+            let args = expr.child_by_field_name("arguments")?;
+            let arg_children = non_comment_named_children(args);
+            if arg_children.len() == 1 {
+                let inner_node = arg_children[0];
+                if is_python_values_call(inner_node, source)
+                    || is_python_set_call(inner_node, source)
+                {
+                    let inner = inner_node.utf8_text(bytes).ok()?.trim();
+                    return Some(format!(
+                        "sorted({inner}, key=lambda t: t.get(\"name\", \"\"))"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Case 4: `[*set(X)]` or `[*X.values()]`
+    // Note: in tree-sitter-python, `*set(X)` inside `[...]` can parse either as
+    // `(list (list_splat (call ...)))` or as
+    // `(list (call function: (list_splat (identifier)) arguments: ...))`.
+    if expr.kind() == "list" {
+        let elems = non_comment_named_children(expr);
+        if elems.len() == 1 {
+            let elem = elems[0];
+            if elem.kind() == "list_splat" {
+                let splat_children = non_comment_named_children(elem);
+                if splat_children.len() == 1 {
+                    let inner_node = splat_children[0];
+                    if is_python_set_call(inner_node, source)
+                        || is_python_values_call(inner_node, source)
+                    {
+                        let inner = inner_node.utf8_text(bytes).ok()?.trim();
+                        return Some(format!(
+                            "sorted({inner}, key=lambda t: t.get(\"name\", \"\"))"
+                        ));
+                    }
+                }
+            } else if elem.kind() == "call" {
+                let elem_text = elem.utf8_text(bytes).ok()?.trim();
+                if let Some(stripped) = elem_text.strip_prefix('*') {
+                    let func = elem.child_by_field_name("function")?;
+                    let args = elem.child_by_field_name("arguments")?;
+                    let arg_children = non_comment_named_children(args);
+                    let is_splat_set = func.kind() == "list_splat"
+                        && non_comment_named_children(func)
+                            .first()
+                            .and_then(|n| n.utf8_text(bytes).ok())
+                            == Some("set")
+                        && arg_children.len() == 1
+                        && !matches!(
+                            arg_children[0].kind(),
+                            "keyword_argument" | "dictionary_splat" | "list_splat"
+                        );
+                    let is_splat_values = func.kind() == "attribute"
+                        && func
+                            .child_by_field_name("attribute")
+                            .and_then(|a| a.utf8_text(bytes).ok())
+                            == Some("values")
+                        && arg_children.is_empty();
+                    if is_splat_set || is_splat_values {
+                        let inner = stripped.trim();
+                        return Some(format!(
+                            "sorted({inner}, key=lambda t: t.get(\"name\", \"\"))"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_js_new_set(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "new_expression" {
+        return false;
+    }
+    let Some(ctor) = node.child_by_field_name("constructor") else {
+        return false;
+    };
+    ctor.utf8_text(source.as_bytes()).ok() == Some("Set")
+}
+
+fn is_js_values_call(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "call_expression" {
+        return false;
+    }
+    let Some(func) = node.child_by_field_name("function") else {
+        return false;
+    };
+    if func.kind() != "member_expression" {
+        return false;
+    }
+    let Some(prop) = func.child_by_field_name("property") else {
+        return false;
+    };
+    if prop.utf8_text(source.as_bytes()).ok() != Some("values") {
+        return false;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return false;
+    };
+    non_comment_named_children(args).is_empty()
+}
+
+fn rewrite_js_tools_expr(source: &str, expr: Node<'_>) -> Option<String> {
+    if expr.has_error() {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let raw = expr.utf8_text(bytes).ok()?.trim();
+
+    match expr.kind() {
+        // Case 1: `[...new Set(X)]` or `[...X.values()]`
+        "array" => {
+            let elems = non_comment_named_children(expr);
+            if elems.len() == 1 && elems[0].kind() == "spread_element" {
+                let spread_children = non_comment_named_children(elems[0]);
+                if spread_children.len() == 1
+                    && (is_js_new_set(spread_children[0], source)
+                        || is_js_values_call(spread_children[0], source))
+                {
+                    return Some(format!("{raw}{JS_SORT_SUFFIX}"));
+                }
+            }
+            None
+        }
+        // Case 2: `Object.values(X)`, `Array.from(new Set(X))`, `Array.from(X.values())`, `X.filter(...)`
+        "call_expression" => {
+            let func = expr.child_by_field_name("function")?;
+            if func.kind() != "member_expression" {
+                return None;
+            }
+            let obj = func.child_by_field_name("object")?;
+            let prop = func.child_by_field_name("property")?;
+            let obj_text = obj.utf8_text(bytes).ok()?.trim();
+            let prop_text = prop.utf8_text(bytes).ok()?.trim();
+            let args = expr.child_by_field_name("arguments")?;
+            let arg_children = non_comment_named_children(args);
+
+            if obj_text == "Object" && prop_text == "values" && arg_children.len() == 1 {
+                return Some(format!("{raw}{JS_SORT_SUFFIX}"));
+            }
+
+            if obj_text == "Array"
+                && prop_text == "from"
+                && arg_children.len() == 1
+                && (is_js_new_set(arg_children[0], source)
+                    || is_js_values_call(arg_children[0], source))
+            {
+                return Some(format!("{raw}{JS_SORT_SUFFIX}"));
+            }
+
+            if prop_text == "filter" && !arg_children.is_empty() {
+                return Some(format!("{raw}{JS_SORT_SUFFIX}"));
+            }
+
+            None
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 3: cache-anthropic-breakpoint-overflow
+// ---------------------------------------------------------------------------
+
+fn is_http_post_callee(callee: &str) -> bool {
+    callee == "fetch"
+        || callee.ends_with(".fetch")
+        || callee == "post"
+        || callee.ends_with(".post")
+        || callee.ends_with(".request")
+}
+
+fn is_anthropic_messages_call(callee: &str, call_text: &str) -> bool {
+    callee.ends_with("messages.create")
+        || callee.ends_with("messages.stream")
+        || (is_http_post_callee(callee) && call_text.contains("/v1/messages"))
+}
+
+fn cache_control_decl_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:["']cache_control["']\s*:|\bcache_control\s*(?::|=[^=]))"#)
+            .expect("cache_control declaration regex is valid")
+    })
+}
+
+fn strip_comments_for_count(src: &str, language: Language) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if language == Language::Python
+            && i + 2 < len
+            && ((b == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"')
+                || (b == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\''))
+        {
+            let q = b;
+            let start = i;
+            i += 3;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    i += 3;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if b == b'"' || b == b'\'' || (language != Language::Python && b == b'`') {
+            let q = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == q {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if language == Language::Python && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if language != Language::Python && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if language != Language::Python && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < len {
+                i += 2;
+            }
+            out.push(' ');
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_well_formed_cache_control_value(node: Node<'_>, language: Language) -> bool {
+    if node.has_error() {
+        return false;
+    }
+    match language {
+        Language::Python => node.kind() == "dictionary",
+        Language::Typescript | Language::Javascript => match node.kind() {
+            "object" => true,
+            "as_expression" | "satisfies_expression" | "parenthesized_expression" => {
+                non_comment_named_children(node)
+                    .first()
+                    .is_some_and(|inner| is_well_formed_cache_control_value(*inner, language))
+            }
+            _ => false,
+        },
+        Language::Markdown => false,
+    }
+}
+
+/// Collect all `cache_control` property AST nodes (`pair` / `keyword_argument`)
+/// inside `root` in document byte order.
+fn collect_cache_control_props<'a>(
+    root: Node<'a>,
+    source: &'a str,
+    language: Language,
+) -> Vec<(Node<'a>, bool)> {
+    let bytes = source.as_bytes();
+    let mut props = Vec::new();
+    let mut stack = vec![root];
+
+    while let Some(node) = stack.pop() {
+        let mut matched = false;
+        match node.kind() {
+            "pair" => {
+                if pair_key_name(node, source) == Some("cache_control") {
+                    let is_literal_obj = node
+                        .child_by_field_name("value")
+                        .is_some_and(|v| is_well_formed_cache_control_value(v, language));
+                    props.push((node, is_literal_obj));
+                    matched = true;
+                }
+            }
+            "keyword_argument" if language == Language::Python => {
+                if node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    == Some("cache_control")
+                {
+                    let is_literal_obj = node
+                        .child_by_field_name("value")
+                        .is_some_and(|v| is_well_formed_cache_control_value(v, language));
+                    props.push((node, is_literal_obj));
+                    matched = true;
+                }
+            }
+            _ => {}
+        }
+
+        if !matched {
+            let mut cursor = node.walk();
+            let children: Vec<Node<'a>> = node.children(&mut cursor).collect();
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+
+    props.sort_by_key(|(n, _)| n.start_byte());
+    props
+}
+
+fn plan_anthropic_breakpoint_overflow_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<Vec<TextEdit>, String> {
+    let bytes = source.as_bytes();
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_anthropic_messages_call(c.callee, c.node.utf8_text(bytes).unwrap_or(""))
+                && !handled.contains(&(
+                    RULE_ANTHROPIC_BREAKPOINT_OVERFLOW,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
+
+    let call_text = call
+        .node
+        .utf8_text(bytes)
+        .map_err(|_| "non-UTF-8 call span".to_string())?;
+    let cleaned = strip_comments_for_count(call_text, language);
+    let rule_count = cache_control_decl_regex().find_iter(&cleaned).count();
+
+    let props = collect_cache_control_props(call.node, source, language);
+    if props.len() <= MAX_ANTHROPIC_BREAKPOINTS {
+        return Err(format!(
+            "found {} parsed cache_control property node(s), expected > {MAX_ANTHROPIC_BREAKPOINTS}",
+            props.len()
+        ));
+    }
+    if props.len() != rule_count {
+        return Err(format!(
+            "ambiguous cache_control declarations ({} AST properties vs {rule_count} detected); skipping for safety",
+            props.len()
+        ));
+    }
+
+    // Keep first 2 (static tool/system prefix) and last 2 (latest turns);
+    // remove excess middle properties: indices [2 .. props.len() - 2].
+    let remove_slice = &props[2..props.len() - 2];
+    let mut edits = Vec::with_capacity(remove_slice.len());
+
+    for &(prop_node, is_literal_obj) in remove_slice {
+        if !is_literal_obj {
+            return Err(
+                "excess cache_control uses non-literal/variable value; skipping for safety"
+                    .to_string(),
+            );
+        }
+        let Some((rm_start, rm_end)) = compute_property_removal_span(source, prop_node) else {
+            return Err("could not compute clean removal span for cache_control".to_string());
+        };
+        edits.push(TextEdit {
+            start: rm_start,
+            end: rm_end,
+            replacement: String::new(),
+            rule_id: RULE_ANTHROPIC_BREAKPOINT_OVERFLOW.to_string(),
+            description: format!(
+                "remove excess middle cache_control breakpoint (keeping first 2 and last 2 of {})",
+                props.len()
+            ),
+        });
+    }
+
+    handled.insert((
+        RULE_ANTHROPIC_BREAKPOINT_OVERFLOW,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+
+    Ok(edits)
+}
+
+/// Compute a syntax- and formatting-clean deletion span `(start, end)` for a
+/// dictionary/object `pair` or Python `keyword_argument` node, cleanly
+/// handling standalone lines, trailing commas, and inline properties.
+fn compute_property_removal_span(source: &str, prop: Node<'_>) -> Option<(usize, usize)> {
+    let parent = prop.parent()?;
+    if !matches!(parent.kind(), "dictionary" | "object" | "argument_list") {
+        return None;
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let p_start = prop.start_byte();
+    let p_end = prop.end_byte();
+
+    // Check whether `prop` occupies standalone line(s):
+    // only horizontal whitespace before p_start on its start line, and
+    // only optional trailing comma + horizontal whitespace + newline after p_end.
+    let start_line_begin = line_start_byte(source, p_start);
+    let leading_only_ws = bytes[start_line_begin..p_start]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t'));
+
+    if leading_only_ws {
+        let mut after = p_end;
+        while after < len && matches!(bytes[after], b' ' | b'\t') {
+            after += 1;
+        }
+        if after < len && bytes[after] == b',' {
+            after += 1;
+        }
+        while after < len && matches!(bytes[after], b' ' | b'\t') {
+            after += 1;
+        }
+        if after < len && bytes[after] == b'\r' && after + 1 < len && bytes[after + 1] == b'\n' {
+            return Some((start_line_begin, after + 2));
+        }
+        if after < len && bytes[after] == b'\n' {
+            return Some((start_line_begin, after + 1));
+        }
+    }
+
+    // Inline property inside `{ ... }` or `(...)`.
+    // Scan past optional horizontal whitespace after p_end for a comma.
+    let mut after = p_end;
+    while after < len && matches!(bytes[after], b' ' | b'\t') {
+        after += 1;
+    }
+    let has_trailing_comma = after < len && bytes[after] == b',';
+    let after_comma = if has_trailing_comma {
+        let mut j = after + 1;
+        while j < len && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        j
+    } else {
+        after
+    };
+
+    // Check if there is a next sibling property after `prop` (i.e. next non-ws char is not `}` or `)`).
+    let mut next_sig = after_comma;
+    while next_sig < len && bytes[next_sig].is_ascii_whitespace() {
+        next_sig += 1;
+    }
+    let is_last_in_container = next_sig >= len || matches!(bytes[next_sig], b'}' | b')');
+
+    if !is_last_in_container && has_trailing_comma {
+        // First or middle inline property: remove `prop, ` (up to next property on same line).
+        return Some((p_start, after_comma));
+    }
+
+    // Last inline property: check for a preceding comma before `prop`.
+    let mut before = p_start;
+    while before > parent.start_byte() && bytes[before - 1].is_ascii_whitespace() {
+        before -= 1;
+    }
+    if before > parent.start_byte() && bytes[before - 1] == b',' {
+        let comma_pos = before - 1;
+        let rm_end = if has_trailing_comma { after + 1 } else { p_end };
+        return Some((comma_pos, rm_end));
+    }
+
+    // Sole property in container: remove `prop` (+ optional trailing comma).
+    let rm_end = if has_trailing_comma { after + 1 } else { p_end };
+    Some((p_start, rm_end))
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 4: output-n-greater-than-one
+// ---------------------------------------------------------------------------
+
+fn is_output_n_callee(callee: &str) -> bool {
+    callee.ends_with("chat.completions.create")
+        || callee.ends_with("completions.create")
+        || callee.ends_with("messages.create")
+        || callee.ends_with("generate_content")
+        || callee.ends_with("generateContent")
+}
+
+fn is_multi_output_key(key: &str) -> bool {
+    matches!(key, "n" | "candidate_count" | "candidateCount")
+}
+
+fn is_config_container_key(key: &str) -> bool {
+    matches!(
+        key,
+        "generation_config" | "generationConfig" | "config" | "extra_body" | "json" | "body"
+    )
+}
+
+fn parse_positive_int_gt_one(node: Node<'_>, source: &str, language: Language) -> Option<u64> {
+    let expected_kind = match language {
+        Language::Python => "integer",
+        Language::Typescript | Language::Javascript => "number",
+        Language::Markdown => return None,
+    };
+    if node.kind() != expected_kind {
+        return None;
+    }
+    let text = node.utf8_text(source.as_bytes()).ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: u64 = text.parse().ok()?;
+    (val > 1).then_some(val)
+}
+
+fn collect_n_literal_nodes<'a>(
+    container: Node<'a>,
+    source: &'a str,
+    language: Language,
+    allow_nested_config: bool,
+    out: &mut Vec<(Node<'a>, String, u64)>,
+) {
+    let bytes = source.as_bytes();
+    for child in non_comment_named_children(container) {
+        match child.kind() {
+            "keyword_argument" if language == Language::Python => {
+                let Some(name) = child
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                else {
+                    continue;
+                };
+                let Some(val) = child.child_by_field_name("value") else {
+                    continue;
+                };
+                if is_multi_output_key(name) {
+                    if let Some(n) = parse_positive_int_gt_one(val, source, language) {
+                        out.push((val, name.to_string(), n));
+                    }
+                } else if allow_nested_config && is_config_container_key(name) {
+                    if val.kind() == "dictionary" {
+                        collect_n_literal_nodes(val, source, language, false, out);
+                    } else if val.kind() == "call" {
+                        if let Some(inner_args) = val.child_by_field_name("arguments") {
+                            collect_n_literal_nodes(inner_args, source, language, false, out);
+                        }
+                    }
+                }
+            }
+            "dictionary_splat" if language == Language::Python => {
+                if let Some(dict) = non_comment_named_children(child)
+                    .into_iter()
+                    .find(|n| n.kind() == "dictionary")
+                {
+                    collect_n_literal_nodes(dict, source, language, allow_nested_config, out);
+                }
+            }
+            "object" if language != Language::Python => {
+                collect_n_literal_nodes(child, source, language, allow_nested_config, out);
+            }
+            "pair" => {
+                let Some(key) = pair_key_name(child, source) else {
+                    continue;
+                };
+                let Some(val) = child.child_by_field_name("value") else {
+                    continue;
+                };
+                if is_multi_output_key(key) {
+                    if let Some(n) = parse_positive_int_gt_one(val, source, language) {
+                        out.push((val, key.to_string(), n));
+                    }
+                } else if allow_nested_config
+                    && is_config_container_key(key)
+                    && matches!(val.kind(), "dictionary" | "object")
+                {
+                    collect_n_literal_nodes(val, source, language, false, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn plan_output_n_gt_one_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<Vec<TextEdit>, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_output_n_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_OUTPUT_N_GT_ONE,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && is_output_n_callee(c.callee)
+                    && !handled.contains(&(
+                        RULE_OUTPUT_N_GT_ONE,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate LLM call node for output-n-greater-than-one".to_string()
+        })?;
+
+    let args = call
+        .node
+        .child_by_field_name("arguments")
+        .ok_or_else(|| "LLM call missing arguments node".to_string())?;
+
+    let mut targets = Vec::new();
+    collect_n_literal_nodes(args, source, language, true, &mut targets);
+
+    if targets.is_empty() {
+        return Err("no literal integer n > 1 found inside call arguments".to_string());
+    }
+
+    handled.insert((
+        RULE_OUTPUT_N_GT_ONE,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+
+    Ok(targets
+        .into_iter()
+        .map(|(val_node, key_name, old_val)| TextEdit {
+            start: val_node.start_byte(),
+            end: val_node.end_byte(),
+            replacement: "1".to_string(),
+            rule_id: RULE_OUTPUT_N_GT_ONE.to_string(),
+            description: format!("set {key_name} from {old_val} to 1"),
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Unified-style diff preview & summary formatting (zero external deps)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct LineSpan<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+}
+
+fn split_line_spans(source: &str) -> Vec<LineSpan<'_>> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut lines = Vec::new();
+    let mut start = 0;
+
+    while start < len {
+        let end = match source[start..].find('\n') {
+            Some(rel) => start + rel + 1,
+            None => len,
+        };
+        let mut text_end = end;
+        if text_end > start && bytes[text_end - 1] == b'\n' {
+            text_end -= 1;
+        }
+        if text_end > start && bytes[text_end - 1] == b'\r' {
+            text_end -= 1;
+        }
+        lines.push(LineSpan {
+            text: &source[start..text_end],
+            start,
+            end,
+        });
+        start = end;
+    }
+
+    lines
+}
+
+fn find_line_index(lines: &[LineSpan<'_>], byte_pos: usize) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    match lines.binary_search_by(|l| {
+        if byte_pos < l.start {
+            std::cmp::Ordering::Greater
+        } else if byte_pos >= l.end {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    }) {
+        Ok(idx) => idx,
+        Err(idx) => idx.min(lines.len()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Keep(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+fn diff_lines_lcs<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
+    // Guard against pathological hunk sizes; fall back to block delete+insert.
+    if old.len().saturating_mul(new.len()) > 250_000 {
+        let mut ops = Vec::with_capacity(old.len() + new.len());
+        for &l in old {
+            ops.push(DiffOp::Delete(l));
+        }
+        for &l in new {
+            ops.push(DiffOp::Insert(l));
+        }
+        return ops;
+    }
+
+    let n = old.len();
+    let m = new.len();
+    let cols = m + 1;
+    let mut dp = vec![0u32; (n + 1) * cols];
+
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * cols + j] = if old[i] == new[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut ops = Vec::with_capacity(n + m);
+    let mut i = 0;
+    let mut j = 0;
+    while i < n && j < m {
+        if old[i] == new[j] {
+            ops.push(DiffOp::Keep(old[i]));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            ops.push(DiffOp::Delete(old[i]));
+            i += 1;
+        } else {
+            ops.push(DiffOp::Insert(new[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push(DiffOp::Delete(old[i]));
+        i += 1;
+    }
+    while j < m {
+        ops.push(DiffOp::Insert(new[j]));
+        j += 1;
+    }
+    ops
+}
+
+/// Produce a clean unified-style diff preview annotated with file path,
+/// 1-based line numbers, and the rule ID(s) applied in each hunk.
+#[must_use]
+pub fn format_unified_diff(
+    file_path: &str,
+    original: &str,
+    fixed: &str,
+    applied_edits: &[TextEdit],
+) -> String {
+    if original == fixed || applied_edits.is_empty() {
+        return String::new();
+    }
+
+    let orig_lines = split_line_spans(original);
+
+    // Map each edit to an original line interval `[l_start, l_end)`.
+    struct EditRange<'a> {
+        l_start: usize,
+        l_end: usize,
+        edit: &'a TextEdit,
+    }
+
+    let mut ranges: Vec<EditRange<'_>> = Vec::with_capacity(applied_edits.len());
+    for edit in applied_edits {
+        let l_start = find_line_index(&orig_lines, edit.start);
+        let l_end = if edit.start == edit.end {
+            let at_line_start = orig_lines
+                .get(l_start)
+                .map_or(edit.start == original.len(), |l| l.start == edit.start);
+            if at_line_start && edit.replacement.ends_with('\n') {
+                l_start
+            } else {
+                (l_start + 1).min(orig_lines.len())
+            }
+        } else {
+            let last_line = find_line_index(&orig_lines, edit.end.saturating_sub(1));
+            (last_line + 1).min(orig_lines.len())
+        };
+        ranges.push(EditRange {
+            l_start,
+            l_end,
+            edit,
+        });
+    }
+
+    // Merge edits whose context windows overlap.
+    struct HunkGroup<'a> {
+        edit_start: usize,
+        edit_end: usize,
+        edits: Vec<&'a TextEdit>,
+    }
+
+    let mut groups: Vec<HunkGroup<'_>> = Vec::new();
+    for r in ranges {
+        if let Some(last) = groups.last_mut() {
+            if r.l_start <= last.edit_end + 2 * DIFF_CONTEXT_LINES {
+                last.edit_end = last.edit_end.max(r.l_end);
+                last.edits.push(r.edit);
+                continue;
+            }
+        }
+        groups.push(HunkGroup {
+            edit_start: r.l_start,
+            edit_end: r.l_end,
+            edits: vec![r.edit],
+        });
+    }
+
+    let display_path = file_path.trim_start_matches("./");
+    let mut out = String::new();
+    out.push_str(&format!("--- a/{display_path}\n"));
+    out.push_str(&format!("+++ b/{display_path}\n"));
+
+    let mut running_delta: isize = 0;
+
+    for group in groups {
+        let ctx_start = group.edit_start.saturating_sub(DIFF_CONTEXT_LINES);
+        let ctx_end = (group.edit_end + DIFF_CONTEXT_LINES).min(orig_lines.len());
+
+        let slice_byte_start = if group.edit_start < orig_lines.len() {
+            orig_lines[group.edit_start].start
+        } else {
+            original.len()
+        };
+        let slice_byte_end = if group.edit_end > 0 {
+            orig_lines[group.edit_end - 1].end
+        } else {
+            slice_byte_start
+        };
+
+        let old_slice = &original[slice_byte_start..slice_byte_end];
+        let mut new_slice = old_slice.to_string();
+        for edit in group.edits.iter().rev() {
+            let rel_start = edit.start - slice_byte_start;
+            let rel_end = edit.end - slice_byte_start;
+            new_slice.replace_range(rel_start..rel_end, &edit.replacement);
+        }
+
+        let old_mid_spans = split_line_spans(old_slice);
+        let new_mid_spans = split_line_spans(&new_slice);
+        let old_mid: Vec<&str> = old_mid_spans.iter().map(|l| l.text).collect();
+        let new_mid: Vec<&str> = new_mid_spans.iter().map(|l| l.text).collect();
+
+        let mid_ops = diff_lines_lcs(&old_mid, &new_mid);
+
+        let before_ctx: Vec<&str> = orig_lines[ctx_start..group.edit_start]
+            .iter()
+            .map(|l| l.text)
+            .collect();
+        let after_ctx: Vec<&str> = orig_lines[group.edit_end..ctx_end]
+            .iter()
+            .map(|l| l.text)
+            .collect();
+
+        let old_count = before_ctx.len() + old_mid.len() + after_ctx.len();
+        let new_count = before_ctx.len() + new_mid.len() + after_ctx.len();
+
+        let old_start_1 = if old_count == 0 {
+            ctx_start
+        } else {
+            ctx_start + 1
+        };
+        let new_ctx_start = (ctx_start as isize + running_delta).max(0) as usize;
+        let new_start_1 = if new_count == 0 {
+            new_ctx_start
+        } else {
+            new_ctx_start + 1
+        };
+
+        let rules: BTreeSet<&str> = group.edits.iter().map(|e| e.rule_id.as_str()).collect();
+        let rule_label = rules.into_iter().collect::<Vec<_>>().join(", ");
+
+        out.push_str(&format!(
+            "@@ -{old_start_1},{old_count} +{new_start_1},{new_count} @@ [{rule_label}]\n"
+        ));
+        for line in &before_ctx {
+            out.push(' ');
+            out.push_str(line);
+            out.push('\n');
+        }
+        for op in &mid_ops {
+            match op {
+                DiffOp::Keep(l) => {
+                    out.push(' ');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                DiffOp::Delete(l) => {
+                    out.push('-');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                DiffOp::Insert(l) => {
+                    out.push('+');
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
+        for line in &after_ctx {
+            out.push(' ');
+            out.push_str(line);
+            out.push('\n');
+        }
+
+        running_delta += new_mid.len() as isize - old_mid.len() as isize;
+    }
+
+    out
+}
+
+/// Render the full stdout payload for `--fix-dry-run` (all unified diffs
+/// concatenated, or a clear message when nothing is auto-fixable).
+#[must_use]
+pub fn format_dry_run_output(report: &FixReport) -> String {
+    if report.file_fixes.is_empty() {
+        if report.initial_findings.is_empty() {
+            return "No static-analysis issues found.\n".to_string();
+        }
+        return format!(
+            "No deterministic autofixes applicable ({} finding(s) require manual review).\n",
+            report.skipped_manual.len()
+        );
+    }
+
+    let mut out = String::new();
+    for fix in &report.file_fixes {
+        out.push_str(&fix.diff);
+    }
+    out
+}
+
+/// Render a concise human-readable summary for stderr after `--fix` or
+/// `--fix-dry-run`.
+#[must_use]
+pub fn format_fix_summary(report: &FixReport) -> String {
+    let verb = match report.mode {
+        FixMode::Apply => "Applied",
+        FixMode::DryRun => "Dry run: would apply",
+    };
+
+    let mut out = String::new();
+    let total_edits = report.total_edits();
+    let files_changed = report.files_changed();
+
+    if total_edits > 0 {
+        out.push_str(&format!(
+            "{verb} {total_edits} deterministic fix(es) across {files_changed} file(s):\n"
+        ));
+        for fix in &report.file_fixes {
+            let rules: BTreeSet<&str> = fix
+                .applied_edits
+                .iter()
+                .map(|e| e.rule_id.as_str())
+                .collect();
+            let rule_list = rules.into_iter().collect::<Vec<_>>().join(", ");
+            out.push_str(&format!(
+                "  {} ({} edit(s): {rule_list})\n",
+                fix.path.display(),
+                fix.applied_edits.len()
+            ));
+        }
+    } else {
+        match report.mode {
+            FixMode::Apply => out.push_str("Applied 0 deterministic fix(es).\n"),
+            FixMode::DryRun => out.push_str("Dry run: 0 deterministic fix(es) to apply.\n"),
+        }
+    }
+
+    if !report.skipped_manual.is_empty() {
+        out.push_str(&format!(
+            "Skipped {} finding(s) requiring manual review.\n",
+            report.skipped_manual.len()
+        ));
+    }
+
+    if report.mode == FixMode::DryRun {
+        out.push_str(&format!(
+            "No files were modified. Estimated remaining findings after --fix: {}.\n",
+            report.remaining_findings.len()
+        ));
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_all_rules(source: &str, lang: Language, path: &str) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for rule in tt_inspect_rules_tier1::all_rules() {
+            if rule.supported_languages().contains(&lang) {
+                out.extend(rule.check(source, lang, path));
+            }
+        }
+        out
+    }
+
+    fn findings_for_rule(source: &str, lang: Language, path: &str, rule_id: &str) -> Vec<Finding> {
+        run_all_rules(source, lang, path)
+            .into_iter()
+            .filter(|f| f.rule_id == rule_id)
+            .collect()
+    }
+
+    /// Assert complete round-trip:
+    /// 1. `rule_id` fires on original source.
+    /// 2. `fix_source` applies >= 1 edit and produces a valid AST with no new syntax errors.
+    /// 3. Re-running `all_rules()` emits **0 findings** for `rule_id`.
+    /// 4. Running `fix_source` a second time is **idempotent** (0 edits, unchanged source).
+    fn assert_round_trip(source: &str, lang: Language, path: &str, rule_id: &str) -> String {
+        let initial_all = run_all_rules(source, lang, path);
+        let initial_target: Vec<_> = initial_all
+            .iter()
+            .filter(|f| f.rule_id == rule_id)
+            .collect();
+        assert!(
+            !initial_target.is_empty(),
+            "expected rule {rule_id} to fire on initial source ({path})"
+        );
+
+        let pass1 = fix_source(source, lang, path, &initial_all);
+        assert!(
+            !pass1.rolled_back_on_syntax_error,
+            "unexpected syntax rollback on {path}: {:?}",
+            pass1.skipped_manual
+        );
+        assert!(
+            pass1.applied_edits.iter().any(|e| e.rule_id == rule_id),
+            "expected edit for {rule_id} on {path}; skipped: {:?}",
+            pass1.skipped_manual
+        );
+        assert!(
+            !pass1.diff.is_empty(),
+            "expected non-empty unified diff for {path}"
+        );
+        assert!(
+            pass1.diff.contains(rule_id),
+            "expected diff to contain rule_id {rule_id}:\n{}",
+            pass1.diff
+        );
+
+        let fixed_tree = parse_cached(&pass1.fixed, lang).expect("fixed source must parse");
+        assert!(
+            !fixed_tree.root_node().has_error(),
+            "fixed source for {path} must have zero tree-sitter syntax errors:\n{}",
+            pass1.fixed
+        );
+
+        let after_target = findings_for_rule(&pass1.fixed, lang, path, rule_id);
+        assert!(
+            after_target.is_empty(),
+            "expected 0 {rule_id} findings after fix on {path}, got {after_target:?}\nFixed source:\n{}",
+            pass1.fixed
+        );
+
+        // Idempotency check: second fix pass produces 0 further edits.
+        let second_findings = run_all_rules(&pass1.fixed, lang, path);
+        let pass2 = fix_source(&pass1.fixed, lang, path, &second_findings);
+        assert!(
+            pass2.applied_edits.is_empty(),
+            "expected 0 edits on second fix pass (idempotent), got {:?}\nSource:\n{}",
+            pass2.applied_edits,
+            pass1.fixed
+        );
+        assert_eq!(pass2.fixed, pass1.fixed);
+
+        pass1.fixed
+    }
+
+    // -----------------------------------------------------------------------
+    // Key derivation tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn prompt_cache_key_derivation_is_deterministic_and_sanitized() {
+        assert_eq!(
+            derive_prompt_cache_key(Path::new("src/agents/triage.py"), 0),
+            "triage-v1"
+        );
+        assert_eq!(
+            derive_prompt_cache_key(Path::new("src/agents/triage.py"), 1),
+            "triage-2-v1"
+        );
+        assert_eq!(
+            derive_prompt_cache_key(Path::new("src/agents/triage/index.ts"), 0),
+            "triage-v1"
+        );
+        assert_eq!(
+            derive_prompt_cache_key(Path::new("agents/Billing_Bot/main.py"), 0),
+            "billing-bot-v1"
+        );
+        assert_eq!(
+            derive_prompt_cache_key(Path::new("src/My__Agent.v2.tsx"), 0),
+            "my-agent-v2-v1"
+        );
+        let long_name = format!("src/{}.py", "superlongcomponentname".repeat(5));
+        let key = derive_prompt_cache_key(Path::new(&long_name), 0);
+        assert!(key.len() <= 64);
+        assert!(key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. cache-openai-prompt-cache-key-missing (Python & TS/JS)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_openai_prompt_cache_key_python_multiline_and_singleline() {
+        let py_multi = r#"from openai import OpenAI
+
+client = OpenAI()
+
+def triage(user_text: str):
+    return client.chat.completions.create(
+        model="gpt-5.4",
+        tools=MY_TOOLS,
+        messages=[{"role": "user", "content": user_text}],
+    )
+"#;
+        let fixed_multi = assert_round_trip(
+            py_multi,
+            Language::Python,
+            "src/agents/triage.py",
+            RULE_OPENAI_CACHE_KEY,
+        );
+        assert!(
+            fixed_multi.contains("        prompt_cache_key=\"triage-v1\",\n"),
+            "unexpected indentation:\n{fixed_multi}"
+        );
+
+        let py_single = "from openai import OpenAI\nclient = OpenAI()\nclient.responses.create(model=\"gpt-5.4\", tools=TOOLS, input=\"hi\")\n";
+        let fixed_single = assert_round_trip(
+            py_single,
+            Language::Python,
+            "src/agents/helper.py",
+            RULE_OPENAI_CACHE_KEY,
+        );
+        assert!(
+            fixed_single.contains(
+                "client.responses.create(prompt_cache_key=\"helper-v1\", model=\"gpt-5.4\""
+            ),
+            "unexpected single-line Python patch:\n{fixed_single}"
+        );
+    }
+
+    #[test]
+    fn autofix_openai_prompt_cache_key_typescript_and_javascript() {
+        let ts_multi = r#"import OpenAI from "openai";
+const client = new OpenAI();
+
+export async function run(messages: any[], tools: any[]) {
+  return client.chat.completions.create({
+    model: "gpt-5.4",
+    tools,
+    messages,
+  });
+}
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_multi,
+            Language::Typescript,
+            "src/agents/triage.ts",
+            RULE_OPENAI_CACHE_KEY,
+        );
+        assert!(
+            fixed_ts.contains("    prompt_cache_key: \"triage-v1\",\n"),
+            "unexpected TS indentation:\n{fixed_ts}"
+        );
+
+        let js_single = "const OpenAI = require('openai');\nconst c = new OpenAI();\nc.responses.create({ model: 'gpt-5.4', tools: myTools, input: 'hi' });\n";
+        let fixed_js = assert_round_trip(
+            js_single,
+            Language::Javascript,
+            "src/agents/single.js",
+            RULE_OPENAI_CACHE_KEY,
+        );
+        assert!(
+            fixed_js.contains("{ prompt_cache_key: \"single-v1\", model: 'gpt-5.4'"),
+            "unexpected JS single-line patch:\n{fixed_js}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. cache-non-deterministic-tools (Python & TS/JS + manual skips)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_non_deterministic_tools_python_variants() {
+        let cases = [
+            (
+                "list(tool_registry.values())",
+                r#"sorted(tool_registry.values(), key=lambda t: t.get("name", ""))"#,
+            ),
+            (
+                "tool_registry.values()",
+                r#"sorted(tool_registry.values(), key=lambda t: t.get("name", ""))"#,
+            ),
+            (
+                "list(set(enabled_tools))",
+                r#"sorted(set(enabled_tools), key=lambda t: t.get("name", ""))"#,
+            ),
+            (
+                "[*set(active_tools)]",
+                r#"sorted(set(active_tools), key=lambda t: t.get("name", ""))"#,
+            ),
+        ];
+
+        for (before, expected) in cases {
+            let src = format!(
+                "import anthropic\n\
+                 client = anthropic.Anthropic()\n\
+                 client.messages.create(\n\
+                     model=\"claude-sonnet-4-6\",\n\
+                     max_tokens=512,\n\
+                     tools={before},\n\
+                     messages=msgs,\n\
+                 )\n"
+            );
+            let fixed = assert_round_trip(
+                &src,
+                Language::Python,
+                "src/agent.py",
+                RULE_NON_DETERMINISTIC_TOOLS,
+            );
+            assert!(
+                fixed.contains(expected),
+                "expected `{expected}` for `{before}` in:\n{fixed}"
+            );
+        }
+    }
+
+    #[test]
+    fn autofix_non_deterministic_tools_ts_and_js_variants() {
+        let cases = [
+            (
+                "Object.values(toolMap)",
+                format!("Object.values(toolMap){JS_SORT_SUFFIX}"),
+            ),
+            (
+                "[...new Set(candidateTools)]",
+                format!("[...new Set(candidateTools)]{JS_SORT_SUFFIX}"),
+            ),
+            (
+                "Array.from(new Set(candidateTools))",
+                format!("Array.from(new Set(candidateTools)){JS_SORT_SUFFIX}"),
+            ),
+            (
+                "allTools.filter((t) => allowed.has(t.name))",
+                format!("allTools.filter((t) => allowed.has(t.name)){JS_SORT_SUFFIX}"),
+            ),
+        ];
+
+        for (before, expected) in cases {
+            let src = format!(
+                "import Anthropic from \"@anthropic-ai/sdk\";\n\
+                 const client = new Anthropic();\n\
+                 await client.messages.create({{\n\
+                   model: \"claude-sonnet-4-6\",\n\
+                   max_tokens: 512,\n\
+                   tools: {before},\n\
+                   messages,\n\
+                 }});\n"
+            );
+            let fixed = assert_round_trip(
+                &src,
+                Language::Typescript,
+                "src/agent.ts",
+                RULE_NON_DETERMINISTIC_TOOLS,
+            );
+            assert!(
+                fixed.contains(&expected),
+                "expected `{expected}` for `{before}` in:\n{fixed}"
+            );
+        }
+    }
+
+    #[test]
+    fn autofix_non_deterministic_tools_skips_complex_comprehension_and_spread() {
+        let py_comp = r#"from openai import OpenAI
+client = OpenAI()
+client.responses.create(
+    model="gpt-5.4",
+    prompt_cache_key="agent-v1",
+    tools=[t for t in ALL_TOOLS if t["enabled"]],
+    input="hi",
+)
+"#;
+        let f_py = run_all_rules(py_comp, Language::Python, "src/agent.py");
+        assert!(f_py
+            .iter()
+            .any(|f| f.rule_id == RULE_NON_DETERMINISTIC_TOOLS));
+        let out_py = fix_source(py_comp, Language::Python, "src/agent.py", &f_py);
+        assert!(out_py.applied_edits.is_empty());
+        assert_eq!(out_py.fixed, py_comp);
+        assert!(out_py
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_NON_DETERMINISTIC_TOOLS));
+
+        let ts_spread = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+await client.messages.stream({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  tools: [...baseTools, ...(isAdmin ? adminTools : [])],
+  messages,
+});
+"#;
+        let f_ts = run_all_rules(ts_spread, Language::Typescript, "src/agent.ts");
+        assert!(f_ts
+            .iter()
+            .any(|f| f.rule_id == RULE_NON_DETERMINISTIC_TOOLS));
+        let out_ts = fix_source(ts_spread, Language::Typescript, "src/agent.ts", &f_ts);
+        assert!(out_ts.applied_edits.is_empty());
+        assert_eq!(out_ts.fixed, ts_spread);
+        assert!(out_ts
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_NON_DETERMINISTIC_TOOLS));
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. cache-anthropic-breakpoint-overflow (Python & TS/JS, inline & standalone)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_anthropic_breakpoint_overflow_keeps_first_two_and_last_two() {
+        let py_six = r#"import anthropic
+
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    tools=[
+        {"name": "t1", "input_schema": {}, "cache_control": {"type": "ephemeral"}},
+        {"name": "t2", "input_schema": {}, "cache_control": {"type": "ephemeral"}},
+    ],
+    system=[
+        {
+            "type": "text",
+            "text": "sys1",
+            "cache_control": {"type": "ephemeral"},
+        },
+        {"type": "text", "text": "sys2", "cache_control": {"type": "ephemeral"}},
+    ],
+    messages=[
+        {"role": "user", "content": [{"type": "text", "text": "u1", "cache_control": {"type": "ephemeral"}}]},
+        {"role": "user", "content": [{"type": "text", "text": "u2", "cache_control": {"type": "ephemeral"}}]},
+    ],
+)
+"#;
+        let fixed_py = assert_round_trip(
+            py_six,
+            Language::Python,
+            "src/agent.py",
+            RULE_ANTHROPIC_BREAKPOINT_OVERFLOW,
+        );
+        // Exactly 4 breakpoints remain (t1, t2, u1, u2); sys1 & sys2 removed cleanly.
+        assert_eq!(fixed_py.matches("cache_control").count(), 4);
+        assert!(fixed_py.contains("\"name\": \"t1\", \"input_schema\": {}, \"cache_control\""));
+        assert!(fixed_py.contains("\"name\": \"t2\", \"input_schema\": {}, \"cache_control\""));
+        assert!(fixed_py.contains("\"text\": \"u1\", \"cache_control\""));
+        assert!(fixed_py.contains("\"text\": \"u2\", \"cache_control\""));
+        assert!(fixed_py.contains("{\"type\": \"text\", \"text\": \"sys2\"},"));
+        // Standalone removal should not leave a blank line inside sys1 dict.
+        assert!(!fixed_py.contains("\"text\": \"sys1\",\n\n"));
+
+        let ts_five = r#"import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic();
+await client.messages.stream({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  tools: [{ name: "t1", input_schema: {}, cache_control: { type: "ephemeral" } }],
+  system: [
+    { type: "text", text: "sys1", cache_control: { type: "ephemeral" } },
+    {
+      type: "text",
+      text: "sys2",
+      cache_control: { type: "ephemeral" },
+    },
+  ],
+  messages: [
+    { role: "user", content: [{ type: "text", text: "u1", cache_control: { type: "ephemeral" } }] },
+    { role: "user", content: [{ type: "text", text: "u2", cache_control: { type: "ephemeral" } }] },
+  ],
+});
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_five,
+            Language::Typescript,
+            "src/agent.ts",
+            RULE_ANTHROPIC_BREAKPOINT_OVERFLOW,
+        );
+        assert_eq!(fixed_ts.matches("cache_control").count(), 4);
+        assert!(!fixed_ts.contains("text: \"sys2\",\n\n"));
+    }
+
+    #[test]
+    fn autofix_anthropic_breakpoint_overflow_skips_variable_cache_control() {
+        let ts_var = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+const ephem = { type: "ephemeral" };
+await client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  system: [
+    { type: "text", text: "a", cache_control: ephem },
+    { type: "text", text: "b", cache_control: ephem },
+    { type: "text", text: "c", cache_control: ephem },
+  ],
+  messages: [
+    { role: "user", content: [{ type: "text", text: "1", cache_control: ephem }] },
+    { role: "user", content: [{ type: "text", text: "2", cache_control: ephem }] },
+  ],
+});
+"#;
+        let findings = run_all_rules(ts_var, Language::Typescript, "src/agent.ts");
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == RULE_ANTHROPIC_BREAKPOINT_OVERFLOW));
+        let out = fix_source(ts_var, Language::Typescript, "src/agent.ts", &findings);
+        assert!(out.applied_edits.is_empty());
+        assert_eq!(out.fixed, ts_var);
+        assert!(out
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_ANTHROPIC_BREAKPOINT_OVERFLOW));
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. output-n-greater-than-one (Python & TS/JS)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_output_n_greater_than_one_python_and_ts_js() {
+        let py = r#"import openai
+client = openai.OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4o",
+    n=3,
+    max_tokens=200,
+    messages=[{"role": "user", "content": "Give ideas."}],
+)
+"#;
+        let fixed_py =
+            assert_round_trip(py, Language::Python, "src/ideas.py", RULE_OUTPUT_N_GT_ONE);
+        assert!(fixed_py.contains("    n=1,\n"));
+
+        let py_gemini = r#"import google.generativeai as genai
+model = genai.GenerativeModel("gemini-3.1-pro")
+resp = model.generate_content(
+    "Brainstorm",
+    generation_config={"candidate_count": 4},
+)
+"#;
+        let fixed_gemini = assert_round_trip(
+            py_gemini,
+            Language::Python,
+            "src/gemini.py",
+            RULE_OUTPUT_N_GT_ONE,
+        );
+        assert!(fixed_gemini.contains(r#"generation_config={"candidate_count": 1}"#));
+
+        let ts = r#"import OpenAI from "openai";
+const client = new OpenAI();
+const resp = await client.chat.completions.create({
+  model: "gpt-4o",
+  n: 5,
+  messages: [{ role: "user", content: "five please" }],
+});
+"#;
+        let fixed_ts = assert_round_trip(
+            ts,
+            Language::Typescript,
+            "src/ideas.ts",
+            RULE_OUTPUT_N_GT_ONE,
+        );
+        assert!(fixed_ts.contains("  n: 1,\n"));
+
+        let js = r#"const OpenAI = require("openai");
+const client = new OpenAI();
+const resp = await client.chat.completions.create({
+  model: "gpt-4o",
+  n: 2,
+  messages: [{ role: "user", content: "two" }],
+});
+"#;
+        let fixed_js = assert_round_trip(
+            js,
+            Language::Javascript,
+            "src/ideas.js",
+            RULE_OUTPUT_N_GT_ONE,
+        );
+        assert!(fixed_js.contains("  n: 1,\n"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Combined multi-rule fix on the same call + AST rollback safety
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_applies_multiple_rules_on_same_call_in_single_pass() {
+        let py = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-5.4",
+    n=4,
+    tools=list(tool_registry.values()),
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let initial = run_all_rules(py, Language::Python, "src/multi.py");
+        assert!(initial.iter().any(|f| f.rule_id == RULE_OPENAI_CACHE_KEY));
+        assert!(initial
+            .iter()
+            .any(|f| f.rule_id == RULE_NON_DETERMINISTIC_TOOLS));
+        assert!(initial.iter().any(|f| f.rule_id == RULE_OUTPUT_N_GT_ONE));
+
+        let pass1 = fix_source(py, Language::Python, "src/multi.py", &initial);
+        assert_eq!(pass1.applied_edits.len(), 3);
+        assert!(!pass1.rolled_back_on_syntax_error);
+
+        let after = run_all_rules(&pass1.fixed, Language::Python, "src/multi.py");
+        for rule_id in [
+            RULE_OPENAI_CACHE_KEY,
+            RULE_NON_DETERMINISTIC_TOOLS,
+            RULE_OUTPUT_N_GT_ONE,
+        ] {
+            assert!(
+                !after.iter().any(|f| f.rule_id == rule_id),
+                "expected 0 findings for {rule_id}, got {after:?}\nFixed:\n{}",
+                pass1.fixed
+            );
+        }
+
+        // Second pass must be idempotent.
+        let pass2 = fix_source(&pass1.fixed, Language::Python, "src/multi.py", &after);
+        assert!(pass2.applied_edits.is_empty());
+    }
+
+    #[test]
+    fn ast_guard_rolls_back_syntax_breaking_edit() {
+        let src = "x = client.chat.completions.create(model='gpt-4o', n=3)\n";
+        let broken_edit = TextEdit {
+            start: 35,
+            end: 48,
+            replacement: "(((broken syntax".to_string(),
+            rule_id: "synthetic-test".to_string(),
+            description: "deliberately invalid syntax".to_string(),
+        };
+        let err = apply_edits_with_ast_guard(src, Language::Python, vec![broken_edit])
+            .expect_err("syntax-breaking edit MUST be rejected by AST guard");
+        assert!(matches!(err, AstGuardError::SyntaxErrorsIncreased { .. }));
+    }
+
+    #[test]
+    fn ast_guard_skips_overlapping_edits_without_corrupting_source() {
+        let src = "x = client.chat.completions.create(model='gpt-4o', n=3)\n";
+        let n_pos = src.find('3').unwrap();
+        let e1 = TextEdit {
+            start: n_pos,
+            end: n_pos + 1,
+            replacement: "1".to_string(),
+            rule_id: "r1".to_string(),
+            description: "first".to_string(),
+        };
+        let e2 = TextEdit {
+            start: n_pos,
+            end: n_pos + 1,
+            replacement: "2".to_string(),
+            rule_id: "r2".to_string(),
+            description: "conflicting".to_string(),
+        };
+        let res = apply_edits_with_ast_guard(src, Language::Python, vec![e1, e2]).unwrap();
+        assert_eq!(res.applied.len(), 1);
+        assert_eq!(res.skipped_conflicts.len(), 1);
+        assert!(res.fixed.contains("n=1)"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Disk mode (--fix) vs Dry-run mode (--fix-dry-run)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn fix_path_dry_run_leaves_disk_untouched_and_apply_updates_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file = src_dir.join("triage.py");
+        let original = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-5.4",
+    max_tokens=512,
+    n=3,
+    tools=list(registry.values()),
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        std::fs::write(&file, original).unwrap();
+
+        // Dry run must NOT modify the file on disk and must produce a readable diff.
+        let dry = fix_path(&src_dir, FixMode::DryRun).unwrap();
+        assert_eq!(dry.files_changed(), 1);
+        assert_eq!(dry.total_edits(), 3);
+        assert!(!dry.file_fixes[0].written);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        let diff_out = format_dry_run_output(&dry);
+        assert!(diff_out.contains("--- a/"));
+        assert!(diff_out.contains("+++ b/"));
+        assert!(diff_out.contains("prompt_cache_key=\"triage-v1\""));
+        assert!(diff_out.contains("-    n=3"));
+        assert!(diff_out.contains("+    n=1"));
+        assert!(diff_out.contains(RULE_OPENAI_CACHE_KEY));
+        assert!(diff_out.contains(RULE_NON_DETERMINISTIC_TOOLS));
+        assert!(diff_out.contains(RULE_OUTPUT_N_GT_ONE));
+        assert!(
+            !dry.remaining_findings
+                .iter()
+                .any(|f| SUPPORTED_AUTOFIX_RULES.contains(&f.rule_id.as_str())),
+            "expected 0 autofixable findings remaining after dry-run: {:?}",
+            dry.remaining_findings
+        );
+
+        // Apply mode updates file on disk and re-scan finds 0 autofixable findings.
+        let applied = fix_path(&src_dir, FixMode::Apply).unwrap();
+        assert_eq!(applied.files_changed(), 1);
+        assert_eq!(applied.total_edits(), 3);
+        assert!(applied.file_fixes[0].written);
+        assert!(
+            !applied
+                .remaining_findings
+                .iter()
+                .any(|f| SUPPORTED_AUTOFIX_RULES.contains(&f.rule_id.as_str())),
+            "expected 0 autofixable findings remaining after apply: {:?}",
+            applied.remaining_findings
+        );
+
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        assert_ne!(on_disk, original);
+        assert!(on_disk.contains("prompt_cache_key=\"triage-v1\""));
+        assert!(on_disk.contains("n=1,"));
+        assert!(on_disk.contains("sorted(registry.values()"));
+
+        // Second Apply pass must be a no-op (idempotent).
+        let second = fix_path(&src_dir, FixMode::Apply).unwrap();
+        assert_eq!(second.files_changed(), 0);
+        assert_eq!(second.total_edits(), 0);
+        assert!(!second
+            .remaining_findings
+            .iter()
+            .any(|f| SUPPORTED_AUTOFIX_RULES.contains(&f.rule_id.as_str())));
+    }
+
+    // -----------------------------------------------------------------------
+    // Existing should-detect fixtures round-trip verification
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn existing_should_detect_fixtures_fix_cleanly_without_syntax_errors() {
+        let fixtures_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../inspect-rules-tier1/tests/rules");
+
+        let rules_and_expected_manual: &[(&str, &[&str])] = &[
+            (RULE_OPENAI_CACHE_KEY, &[]),
+            (
+                RULE_NON_DETERMINISTIC_TOOLS,
+                &[
+                    "04_py_responses_conditional_comp.py",
+                    "08_ts_anthropic_conditional_spread.ts",
+                ],
+            ),
+            (RULE_ANTHROPIC_BREAKPOINT_OVERFLOW, &[]),
+            (RULE_OUTPUT_N_GT_ONE, &[]),
+        ];
+
+        let mut total_fixed = 0usize;
+        let mut total_expected_manual = 0usize;
+
+        for &(rule_id, manual_files) in rules_and_expected_manual {
+            let dir = fixtures_root.join(rule_id).join("should-detect");
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_file())
+                .collect();
+            entries.sort();
+            assert!(
+                !entries.is_empty(),
+                "expected fixtures in {}",
+                dir.display()
+            );
+
+            for entry in entries {
+                let file_name = entry.file_name().unwrap().to_str().unwrap();
+                let ext = entry.extension().unwrap().to_str().unwrap();
+                let lang = Language::from_extension(ext).unwrap();
+                let source = std::fs::read_to_string(&entry).unwrap();
+                // Use a non-fixture virtual path so rules do not skip it.
+                let virtual_path = format!("src/{file_name}");
+
+                if manual_files.contains(&file_name) {
+                    let initial = run_all_rules(&source, lang, &virtual_path);
+                    assert!(
+                        initial.iter().any(|f| f.rule_id == rule_id),
+                        "expected {rule_id} to fire on {file_name}"
+                    );
+                    let outcome = fix_source(&source, lang, &virtual_path, &initial);
+                    assert!(
+                        !outcome.applied_edits.iter().any(|e| e.rule_id == rule_id),
+                        "expected {file_name} to be skipped as manual for {rule_id}"
+                    );
+                    assert!(
+                        outcome.skipped_manual.iter().any(|s| s.rule_id == rule_id),
+                        "expected skipped_manual entry for {file_name}"
+                    );
+                    total_expected_manual += 1;
+                } else {
+                    assert_round_trip(&source, lang, &virtual_path, rule_id);
+                    total_fixed += 1;
+                }
+            }
+        }
+
+        assert!(
+            total_fixed >= 24,
+            "expected at least 24 fixtures fixed cleanly, got {total_fixed}"
+        );
+        assert_eq!(total_expected_manual, 2);
+    }
+}
