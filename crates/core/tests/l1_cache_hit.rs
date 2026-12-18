@@ -650,6 +650,24 @@ async fn provider_cache_discount_excluded_from_tt_saved() {
         "provider-cache-saved should equal baseline − cost = {expected_provider_saved}; \
          got {provider_cache_saved}"
     );
+    assert_eq!(
+        resp.headers()
+            .get("x-tokentrimmer-provider-cache-read-tokens")
+            .and_then(|v| v.to_str().ok()),
+        Some("50")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-tokentrimmer-provider-cache-write-tokens")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-tokentrimmer-provider-cache-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("hit")
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -9,7 +9,7 @@
 # Flow: create a test clock + customer (test card) → subscribe to the flat Pro
 # price + the metered overage price → report 100,000 overage requests to the
 # meter → advance the clock past the period end → read the invoice and assert a
-# ~$25 overage line (100,000 × $0.00025). Cleans up the test clock (and the
+# ~$10 overage line (100,000 × $0.00010). Cleans up the test clock (and the
 # customer/subscription it owns) at the end. TEST mode only.
 set -euo pipefail
 
@@ -110,9 +110,9 @@ echo "$INVOICES" | jq '[.data[] | {number, status, total,
 echo "7) verdict"
 OVERAGE_CENTS=$(echo "$INVOICES" | jq --arg p "$STRIPE_OVERAGE_PRICE_PRO" \
   '[.data[].lines.data[] | select((.price.id // .pricing.price_details.price)==$p) | .amount] | add // 0')
-echo "   overage billed: ${OVERAGE_CENTS} cents (expected 2500 = \$25.00)"
-if [ "$OVERAGE_CENTS" = "2500" ]; then
+echo "   overage billed: ${OVERAGE_CENTS} cents (expected 1000 = \$10.00)"
+if [ "$OVERAGE_CENTS" = "1000" ]; then
   echo "   ✅ PASS — metered overage billed correctly"
 else
-  echo "   ⚠️ MISMATCH — got ${OVERAGE_CENTS}, expected 2500 (see invoice lines above)"
+  echo "   ⚠️ MISMATCH — got ${OVERAGE_CENTS}, expected 1000 (see invoice lines above)"
 fi

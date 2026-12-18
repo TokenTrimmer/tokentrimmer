@@ -8,7 +8,7 @@
 TokenTrimmer is four products that ship together:
 
 - **Gateway** — [OpenAI-compatible](COMPATIBILITY.md) HTTP proxy with rule-based routing, two-layer caching (L1 Redis exact-match + L2 pgvector semantic), cross-provider failover with circuit breakers, and per-request cost telemetry via `x-tokentrimmer-*` response headers.
-- **Inspect** — Static analyzer that scans Python, TypeScript, and JavaScript codebases for token-waste patterns (25 Tier-1 rules: oversized prompts, missing prompt caching, unbounded agent loops, flagship models on classification work, …).
+- **Inspect** — Static analyzer that scans Python, TypeScript, and JavaScript codebases for token-waste patterns (26 Tier-1 rules: oversized prompts, missing prompt caching, unbounded agent loops, flagship models on classification work, …).
 - **Plan** — Deterministic replay simulator that projects how a proposed config change would have affected cost, savings, and cache hit rate, with bootstrap confidence intervals.
 - **Reporting** — Dashboard, weekly digest, monthly PDF (closed-source, hosted-only).
 
@@ -18,7 +18,7 @@ This repo is the **open-source core** (Apache 2.0): the Gateway, the `tt` CLI, t
 
 ## Status
 
-Alpha. The open-source core is implemented and tested: the Gateway (routing, L1/L2 caching, failover), all 25 Tier-1 Inspect rules, the Plan replay engine, the full `tt` CLI, the MCP server, retrieval, and the three SDKs all ship from this repo, gated by CI (fmt, clippy `-D warnings`, tests, and a self-inspect run).
+Alpha. The open-source core is implemented and tested: the Gateway (routing, L1/L2 caching, failover), all 26 Tier-1 Inspect rules, the Plan replay engine, the full `tt` CLI, the MCP server, retrieval, and the three SDKs all ship from this repo, gated by CI (fmt, clippy `-D warnings`, tests, and a self-inspect run).
 
 Two things to know up front, so you don't find out the hard way:
 
@@ -114,7 +114,7 @@ crates/
 ├── tokenize/                  Shared token estimator
 ├── preview/                   Cost-preview engine
 ├── inspect-core/              Rule trait, tree-sitter harness
-├── inspect-rules-tier1/       The 25 Tier-1 rules
+├── inspect-rules-tier1/       The 26 Tier-1 rules
 ├── plan-core/                 Replay engine + bootstrap CIs
 ├── retrieval/                 RAG / context-compression engine
 ├── mcp/                       MCP server

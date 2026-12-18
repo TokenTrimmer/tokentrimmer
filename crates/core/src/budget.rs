@@ -99,7 +99,7 @@ pub struct BudgetLimits {
 }
 
 impl BudgetLimits {
-    /// The Free-tier shape: 60 requests/minute, 10 000 requests/month, no USD
+    /// The Free-tier shape: 60 requests/minute, 25 000 requests/month, no USD
     /// cap (Free is metered by volume, not spend), no L2 cache. Mirrors
     /// `tt_api::tier::limits_for("free")` — see [`tier_budget_limits`] for the
     /// full mapping.
@@ -108,11 +108,11 @@ impl BudgetLimits {
         Self {
             monthly_cap_usd: None,
             max_requests_per_min: Some(60),
-            monthly_request_cap: Some(10_000),
+            monthly_request_cap: Some(25_000),
             // P0-3 COGS guard: ~10x the billed cap. A pure-cache-hit free
             // tenant bills nothing but still consumes infra; bound served
-            // volume at 100 000/month.
-            monthly_served_cap: Some(100_000),
+            // volume at 250 000/month.
+            monthly_served_cap: Some(250_000),
             l2_cache: false,
             breach_policy: BreachPolicy::Block,
         }
@@ -145,7 +145,7 @@ impl BudgetLimits {
 ///
 /// | Tier  | rpm cap | monthly cap | L2 cache |
 /// |-------|---------|-------------|----------|
-/// | free  | 60      | 10 000      | no       |
+/// | free  | 60      | 25 000      | no       |
 /// | pro   | 600     | unlimited   | yes      |
 /// | team  | unlimited | unlimited | yes      |
 /// | scale | unlimited | unlimited | yes      |
@@ -1043,10 +1043,11 @@ mod tests {
     }
 
     #[test]
-    fn free_tier_shape_is_60_per_min_and_10000_per_month() {
+    fn free_tier_shape_is_60_per_min_and_25000_per_month() {
         let l = BudgetLimits::free_tier();
         assert_eq!(l.max_requests_per_min, Some(60));
-        assert_eq!(l.monthly_request_cap, Some(10_000));
+        assert_eq!(l.monthly_request_cap, Some(25_000));
+        assert_eq!(l.monthly_served_cap, Some(250_000));
         assert_eq!(l.monthly_cap_usd, None);
     }
 
@@ -1092,7 +1093,8 @@ mod tests {
     fn free_tier_limits_for_free_active() {
         let l = tier_budget_limits("free", "active");
         assert_eq!(l.max_requests_per_min, Some(60));
-        assert_eq!(l.monthly_request_cap, Some(10_000));
+        assert_eq!(l.monthly_request_cap, Some(25_000));
+        assert_eq!(l.monthly_served_cap, Some(250_000));
         assert_eq!(l.monthly_cap_usd, None);
         assert!(!l.l2_cache, "Free is L1-only");
     }
@@ -1127,7 +1129,7 @@ mod tests {
         // a stray tier='enterprise' must grant only Free, never Scale.
         let l = tier_budget_limits("enterprise", "active");
         assert_eq!(l.max_requests_per_min, Some(60));
-        assert_eq!(l.monthly_request_cap, Some(10_000));
+        assert_eq!(l.monthly_request_cap, Some(25_000));
         assert!(!l.l2_cache, "enterprise must not get L2 (it's Free)");
     }
 
@@ -1135,7 +1137,7 @@ mod tests {
     fn unknown_tier_falls_back_to_free() {
         let l = tier_budget_limits("mystery", "active");
         assert_eq!(l.max_requests_per_min, Some(60));
-        assert_eq!(l.monthly_request_cap, Some(10_000));
+        assert_eq!(l.monthly_request_cap, Some(25_000));
         assert!(!l.l2_cache);
     }
 
@@ -1144,7 +1146,7 @@ mod tests {
         // A canceled Pro org is enforced at Free caps.
         let l = tier_budget_limits("pro", "canceled");
         assert_eq!(l.max_requests_per_min, Some(60));
-        assert_eq!(l.monthly_request_cap, Some(10_000));
+        assert_eq!(l.monthly_request_cap, Some(25_000));
         assert!(!l.l2_cache);
     }
 
@@ -1176,7 +1178,7 @@ mod tests {
 
     #[test]
     fn free_org_over_monthly_cap_gets_denied() {
-        // Simulate a Free org that has reached its 10 000 request cap.
+        // Simulate a Free org that has reached its 25 000 request cap.
         // Advance the clock by >60 s between batches so the rpm window
         // resets, avoiding a DenyRate before the monthly cap is hit.
         let limits = tier_budget_limits("free", "active");
@@ -1185,7 +1187,7 @@ mod tests {
         let cap_only = BudgetLimits {
             monthly_cap_usd: None,
             max_requests_per_min: None,
-            monthly_request_cap: Some(10_000),
+            monthly_request_cap: Some(25_000),
             monthly_served_cap: None,
             l2_cache: false,
             breach_policy: BreachPolicy::Block,
@@ -1195,27 +1197,27 @@ mod tests {
         let org = Uuid::from_u128(99);
         // P0-1: the billed counter advances on settle(cached=false), so each
         // billable request is check()+settle(false).
-        for _ in 0..10_000 {
+        for _ in 0..25_000 {
             assert!(e.check(org, now).is_allowed());
             e.settle(org, false, now);
         }
         assert_eq!(
             e.check(org, now),
             BudgetDecision::DenyMonthlyRequests,
-            "Free org at 10k cap must be denied"
+            "Free org at 25k cap must be denied"
         );
 
         // Also verify the free_tier() limits (with rpm) hit the monthly cap
         // when the clock advances to avoid rpm conflicts. Each billable request
-        // is check()+settle(false); the 100k served cap is far above 10k so it
+        // is check()+settle(false); the 250k served cap is far above 25k so it
         // never fires here.
         let e2 = InMemoryBudgetEnforcer::new(limits);
         let org2 = Uuid::from_u128(199);
         let mut total = 0u32;
-        'outer: for minute in 0i64..200 {
+        'outer: for minute in 0i64..450 {
             let ts = t(2026, 5, 1, 0, 0, 0) + chrono::Duration::seconds(minute * 61);
             for _ in 0..59u32 {
-                if total >= 10_000 {
+                if total >= 25_000 {
                     break 'outer;
                 }
                 assert!(
@@ -1226,12 +1228,12 @@ mod tests {
                 total += 1;
             }
         }
-        assert_eq!(total, 10_000, "should have issued exactly 10_000 requests");
-        let last_ts = t(2026, 5, 1, 0, 0, 0) + chrono::Duration::seconds(201 * 61);
+        assert_eq!(total, 25_000, "should have issued exactly 25_000 requests");
+        let last_ts = t(2026, 5, 1, 0, 0, 0) + chrono::Duration::seconds(451 * 61);
         assert_eq!(
             e2.check(org2, last_ts),
             BudgetDecision::DenyMonthlyRequests,
-            "Free org at 10k cap must be denied (with rpm enabled)"
+            "Free org at 25k cap must be denied (with rpm enabled)"
         );
     }
 
@@ -1421,10 +1423,10 @@ mod tests {
     #[test]
     fn free_tier_served_cap_is_10x_billed_cap() {
         let l = BudgetLimits::free_tier();
-        assert_eq!(l.monthly_request_cap, Some(10_000));
+        assert_eq!(l.monthly_request_cap, Some(25_000));
         assert_eq!(
             l.monthly_served_cap,
-            Some(100_000),
+            Some(250_000),
             "free served cap should default to ~10x the billed cap"
         );
     }
@@ -1437,8 +1439,8 @@ mod tests {
         let e = InMemoryBudgetEnforcer::new(BudgetLimits {
             monthly_cap_usd: None,
             max_requests_per_min: Some(2),
-            monthly_request_cap: Some(10_000),
-            monthly_served_cap: Some(100_000),
+            monthly_request_cap: Some(25_000),
+            monthly_served_cap: Some(250_000),
             l2_cache: false,
             breach_policy: BreachPolicy::Block,
         });

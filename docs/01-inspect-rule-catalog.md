@@ -248,6 +248,12 @@ Every rule has the following fields:
 - **Why it costs:** Provider prompt caches key on an exact serialized prefix starting with tool schemas; unstable tool ordering or per-turn tool mutations silently invalidate prompt caches on every turn.
 - **Fix:** Sort tools deterministically by tool name and keep the tool array stable across turns, or enable lossless gateway canonicalization via `X-TokenTrimmer-Canonicalize-Tools: 1`.
 
+### `cache-openai-prompt-cache-key-missing`
+- **Tier:** 1 · **Severity:** low · **Priority:** **P1**
+- **Detect:** OpenAI SDK `chat.completions.create` or `responses.create` calls carrying a cache-worthy repeated prefix (non-empty `tools` or substantial static `system`/`developer` `instructions`) without specifying `prompt_cache_key`. Ships in the Tier-1 rule pack (`all_rules()`).
+- **Why it costs:** OpenAI's automatic prompt cache routes requests by prefix hash; under concurrent traffic, identical prefixes can spill across cache shards and suffer unnecessary cache misses unless pinned to a shared shard key.
+- **Fix:** Add `prompt_cache_key="<workload-id>"` (e.g. `"support-triage-v1"`) to keep concurrent requests pinned to the same cache shard.
+
 ---
 
 ## 4. Context & conversation management

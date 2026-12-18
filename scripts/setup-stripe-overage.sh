@@ -11,7 +11,7 @@
 #
 # The gateway reports usage via event_name=tt_overage_requests with
 # payload{stripe_customer_id, value}; the rates below are the published
-# per-10K overage ($2.50 / $1.50 / $1.00 → per-request cents).
+# per-10K overage ($1.00 / $0.75 / $0.50 → per-request cents).
 set -euo pipefail
 
 : "${STRIPE_SECRET_KEY:?must be set; export it or source your env file}"
@@ -73,12 +73,12 @@ overage_price() {
     | jq -r '.id'
 }
 
-PRO_M=$(overage_price "TokenTrimmer Pro" pro 0.025 month)    # $2.50 / 10K
-PRO_A=$(overage_price "TokenTrimmer Pro" pro 0.025 year)
-TEAM_M=$(overage_price "TokenTrimmer Team" team 0.015 month) # $1.50 / 10K
-TEAM_A=$(overage_price "TokenTrimmer Team" team 0.015 year)
-SCALE_M=$(overage_price "TokenTrimmer Scale" scale 0.010 month) # $1.00 / 10K
-SCALE_A=$(overage_price "TokenTrimmer Scale" scale 0.010 year)
+PRO_M=$(overage_price "TokenTrimmer Pro" pro 0.010 month)      # $1.00 / 10K
+PRO_A=$(overage_price "TokenTrimmer Pro" pro 0.010 year)
+TEAM_M=$(overage_price "TokenTrimmer Team" team 0.0075 month)  # $0.75 / 10K
+TEAM_A=$(overage_price "TokenTrimmer Team" team 0.0075 year)
+SCALE_M=$(overage_price "TokenTrimmer Scale" scale 0.005 month) # $0.50 / 10K
+SCALE_A=$(overage_price "TokenTrimmer Scale" scale 0.005 year)
 
 cat <<EOF
 
