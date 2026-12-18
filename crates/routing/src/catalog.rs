@@ -49,6 +49,31 @@ struct Mapping {
 const MAPPINGS: &[Mapping] = &[
     Mapping {
         provider: "openai",
+        sources: &["gpt-6.3-astra", "gpt-6.2-astra"],
+        target: "gpt-6.2-sol",
+    },
+    Mapping {
+        provider: "openai",
+        sources: &["gpt-6.2-sol"],
+        target: "gpt-6.1-terra",
+    },
+    Mapping {
+        provider: "openai",
+        sources: &["gpt-6.1-terra"],
+        target: "gpt-6-luna",
+    },
+    Mapping {
+        provider: "openai",
+        sources: &["gpt-5.6-sol"],
+        target: "gpt-5.6-terra",
+    },
+    Mapping {
+        provider: "openai",
+        sources: &["gpt-5.6-terra"],
+        target: "gpt-5.6-luna",
+    },
+    Mapping {
+        provider: "openai",
         sources: &["gpt-5.5"],
         target: "gpt-5.4",
     },
@@ -59,18 +84,73 @@ const MAPPINGS: &[Mapping] = &[
     },
     Mapping {
         provider: "openai",
+        sources: &["gpt-4.1"],
+        target: "gpt-4.1-mini",
+    },
+    Mapping {
+        provider: "openai",
         sources: &["gpt-4o"],
         target: "gpt-4o-mini",
     },
     Mapping {
         provider: "anthropic",
-        sources: &["claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6"],
+        sources: &["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5"],
+        target: "claude-sonnet-5-5",
+    },
+    Mapping {
+        provider: "anthropic",
+        sources: &["claude-sonnet-5-5"],
+        target: "claude-haiku-5-5",
+    },
+    Mapping {
+        provider: "anthropic",
+        sources: &["claude-opus-5"],
+        target: "claude-sonnet-5",
+    },
+    Mapping {
+        provider: "anthropic",
+        sources: &[
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-sonnet-4-6",
+            "claude-sonnet-5",
+        ],
         target: "claude-haiku-4-5",
+    },
+    Mapping {
+        provider: "gemini",
+        sources: &["gemini-4-carbon", "gemini-4-neon"],
+        target: "gemini-4-hydrogen",
+    },
+    Mapping {
+        provider: "gemini",
+        sources: &["gemini-4-hydrogen"],
+        target: "gemini-3.8-flash",
+    },
+    Mapping {
+        provider: "gemini",
+        sources: &["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"],
+        target: "gemini-3.5-flash-lite",
     },
     Mapping {
         provider: "gemini",
         sources: &["gemini-3.1-pro", "gemini-3.5-flash"],
         target: "gemini-3.1-flash-lite",
+    },
+    Mapping {
+        provider: "mistral",
+        sources: &["mistral-large-4-0"],
+        target: "mistral-5-flash",
+    },
+    Mapping {
+        provider: "mistral",
+        sources: &["mistral-5-flash"],
+        target: "mistral-5-nano",
+    },
+    Mapping {
+        provider: "mistral",
+        sources: &["mistral-large-latest", "mistral-medium-latest"],
+        target: "mistral-small-latest",
     },
 ];
 

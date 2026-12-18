@@ -5,8 +5,10 @@
 
 pub mod agent_no_termination_condition;
 pub mod agent_runaway_loop_tripwire;
+pub mod cache_anthropic_breakpoint_overflow;
 pub mod cache_anthropic_prompt_cache_missing;
 pub mod cache_anthropic_tools_not_cached;
+pub mod cache_non_deterministic_tools;
 pub mod cache_openai_prompt_cache_eligible;
 pub mod config_agents_md_contains_secrets;
 pub mod config_agents_md_too_long;
@@ -29,8 +31,10 @@ pub mod raw_document_to_vision_model;
 
 pub use agent_no_termination_condition::AgentNoTerminationConditionRule;
 pub use agent_runaway_loop_tripwire::AgentRunawayLoopTripwireRule;
+pub use cache_anthropic_breakpoint_overflow::CacheAnthropicBreakpointOverflowRule;
 pub use cache_anthropic_prompt_cache_missing::CacheAnthropicPromptCacheMissingRule;
 pub use cache_anthropic_tools_not_cached::CacheAnthropicToolsNotCachedRule;
+pub use cache_non_deterministic_tools::CacheNonDeterministicToolsRule;
 pub use cache_openai_prompt_cache_eligible::CacheOpenaiPromptCacheEligibleRule;
 pub use config_agents_md_contains_secrets::ConfigAgentsMdContainsSecretsRule;
 pub use config_agents_md_too_long::ConfigAgentsMdTooLongRule;

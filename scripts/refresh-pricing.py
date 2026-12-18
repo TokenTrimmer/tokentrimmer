@@ -42,6 +42,11 @@ TOLERANCE_USD_PER_M = 0.005
 # authoritatively prices. Anthropic/Gemini version separators differ (dash vs
 # dot). Rows absent here are reported "manual".
 SLUG = {
+    ("openai", "gpt-6.3-astra"): "openai/gpt-6.3-astra",
+    ("openai", "gpt-6.2-astra"): "openai/gpt-6.2-astra",
+    ("openai", "gpt-6.2-sol"): "openai/gpt-6.2-sol",
+    ("openai", "gpt-6.1-terra"): "openai/gpt-6.1-terra",
+    ("openai", "gpt-6-luna"): "openai/gpt-6-luna",
     ("openai", "gpt-5.6-sol"): "openai/gpt-5.6-sol",
     ("openai", "gpt-5.6-terra"): "openai/gpt-5.6-terra",
     ("openai", "gpt-5.6-luna"): "openai/gpt-5.6-luna",
@@ -56,12 +61,21 @@ SLUG = {
     ("openai", "gpt-4o-mini"): "openai/gpt-4o-mini",
     ("openai", "o3"): "openai/o3",
     ("openai", "o4-mini"): "openai/o4-mini",
+    ("anthropic", "claude-fable-5-2"): "anthropic/claude-fable-5.2",
+    ("anthropic", "claude-mythos-5-2"): "anthropic/claude-mythos-5.2",
+    ("anthropic", "claude-opus-5-5"): "anthropic/claude-opus-5.5",
+    ("anthropic", "claude-sonnet-5-5"): "anthropic/claude-sonnet-5.5",
+    ("anthropic", "claude-haiku-5-5"): "anthropic/claude-haiku-5.5",
     ("anthropic", "claude-sonnet-5"): "anthropic/claude-sonnet-5",
     ("anthropic", "claude-opus-5"): "anthropic/claude-opus-5",
     ("anthropic", "claude-haiku-4-5"): "anthropic/claude-haiku-4.5",
     ("anthropic", "claude-sonnet-4-6"): "anthropic/claude-sonnet-4.6",
     ("anthropic", "claude-opus-4-7"): "anthropic/claude-opus-4.7",
     ("anthropic", "claude-opus-4-8"): "anthropic/claude-opus-4.8",
+    ("gemini", "gemini-4-carbon"): "google/gemini-4-carbon",
+    ("gemini", "gemini-4-neon"): "google/gemini-4-neon",
+    ("gemini", "gemini-4-hydrogen"): "google/gemini-4-hydrogen",
+    ("gemini", "gemini-3.8-flash"): "google/gemini-3.8-flash",
     ("gemini", "gemini-3.7-flash"): "google/gemini-3.7-flash",
     ("gemini", "gemini-3.6-flash"): "google/gemini-3.6-flash",
     ("gemini", "gemini-3.5-flash-lite"): "google/gemini-3.5-flash-lite",
@@ -69,6 +83,9 @@ SLUG = {
     ("gemini", "gemini-3.1-pro"): "google/gemini-3.1-pro-preview",  # no stable slug yet
     ("gemini", "gemini-3.1-flash-lite"): "google/gemini-3.1-flash-lite",
     ("mistral", "mistral-large-latest"): "mistralai/mistral-large",
+    ("mistral", "mistral-large-4-0"): "mistralai/mistral-large-4-0",
+    ("mistral", "mistral-5-flash"): "mistralai/mistral-5-flash",
+    ("mistral", "mistral-5-nano"): "mistralai/mistral-5-nano",
 }
 
 # Host-specific resale rates (Groq/Together) aren't in /models. OpenRouter's
@@ -102,10 +119,13 @@ def latest_entries(catalog_path: Path) -> list[dict]:
     return [{"provider": k[0], "model": k[1], **v} for k, v in sorted(by_key.items())]
 
 
-def fetch_openrouter() -> dict[str, dict]:
-    req = urllib.request.Request(OPENROUTER_URL, headers={"User-Agent": "tt-pricing-refresh"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.load(resp)
+def fetch_openrouter(source_file: Path | None = None) -> dict[str, dict]:
+    if source_file is not None:
+        payload = json.loads(source_file.read_text(encoding="utf-8"))
+    else:
+        req = urllib.request.Request(OPENROUTER_URL, headers={"User-Agent": "tt-pricing-refresh"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.load(resp)
     out: dict[str, dict] = {}
     for m in payload.get("data", []):
         out[m["id"]] = m.get("pricing", {})
@@ -147,8 +167,19 @@ def per_m(token_price: str | float | None) -> float | None:
         return None
 
 
+def _arg_value(argv: list[str], flag: str) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
 def main() -> int:
     as_json = "--json" in sys.argv
+    source_raw = _arg_value(sys.argv[1:], "--source-file")
+    source_file = Path(source_raw) if source_raw else None
 
     # The catalog's openrouter:* rows are priced directly by their slug.
     rows = latest_entries(CATALOG)
@@ -158,7 +189,7 @@ def main() -> int:
             slug_for[(r["provider"], r["model"])] = r["model"]
 
     try:
-        live = fetch_openrouter()
+        live = fetch_openrouter(source_file=source_file)
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: could not fetch {OPENROUTER_URL}: {exc}", file=sys.stderr)
         return 2
@@ -178,7 +209,7 @@ def main() -> int:
                 continue
             live_in, live_out = per_m(pricing.get("prompt")), per_m(pricing.get("completion"))
             src = slug
-        elif host is not None:  # host-specific rate via the endpoints API
+        elif host is not None and source_file is None:  # host-specific rate via endpoints API
             hp = host_price(*host)
             src = f"{host[1]}@{host[0]}"
             if hp is None:

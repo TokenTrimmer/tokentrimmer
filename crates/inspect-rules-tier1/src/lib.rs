@@ -5,8 +5,10 @@ pub mod rules;
 
 pub use rules::AgentNoTerminationConditionRule;
 pub use rules::AgentRunawayLoopTripwireRule;
+pub use rules::CacheAnthropicBreakpointOverflowRule;
 pub use rules::CacheAnthropicPromptCacheMissingRule;
 pub use rules::CacheAnthropicToolsNotCachedRule;
+pub use rules::CacheNonDeterministicToolsRule;
 pub use rules::CacheOpenaiPromptCacheEligibleRule;
 pub use rules::ConfigAgentsMdContainsSecretsRule;
 pub use rules::ConfigAgentsMdTooLongRule;
@@ -62,6 +64,9 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(InlineDataOffloadCandidateRule::new()),
         // Document Lane (D1): raw image / base64-PDF fed straight to a vision model.
         Box::new(RawDocumentToVisionModelRule::new()),
+        // Phase-3 prompt-cache hygiene rules.
+        Box::new(CacheAnthropicBreakpointOverflowRule::new()),
+        Box::new(CacheNonDeterministicToolsRule::new()),
     ]
 }
 

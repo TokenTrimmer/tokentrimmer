@@ -167,14 +167,14 @@ mod tests {
     #[test]
     fn embedded_catalog_parses_all_providers() {
         let c = model_catalog();
-        assert_eq!(c.len(), 63, "native (28) + compat (35)");
-        assert_eq!(c.for_provider("openai").len(), 16); // + gpt-5.6 family, gpt-4.1 family, pro variants
-        assert_eq!(c.for_provider("anthropic").len(), 6); // + claude-5 family
-        assert_eq!(c.for_provider("gemini").len(), 6); // + gemini-3.6/3.7
-        assert_eq!(c.for_provider("mistral").len(), 5);
+        assert_eq!(c.len(), 88, "native (42) + compat (46)");
+        assert_eq!(c.for_provider("openai").len(), 21); // + gpt-6.x family, gpt-5.6 family, gpt-4.1 family, pro variants
+        assert_eq!(c.for_provider("anthropic").len(), 11); // + claude-5.5/5.2/5 families
+        assert_eq!(c.for_provider("gemini").len(), 10); // + gemini-4 family, gemini-3.6/3.7/3.8
+        assert_eq!(c.for_provider("mistral").len(), 8); // + mistral-large-4-0, mistral-5-flash/nano
         assert_eq!(c.for_provider("groq").len(), 4);
         assert_eq!(c.for_provider("together").len(), 4);
-        assert_eq!(c.for_provider("openrouter").len(), 22);
+        assert_eq!(c.for_provider("openrouter").len(), 30);
         assert!(c.for_provider("nonesuch").is_empty());
         assert!(!c.is_empty());
     }
@@ -191,8 +191,10 @@ mod tests {
             .unwrap();
         assert!(deepseek.capabilities.contains(&Capability::Reasoning));
         // namespaced ids are distinct (provider, model) keys
-        let or_gemini = c.model_info("openrouter", "google/gemini-3.1-pro").unwrap();
-        assert_eq!(or_gemini.max_input_tokens, 1_000_000);
+        let or_gemini = c
+            .model_info("openrouter", "google/gemini-3.1-pro-preview")
+            .unwrap();
+        assert_eq!(or_gemini.max_input_tokens, 1_048_576);
         let together_v3 = c.model_info("together", "deepseek-ai/DeepSeek-V3").unwrap();
         assert_eq!(together_v3.max_input_tokens, 64_000);
     }
@@ -239,6 +241,9 @@ mod tests {
         assert_eq!(o3.max_input_tokens, 200_000);
         assert_eq!(o3.max_output_tokens, 100_000);
         assert!(o3.capabilities.contains(&Capability::Reasoning));
+        assert!(o3.capabilities.contains(&Capability::PromptCaching));
+        let o4_mini = c.model_info("openai", "o4-mini").unwrap();
+        assert!(o4_mini.capabilities.contains(&Capability::PromptCaching));
         let pro = c.model_info("gemini", "gemini-3.1-pro").unwrap();
         assert_eq!(pro.max_input_tokens, 1_048_576);
         assert!(c.model_info("openai", "nope").is_none());
@@ -272,9 +277,25 @@ mod tests {
 
         // The OpenRouter mirror of Sonnet 4.6 tracks the same window.
         let or_sonnet = c
-            .model_info("openrouter", "anthropic/claude-sonnet-4-6")
+            .model_info("openrouter", "anthropic/claude-sonnet-4.6")
             .unwrap();
         assert_eq!(or_sonnet.max_input_tokens, 1_000_000);
         assert_eq!(or_sonnet.max_output_tokens, 65_536);
+    }
+
+    #[test]
+    fn model_and_pricing_catalogs_have_exact_key_parity() {
+        use std::collections::BTreeSet;
+        let model_keys: BTreeSet<(String, String)> = model_catalog()
+            .all()
+            .iter()
+            .map(|m| (m.provider.clone(), m.id.clone()))
+            .collect();
+        let pricing_keys: BTreeSet<(String, String)> =
+            crate::pricing::catalog().pairs().into_iter().collect();
+        assert_eq!(
+            model_keys, pricing_keys,
+            "models.toml and pricing.toml must carry identical (provider, model) key sets"
+        );
     }
 }
