@@ -9,6 +9,7 @@ description = "Model Context Protocol server exposing TokenTrimmer intelligence 
 
 [dependencies]
 tt-shared.workspace = true
+tt-tokenize.workspace = true
 tt-auth.workspace = true
 tt-context.workspace = true
 tt-inspect-core.workspace = true

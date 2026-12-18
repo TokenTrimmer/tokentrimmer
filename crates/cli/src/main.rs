@@ -1233,13 +1233,17 @@ async fn main() -> anyhow::Result<()> {
                 cost::{CostControlBackend, HttpCostBackend},
                 resources::{cost_ledger, inspect_baseline},
                 tools::{
-                    cost_control, find_route_for, inspect_diff, lookup_semantic_cache, preview_cost,
+                    budget_cache_health, cost_control, find_route_for, inspect_diff,
+                    inspect_prompt_cache, lookup_semantic_cache, preview_cost,
                 },
                 Server,
             };
             let ctx = tt_cli::context::ResolvedContext::load(tt_api_key, tt_api_base)?;
             let api_key = auth::validate_api_key(ctx.api_key_string())?;
             let tt_api_base = ctx.base_url;
+            let session_log_dir = dirs::home_dir()
+                .map(|h| h.join(".tokentrimmer").join("sessions"))
+                .unwrap_or_else(|| std::path::PathBuf::from("./sessions"));
             let mut server = Server::new().with_write_enabled(allow_write);
             server
                 .tools
@@ -1250,6 +1254,17 @@ async fn main() -> anyhow::Result<()> {
             server
                 .tools
                 .register(Box::new(inspect_diff::InspectDiffTool));
+            server
+                .tools
+                .register(Box::new(inspect_prompt_cache::InspectPromptCacheTool));
+            server.tools.register(Box::new(
+                budget_cache_health::GetBudgetAndCacheHealthTool::with_http_gateway(
+                    session_log_dir,
+                    tt_api_base.clone(),
+                    api_key.clone(),
+                    reqwest::Client::new(),
+                ),
+            ));
             server.tools.register(Box::new(
                 tt_mcp::tools::get_repo_context::GetRepoContextTool,
             ));
