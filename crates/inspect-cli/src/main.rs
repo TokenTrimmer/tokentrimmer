@@ -13,6 +13,7 @@ use std::process::Command as ProcCommand;
 
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
+use tt_inspect_cli::fix::{format_dry_run_output, format_fix_summary, FixMode};
 use tt_inspect_cli::init::{InitOptions, ProviderChoice, RepoVisibility};
 use tt_inspect_core::Severity;
 
@@ -57,6 +58,16 @@ struct Args {
     /// In `--cost-diff` mode, path to `.tokentrimmer/budgets.toml`.
     #[arg(long, value_name = "PATH")]
     budget_file: Option<PathBuf>,
+
+    /// Apply deterministic, AST-verified autofixes in place, then re-scan and
+    /// report applied vs remaining findings.
+    #[arg(long, conflicts_with = "cost_diff")]
+    fix: bool,
+
+    /// Preview deterministic autofixes as a unified diff without writing any
+    /// files to disk.
+    #[arg(long, conflicts_with = "cost_diff")]
+    fix_dry_run: bool,
 
     /// Accepted for parity with `tt inspect --no-color`.
     #[arg(long)]
@@ -188,15 +199,37 @@ fn run_inspect(
     fail_on: &str,
     output: Option<&str>,
     format: Option<&str>,
+    fix: bool,
+    fix_dry_run: bool,
 ) -> anyhow::Result<()> {
-    let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
-
-    let mut engine = tt_inspect_core::Engine::new();
-    for rule in tt_inspect_rules_tier1::all_rules() {
-        engine.add_rule(rule);
+    if fix_dry_run {
+        let report = tt_inspect_cli::fix::fix_path(Path::new(path), FixMode::DryRun)?;
+        let diff_out = format_dry_run_output(&report);
+        match output {
+            Some(p) if !p.is_empty() && p != "-" => {
+                std::fs::write(p, &diff_out)
+                    .map_err(|e| anyhow::anyhow!("failed to write diff preview to {p}: {e}"))?;
+                eprintln!("wrote dry-run diff preview to {p}");
+            }
+            _ => print!("{diff_out}"),
+        }
+        eprint!("{}", format_fix_summary(&report));
+        return Ok(());
     }
 
-    let findings = engine.scan(Path::new(path));
+    let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
+
+    let findings = if fix {
+        let report = tt_inspect_cli::fix::fix_path(Path::new(path), FixMode::Apply)?;
+        eprint!("{}", format_fix_summary(&report));
+        report.remaining_findings
+    } else {
+        let mut engine = tt_inspect_core::Engine::new();
+        for rule in tt_inspect_rules_tier1::all_rules() {
+            engine.add_rule(rule);
+        }
+        engine.scan(Path::new(path))
+    };
     let formatted = match inspect_output_format(format, output)? {
         OutputFormat::Json => tt_inspect_core::output::format_json(&findings),
         OutputFormat::Sarif => tt_inspect_core::output::format_sarif(&findings),
@@ -397,6 +430,8 @@ fn main() -> anyhow::Result<()> {
             &args.fail_on,
             args.output.as_deref(),
             args.format.as_deref(),
+            args.fix,
+            args.fix_dry_run,
         )
     }
 }
@@ -566,5 +601,32 @@ mod tests {
         assert_eq!(custom.max_call_usd, 0.05);
         assert!(custom.force);
         assert!(custom.dry_run);
+    }
+
+    #[test]
+    fn cli_parses_fix_and_fix_dry_run_and_rejects_cost_diff_conflict() {
+        let fix_raw: Vec<String> = ["tt-inspect", "src", "--fix"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed = Args::try_parse_from(normalize_inspect_argv(fix_raw)).unwrap();
+        assert_eq!(parsed.path, "src");
+        assert!(parsed.fix);
+        assert!(!parsed.fix_dry_run);
+
+        let dry_raw: Vec<String> = ["tt-inspect", "inspect", "src", "--fix-dry-run"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_dry = Args::try_parse_from(normalize_inspect_argv(dry_raw)).unwrap();
+        assert_eq!(parsed_dry.path, "src");
+        assert!(!parsed_dry.fix);
+        assert!(parsed_dry.fix_dry_run);
+
+        let conflict_raw: Vec<String> = ["tt-inspect", ".", "--cost-diff", "--fix"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(Args::try_parse_from(normalize_inspect_argv(conflict_raw)).is_err());
     }
 }

@@ -6584,6 +6584,7 @@ dependencies = [
  "tt-routing",
  "tt-shared",
  "tt-telemetry",
+ "tt-tokenize",
  "url",
  "uuid",
 ]

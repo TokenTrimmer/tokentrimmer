@@ -15,10 +15,12 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 
-use crate::proxy::config::{Config, ForwardTarget, Mode};
+use crate::proxy::config::{Config, ForwardTarget};
 use crate::proxy::forward;
 use crate::proxy::preview;
-use crate::proxy::session::{gateway_accounting_from_headers, LogLine, SessionLog};
+use crate::proxy::routes::{check_session_budget, mode_str, observe_or_log_response};
+use crate::proxy::session::SessionLog;
+use crate::proxy::stream_observe;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -32,6 +34,9 @@ pub async fn post_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(rejected) = check_session_budget(&state) {
+        return rejected;
+    }
     let upstream = upstream_url(&state.config, "/v1/messages");
     let headers = match forward::prepare_forward_headers(
         state.config.mode,
@@ -44,57 +49,28 @@ pub async fn post_messages(
             return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let request_model = stream_observe::extract_request_model(&body);
     // Best-effort cost preview. Bounded by PREVIEW_TIMEOUT_MS (500 ms) so we
     // never delay the user request by more than that even when the gateway
     // is slow. Failure → None → no header injection.
     let preview_headers = preview::fetch(&state.http, &state.config, &body).await;
     match forward::forward_post(&state.http, &upstream, headers, body).await {
         Ok(resp) => {
-            let accounting = gateway_accounting_from_headers(&resp.headers);
-            let _ = state.log.append(&LogLine {
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                mode: match state.config.mode {
-                    Mode::Gateway => "gateway",
-                    Mode::Bypass => "bypass",
-                    Mode::Hybrid => "hybrid",
-                },
-                route: "POST /v1/messages",
-                model: None,
-                input_tokens: None,
-                output_tokens: None,
-                cost_usd: accounting.cost_usd,
-                preview_cost_usd: None,
-                cache_layer: resp
-                    .headers
-                    .get("x-tokentrimmer-cache")
-                    .and_then(|v| v.to_str().ok()),
-                suggested_route: preview_headers
-                    .as_ref()
-                    .and_then(|p| p.suggested_route.as_deref()),
-                suggested_savings_usd: preview_headers
-                    .as_ref()
-                    .and_then(|p| p.suggested_savings_usd),
-                realized_savings_usd: accounting.realized_savings_usd,
-                request_delta_estimate: accounting.request_delta_estimate,
-                trace_id: resp
-                    .headers
-                    .get("x-tokentrimmer-trace-id")
-                    .and_then(|v| v.to_str().ok()),
-            });
-            if !state.config.no_tui {
-                crate::proxy::tui::print_live_line(&state.log.snapshot());
-            }
             let mut response_headers = resp.headers.clone();
             response_headers.insert(
                 "x-tt-proxy-mode",
-                match state.config.mode {
-                    Mode::Gateway => "gateway".parse().unwrap(),
-                    Mode::Bypass => "bypass".parse().unwrap(),
-                    Mode::Hybrid => "hybrid".parse().unwrap(),
-                },
+                axum::http::HeaderValue::from_static(mode_str(state.config.mode)),
             );
             preview::decorate_headers(&mut response_headers, preview_headers.as_ref());
-            let body = forward::into_axum_body(resp.body);
+            let body = observe_or_log_response(
+                &state,
+                &resp.headers,
+                resp.body,
+                "POST /v1/messages",
+                "anthropic",
+                request_model,
+                preview_headers,
+            );
             (resp.status, response_headers, body).into_response()
         }
         Err(e) => {
@@ -125,6 +101,7 @@ fn upstream_url(cfg: &Config, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::config::Mode;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
 
@@ -139,6 +116,9 @@ mod tests {
             session_log_dir: PathBuf::from("/tmp/unused"),
             no_tui: true,
             no_preview: true,
+            session_budget_usd: None,
+            enforce_session_budget: false,
+            no_color: false,
         }
     }
 
@@ -213,6 +193,9 @@ mod tests {
                 session_log_dir: tmp.clone(),
                 no_tui: true,
                 no_preview: true,
+                session_budget_usd: None,
+                enforce_session_budget: false,
+                no_color: false,
             }),
             http: reqwest::Client::new(),
             log: log.clone(),
@@ -252,5 +235,89 @@ mod tests {
 
         gw_mock.assert_calls(2); // Gateway + Hybrid
         anthropic_mock.assert_calls(1); // Bypass only
+    }
+
+    #[tokio::test]
+    async fn enforce_session_budget_rejects_with_402_before_forwarding() {
+        use crate::proxy::session::{LogLine, RequestDeltaEstimate};
+        use axum::http::StatusCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+        log.append(&LogLine {
+            timestamp: "2026-12-18T00:00:00Z".into(),
+            mode: "bypass",
+            route: "POST /v1/messages",
+            model: Some("claude-sonnet-4-6"),
+            input_tokens: Some(1000),
+            output_tokens: Some(200),
+            cost_usd: Some(2.50),
+            preview_cost_usd: None,
+            cache_layer: None,
+            suggested_route: None,
+            suggested_savings_usd: None,
+            realized_savings_usd: None,
+            request_delta_estimate: RequestDeltaEstimate::Unmeasured,
+            trace_id: None,
+            provider_cache_read_tokens: None,
+            provider_cache_write_tokens: None,
+            provider_cache_status: None,
+            provider_cache_saved_usd: None,
+        })
+        .unwrap();
+
+        let cfg = Config::build(
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Mode::Bypass,
+            None,
+            true,
+            true,
+            Some(dir.path().to_path_buf()),
+        )
+        .with_session_budget_usd(Some(2.50))
+        .with_enforce_session_budget(true);
+        let mut cfg = cfg;
+        // Unreachable upstream proves we rejected locally before forwarding.
+        cfg.upstream_anthropic = "http://127.0.0.1:9".into();
+
+        let state = AppState {
+            config: Arc::new(cfg.clone()),
+            http: reqwest::Client::new(),
+            log: log.clone(),
+        };
+
+        // Warn-only mode does NOT reject even when over budget.
+        let warn_state = AppState {
+            config: Arc::new(cfg.with_enforce_session_budget(false)),
+            http: reqwest::Client::new(),
+            log: log.clone(),
+        };
+        assert!(check_session_budget(&warn_state).is_none());
+
+        let resp = post_messages(
+            State(state),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            resp.headers()
+                .get("x-tt-proxy-session-budget-exceeded")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["type"], "session_budget_exceeded");
+        assert!(json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("$2.5000"));
+        assert_eq!(log.snapshot().budget_rejections, 1);
     }
 }

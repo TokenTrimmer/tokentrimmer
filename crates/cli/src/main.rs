@@ -108,6 +108,14 @@ enum Command {
         /// With --from-db: telemetry window size in days.
         #[arg(long, default_value_t = 7)]
         window_days: i64,
+        /// Apply deterministic, AST-verified autofixes in place, then re-scan
+        /// and report applied vs remaining findings.
+        #[arg(long, conflicts_with_all = ["cost_diff", "suggest_plan"])]
+        fix: bool,
+        /// Preview deterministic autofixes as a unified diff without modifying
+        /// any files on disk.
+        #[arg(long, conflicts_with_all = ["cost_diff", "suggest_plan"])]
+        fix_dry_run: bool,
     },
     /// Replay historical telemetry against a proposed config and project
     /// cost/savings/cache-hit-rate impact with bootstrap confidence intervals.
@@ -458,6 +466,16 @@ enum Command {
         no_preview: bool,
         #[arg(long)]
         session_log: Option<String>,
+        /// Optional session spend ceiling in USD. Renders a live budget meter
+        /// and 80%/100% warnings; pair with `--enforce-session-budget` to block
+        /// further requests locally once reached.
+        #[arg(long, value_name = "USD")]
+        session_budget_usd: Option<f64>,
+        /// Reject new `/v1/messages` and `/v1/chat/completions` calls locally
+        /// with HTTP 402 once cumulative session spend meets or exceeds
+        /// `--session-budget-usd` (before forwarding upstream).
+        #[arg(long, requires = "session_budget_usd")]
+        enforce_session_budget: bool,
     },
     /// Manage routing rules via the hosted gateway (requires `tt login`).
     Route {
@@ -1022,6 +1040,8 @@ async fn main() -> anyhow::Result<()> {
             from_db,
             org,
             window_days,
+            fix,
+            fix_dry_run,
         } => {
             if cost_diff {
                 run_cost_diff(
@@ -1041,7 +1061,14 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await?;
             } else {
-                run_inspect(&path, &fail_on, output.as_deref(), format.as_deref())?;
+                run_inspect(
+                    &path,
+                    &fail_on,
+                    output.as_deref(),
+                    format.as_deref(),
+                    fix,
+                    fix_dry_run,
+                )?;
             }
         }
         Command::Plan {
@@ -1206,13 +1233,17 @@ async fn main() -> anyhow::Result<()> {
                 cost::{CostControlBackend, HttpCostBackend},
                 resources::{cost_ledger, inspect_baseline},
                 tools::{
-                    cost_control, find_route_for, inspect_diff, lookup_semantic_cache, preview_cost,
+                    budget_cache_health, cost_control, find_route_for, inspect_diff,
+                    inspect_prompt_cache, lookup_semantic_cache, preview_cost,
                 },
                 Server,
             };
             let ctx = tt_cli::context::ResolvedContext::load(tt_api_key, tt_api_base)?;
             let api_key = auth::validate_api_key(ctx.api_key_string())?;
             let tt_api_base = ctx.base_url;
+            let session_log_dir = dirs::home_dir()
+                .map(|h| h.join(".tokentrimmer").join("sessions"))
+                .unwrap_or_else(|| std::path::PathBuf::from("./sessions"));
             let mut server = Server::new().with_write_enabled(allow_write);
             server
                 .tools
@@ -1223,6 +1254,17 @@ async fn main() -> anyhow::Result<()> {
             server
                 .tools
                 .register(Box::new(inspect_diff::InspectDiffTool));
+            server
+                .tools
+                .register(Box::new(inspect_prompt_cache::InspectPromptCacheTool));
+            server.tools.register(Box::new(
+                budget_cache_health::GetBudgetAndCacheHealthTool::with_http_gateway(
+                    session_log_dir,
+                    tt_api_base.clone(),
+                    api_key.clone(),
+                    reqwest::Client::new(),
+                ),
+            ));
             server.tools.register(Box::new(
                 tt_mcp::tools::get_repo_context::GetRepoContextTool,
             ));
@@ -1694,11 +1736,18 @@ async fn main() -> anyhow::Result<()> {
             no_tui,
             no_preview,
             session_log,
+            session_budget_usd,
+            enforce_session_budget,
         } => {
             use tt_cli::proxy::{
-                config::{Config, CredentialPolicy},
+                config::{validate_session_budget_usd, Config, CredentialPolicy},
                 listener::run as run_listener,
             };
+            if let Some(budget) = session_budget_usd {
+                if let Err(err) = validate_session_budget_usd(budget) {
+                    anyhow::bail!("{err}");
+                }
+            }
             let bind_addr: std::net::IpAddr = bind.parse().context("invalid --bind address")?;
             let ctx = tt_cli::context::ResolvedContext::load(tt_api_key, tt_api_base)?;
             let api_key = ctx.api_key_string();
@@ -1710,6 +1759,7 @@ async fn main() -> anyhow::Result<()> {
                      pass --tt-api-key, or set TT_API_KEY"
                 );
             }
+            let no_color = cli.no_color || std::env::var_os("NO_COLOR").is_some();
             let mut cfg = Config::build(
                 port,
                 bind_addr,
@@ -1718,8 +1768,12 @@ async fn main() -> anyhow::Result<()> {
                 no_tui,
                 no_preview,
                 session_log.map(std::path::PathBuf::from),
-            );
+            )
+            .with_session_budget_usd(session_budget_usd)
+            .with_enforce_session_budget(enforce_session_budget)
+            .with_no_color(no_color);
             cfg.gateway_base_url = ctx.base_url;
+            cfg.validate_session_budget().map_err(anyhow::Error::msg)?;
             cfg.validate_identity_boundary()
                 .map_err(anyhow::Error::msg)?;
             run_listener(cfg).await.context("tt proxy listener")?;
@@ -3256,18 +3310,43 @@ fn run_inspect(
     fail_on: &str,
     output: Option<&str>,
     format: Option<&str>,
+    fix: bool,
+    fix_dry_run: bool,
 ) -> anyhow::Result<()> {
+    use tt_inspect_cli::fix::{format_dry_run_output, format_fix_summary, FixMode};
     use tt_inspect_core::Severity;
+
+    if fix_dry_run {
+        let report = tt_inspect_cli::fix::fix_path(std::path::Path::new(path), FixMode::DryRun)?;
+        let diff_out = format_dry_run_output(&report);
+        match output {
+            Some(p) if !p.is_empty() && p != "-" => {
+                std::fs::write(p, &diff_out)
+                    .map_err(|e| anyhow::anyhow!("failed to write diff preview to {p}: {e}"))?;
+                tt_cli::ui::note(&format!("wrote dry-run diff preview to {p}"));
+            }
+            _ => {
+                print!("{diff_out}");
+            }
+        }
+        eprint!("{}", format_fix_summary(&report));
+        return Ok(());
+    }
 
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
-    let mut engine = tt_inspect_core::Engine::new();
-    // Register all 10 P0 production rules.
-    for rule in tt_inspect_rules_tier1::all_rules() {
-        engine.add_rule(rule);
-    }
-
-    let findings = engine.scan(std::path::Path::new(path));
+    let findings = if fix {
+        let report = tt_inspect_cli::fix::fix_path(std::path::Path::new(path), FixMode::Apply)?;
+        eprint!("{}", format_fix_summary(&report));
+        report.remaining_findings
+    } else {
+        let mut engine = tt_inspect_core::Engine::new();
+        // Register all P0 production rules.
+        for rule in tt_inspect_rules_tier1::all_rules() {
+            engine.add_rule(rule);
+        }
+        engine.scan(std::path::Path::new(path))
+    };
 
     let formatted = match inspect_output_format(format, output)? {
         OutputFormat::Json => tt_inspect_core::output::format_json(&findings),
@@ -4190,5 +4269,71 @@ mod encrypted_cache_posture_tests {
             fly.contains("TT_REQUIRE_ENCRYPTED_CACHE = \"true\""),
             "fly.toml must set TT_REQUIRE_ENCRYPTED_CACHE=true for the hosted role"
         );
+    }
+}
+
+#[cfg(test)]
+mod proxy_cli_flag_tests {
+    use super::*;
+    use tt_cli::proxy::config::validate_session_budget_usd;
+
+    #[test]
+    fn proxy_parses_session_budget_and_enforce_flags() {
+        let cli = Cli::try_parse_from([
+            "tt",
+            "--no-color",
+            "proxy",
+            "--mode",
+            "bypass",
+            "--session-budget-usd",
+            "5.0",
+            "--enforce-session-budget",
+        ])
+        .expect("valid proxy budget flags must parse");
+        assert!(cli.no_color);
+        match cli.command {
+            Command::Proxy {
+                session_budget_usd,
+                enforce_session_budget,
+                ..
+            } => {
+                assert_eq!(session_budget_usd, Some(5.0));
+                assert!(enforce_session_budget);
+                assert!(validate_session_budget_usd(session_budget_usd.unwrap()).is_ok());
+            }
+            _ => panic!("expected Command::Proxy"),
+        }
+    }
+
+    #[test]
+    fn proxy_rejects_enforce_without_session_budget() {
+        let err = Cli::try_parse_from(["tt", "proxy", "--enforce-session-budget"])
+            .err()
+            .expect("--enforce-session-budget without --session-budget-usd must fail");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("--session-budget-usd"),
+            "expected requires error mentioning --session-budget-usd, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn proxy_rejects_non_positive_or_non_finite_session_budget() {
+        for raw in ["0", "0.0", "-2.5", "NaN", "inf", "-inf"] {
+            let cli = Cli::try_parse_from(["tt", "proxy", &format!("--session-budget-usd={raw}")])
+                .expect("clap parses numeric f64 literal before semantic validation");
+            match cli.command {
+                Command::Proxy {
+                    session_budget_usd: Some(val),
+                    ..
+                } => {
+                    assert!(
+                        validate_session_budget_usd(val).is_err(),
+                        "budget {raw} ({val}) must be rejected"
+                    );
+                }
+                _ => panic!("expected Command::Proxy with Some(budget)"),
+            }
+        }
     }
 }

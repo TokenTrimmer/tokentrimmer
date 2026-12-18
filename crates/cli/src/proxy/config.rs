@@ -92,6 +92,9 @@ pub struct Config {
     pub session_log_dir: PathBuf,
     pub no_tui: bool,
     pub no_preview: bool,
+    pub session_budget_usd: Option<f64>,
+    pub enforce_session_budget: bool,
+    pub no_color: bool,
 }
 
 impl Config {
@@ -117,7 +120,36 @@ impl Config {
             session_log_dir: session_log_dir.unwrap_or(default_log_dir),
             no_tui,
             no_preview,
+            session_budget_usd: None,
+            enforce_session_budget: false,
+            no_color: false,
         }
+    }
+
+    pub fn with_session_budget_usd(mut self, session_budget_usd: Option<f64>) -> Self {
+        self.session_budget_usd = session_budget_usd;
+        self
+    }
+
+    pub fn with_enforce_session_budget(mut self, enforce_session_budget: bool) -> Self {
+        self.enforce_session_budget = enforce_session_budget;
+        self
+    }
+
+    pub fn with_no_color(mut self, no_color: bool) -> Self {
+        self.no_color = no_color;
+        self
+    }
+
+    /// Validate `--session-budget-usd` and `--enforce-session-budget` before
+    /// starting the listener.
+    pub fn validate_session_budget(&self) -> Result<(), String> {
+        if let Some(budget) = self.session_budget_usd {
+            validate_session_budget_usd(budget)?;
+        } else if self.enforce_session_budget {
+            return Err("--enforce-session-budget requires --session-budget-usd".to_string());
+        }
+        Ok(())
     }
 
     /// Enforce the proxy's identity boundary before opening its listener.
@@ -155,6 +187,16 @@ impl Config {
 
         Ok(())
     }
+}
+
+/// Validate a session spend ceiling in USD: must be finite and strictly positive.
+pub fn validate_session_budget_usd(budget_usd: f64) -> Result<f64, String> {
+    if !budget_usd.is_finite() || budget_usd <= 0.0 {
+        return Err(format!(
+            "--session-budget-usd must be a finite number greater than 0.0 (got {budget_usd})"
+        ));
+    }
+    Ok(budget_usd)
 }
 
 #[cfg(test)]
@@ -197,6 +239,54 @@ mod tests {
         );
         assert_eq!(cfg.bind.port(), 31415);
         assert!(cfg.gateway_base_url.contains("tokentrimmer"));
+        assert_eq!(cfg.session_budget_usd, None);
+        assert!(!cfg.enforce_session_budget);
+        assert!(!cfg.no_color);
+    }
+
+    #[test]
+    fn builders_and_session_budget_validation() {
+        let cfg = Config::build(
+            31415,
+            "127.0.0.1".parse().unwrap(),
+            Mode::Bypass,
+            None,
+            false,
+            false,
+            None,
+        )
+        .with_session_budget_usd(Some(5.0))
+        .with_enforce_session_budget(true)
+        .with_no_color(true);
+
+        assert_eq!(cfg.session_budget_usd, Some(5.0));
+        assert!(cfg.enforce_session_budget);
+        assert!(cfg.no_color);
+        assert!(cfg.validate_session_budget().is_ok());
+
+        for bad in [0.0, -0.0, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = validate_session_budget_usd(bad)
+                .expect_err("non-positive or non-finite budget must fail");
+            assert!(err.contains("greater than 0.0"), "err = {err}");
+
+            let bad_cfg = cfg.clone().with_session_budget_usd(Some(bad));
+            assert!(bad_cfg.validate_session_budget().is_err());
+        }
+
+        let enforce_without_budget = Config::build(
+            31415,
+            "127.0.0.1".parse().unwrap(),
+            Mode::Bypass,
+            None,
+            false,
+            false,
+            None,
+        )
+        .with_enforce_session_budget(true);
+        let err = enforce_without_budget
+            .validate_session_budget()
+            .expect_err("enforce without budget must fail");
+        assert!(err.contains("--session-budget-usd"), "err = {err}");
     }
 
     #[test]

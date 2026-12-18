@@ -3,13 +3,13 @@
 //! Generates:
 //! - `.tokentrimmer/budgets.toml` (validated against [`crate::budgets::BudgetFile`])
 //! - `.github/workflows/tokentrimmer-inspect.yml` (least-privilege permissions,
-//!   pinned `actions/checkout`, and prebuilt `inspect-v0.4.0` release guidance)
+//!   pinned `actions/checkout`, and prebuilt `inspect-v0.5.0` release guidance)
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Release tag advertised in the scaffolded GitHub Actions workflow.
-pub const DEFAULT_RELEASE_TAG: &str = "inspect-v0.4.0";
+pub const DEFAULT_RELEASE_TAG: &str = "inspect-v0.5.0";
 
 /// Pinned `actions/checkout` commit SHA used in scaffolded workflows.
 pub const PINNED_CHECKOUT_ACTION: &str =
@@ -523,7 +523,7 @@ mod tests {
         assert!(!wf.contains("upload-sarif: true"));
         assert!(!wf.contains("security-events: write"));
         assert!(wf.contains("fail-on-cost-increase: true"));
-        assert!(wf.contains("release-tag: inspect-v0.4.0"));
+        assert!(wf.contains("release-tag: inspect-v0.5.0"));
         assert!(wf.contains("SHA256SUMS.txt"));
         assert!(wf.contains(PINNED_CHECKOUT_ACTION));
     }

@@ -45,10 +45,12 @@ impl Default for Registry {
 pub mod add_route;
 pub mod apply_plan;
 pub mod batch_savings;
+pub mod budget_cache_health;
 pub mod cost_control;
 pub mod find_route_for;
 pub mod get_repo_context;
 pub mod inspect_diff;
+pub mod inspect_prompt_cache;
 pub mod list_datasets;
 pub mod lookup_semantic_cache;
 pub mod preview_cost;

@@ -1,17 +1,89 @@
-//! Ctrl-C banner + live status line printed to stderr.
+//! Ctrl-C banner + live coding-agent terminal HUD printed to stderr.
 
-use crate::proxy::session::Rollup;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 
-/// Format the single-line live status: requests, signed request delta, hit rate.
-fn format_live_line(r: &Rollup) -> String {
-    let hit_rate = if r.requests > 0 {
-        (r.cache_hits as f64) / (r.requests as f64) * 100.0
+use crate::proxy::config::{Config, Mode};
+use crate::proxy::session::Rollup;
+
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_BOLD_CYAN: &str = "\x1b[1;36m";
+const ANSI_GREEN: &str = "\x1b[32m";
+const ANSI_YELLOW: &str = "\x1b[33m";
+const ANSI_CYAN: &str = "\x1b[36m";
+const ANSI_BOLD_RED: &str = "\x1b[1;31m";
+
+const BUDGET_BAR_WIDTH: usize = 8;
+
+/// Rendering configuration for the live proxy terminal HUD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudConfig {
+    pub is_tty: bool,
+    pub color: bool,
+    pub session_budget_usd: Option<f64>,
+    pub enforce_session_budget: bool,
+    pub mode: Mode,
+}
+
+impl HudConfig {
+    #[must_use]
+    pub fn from_config(cfg: &Config) -> Self {
+        let is_tty = std::io::stderr().is_terminal();
+        let no_color = cfg.no_color || std::env::var_os("NO_COLOR").is_some();
+        Self {
+            is_tty,
+            color: is_tty && !no_color,
+            session_budget_usd: cfg.session_budget_usd,
+            enforce_session_budget: cfg.enforce_session_budget,
+            mode: cfg.mode,
+        }
+    }
+}
+
+fn paint(use_color: bool, code: &str, text: &str) -> String {
+    if use_color {
+        format!("{code}{text}{ANSI_RESET}")
     } else {
-        0.0
+        text.to_owned()
+    }
+}
+
+/// Format token counts compactly for the live HUD (`12.4k`, `1.2M`, `850`).
+#[must_use]
+pub fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_budget_bar(utilization: f64, is_tty: bool) -> String {
+    let clamped = if utilization.is_finite() {
+        utilization.clamp(0.0, 1.0)
+    } else {
+        1.0
     };
-    let request_delta = if r.measured_request_deltas == 0 {
+    let filled = ((clamped * BUDGET_BAR_WIDTH as f64).round() as usize).min(BUDGET_BAR_WIDTH);
+    let empty = BUDGET_BAR_WIDTH - filled;
+    let (fill_ch, empty_ch) = if is_tty { ('█', '░') } else { ('#', '-') };
+    let mut bar = String::with_capacity(BUDGET_BAR_WIDTH * 3 + 2);
+    bar.push('[');
+    for _ in 0..filled {
+        bar.push(fill_ch);
+    }
+    for _ in 0..empty {
+        bar.push(empty_ch);
+    }
+    bar.push(']');
+    bar
+}
+
+fn format_request_delta_segment(r: &Rollup) -> String {
+    if r.measured_request_deltas == 0 {
         "request delta unmeasured".to_owned()
     } else {
         let mut label = if r.total_signed_request_delta_usd < 0.0 {
@@ -26,11 +98,174 @@ fn format_live_line(r: &Rollup) -> String {
             label.push_str(&format!(" · {} unmeasured", r.unmeasured_request_deltas));
         }
         label
+    }
+}
+
+/// Format the legacy single-line live status: requests, signed request delta, hit rate.
+fn format_live_line(r: &Rollup) -> String {
+    let hit_rate = if r.requests > 0 {
+        (r.cache_hits as f64) / (r.requests as f64) * 100.0
+    } else {
+        0.0
     };
+    let request_delta = format_request_delta_segment(r);
     format!(
         "  tt · {} req · {} · {:.0}% cached",
         r.requests, request_delta, hit_rate
     )
+}
+
+/// Format the single-line coding-agent live HUD with spend, optional session
+/// budget meter, and provider prompt-cache health.
+///
+/// Emits ZERO ANSI escape sequences when `!hud.is_tty || !hud.color`.
+#[must_use]
+pub fn format_hud_line(r: &Rollup, hud: HudConfig) -> String {
+    let use_color = hud.is_tty && hud.color;
+    let prefix = paint(use_color, ANSI_BOLD_CYAN, "tt proxy");
+
+    let spend_segment = match hud.session_budget_usd.filter(|b| b.is_finite() && *b > 0.0) {
+        Some(budget) => {
+            let util = r.budget_utilization(budget).unwrap_or(0.0);
+            let pct = util * 100.0;
+            let rem = r.budget_remaining(budget).unwrap_or(0.0);
+            let bar = format_budget_bar(util, hud.is_tty);
+            let (color_code, status_suffix) = if util >= 1.0 {
+                let cap_label = if hud.enforce_session_budget {
+                    "CAP HIT"
+                } else {
+                    "OVER BUDGET"
+                };
+                if r.budget_rejections > 0 {
+                    (
+                        ANSI_BOLD_RED,
+                        format!(" · {cap_label} · {} blocked", r.budget_rejections),
+                    )
+                } else {
+                    (ANSI_BOLD_RED, format!(" · {cap_label}"))
+                }
+            } else if util >= 0.8 {
+                (ANSI_YELLOW, " · WARN".to_owned())
+            } else {
+                (ANSI_GREEN, String::new())
+            };
+            let meter = format!(
+                "spend ${:.4}/${budget:.2} {bar} {pct:.0}% (${rem:.2} left{status_suffix})",
+                r.total_cost_usd
+            );
+            paint(use_color, color_code, &meter)
+        }
+        None => format!("spend ${:.4}", r.total_cost_usd),
+    };
+
+    let has_provider_cache = r.provider_cache_read_tokens > 0
+        || r.provider_cache_write_tokens > 0
+        || r.provider_cache_saved_usd > 0.0;
+
+    let tail_segment = if has_provider_cache {
+        let ratio_pct = r.provider_cache_hit_ratio().unwrap_or(0.0) * 100.0;
+        let read_compact = format_compact_tokens(r.provider_cache_read_tokens);
+        let write_compact = format_compact_tokens(r.provider_cache_write_tokens);
+        let badge = if r.last_provider_cache_status.as_deref() == Some("thrash")
+            || r.provider_cache_thrash_events > 0
+        {
+            let count = r.provider_cache_thrash_events.max(1);
+            paint(use_color, ANSI_BOLD_RED, &format!("THRASH ×{count}"))
+        } else {
+            match r.last_provider_cache_status.as_deref() {
+                Some("hit") => paint(use_color, ANSI_GREEN, "HIT"),
+                Some("hit-and-write") => paint(use_color, ANSI_GREEN, "HIT+W"),
+                Some("write") => paint(use_color, ANSI_CYAN, "WRITE"),
+                _ if r.provider_cache_read_tokens > 0 => paint(use_color, ANSI_GREEN, "HIT"),
+                _ => paint(use_color, ANSI_CYAN, "WRITE"),
+            }
+        };
+        format!(
+            "cache {ratio_pct:.0}% ({read_compact}r/{write_compact}w · saved ${:.4}) {badge}",
+            r.provider_cache_saved_usd
+        )
+    } else {
+        let hit_rate = if r.requests > 0 {
+            (r.cache_hits as f64) / (r.requests as f64) * 100.0
+        } else {
+            0.0
+        };
+        format!(
+            "{} · {hit_rate:.0}% cached",
+            format_request_delta_segment(r)
+        )
+    };
+
+    format!(
+        "{prefix} · {} req · {spend_segment} · {tail_segment}",
+        r.requests
+    )
+}
+
+/// Format the exact wire string written to stderr for one live HUD refresh.
+///
+/// - TTY: `\r\x1b[2K{line}` (in-place overwrite, no scroll spam)
+/// - Non-TTY: `{line}\n` (plain newline-terminated log line, zero `\r` or ANSI)
+#[must_use]
+pub fn format_live_hud_output(r: &Rollup, hud: HudConfig) -> String {
+    let line = format_hud_line(r, hud);
+    if hud.is_tty {
+        format!("\r\x1b[2K{line}")
+    } else {
+        format!("{line}\n")
+    }
+}
+
+/// Print/refresh the live coding-agent HUD on stderr.
+pub fn print_live_hud(r: &Rollup, hud: HudConfig) {
+    let out = format_live_hud_output(r, hud);
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(out.as_bytes());
+    let _ = stderr.flush();
+}
+
+/// Format the concise startup banner printed when `tt proxy` starts listening.
+#[must_use]
+pub fn format_startup_banner(
+    listen_addr: SocketAddr,
+    cfg: &Config,
+    log_path: &Path,
+    hud: HudConfig,
+) -> String {
+    let use_color = hud.is_tty && hud.color;
+    let title = paint(use_color, ANSI_BOLD_CYAN, "tt proxy");
+    let budget_desc = match cfg.session_budget_usd.filter(|b| b.is_finite() && *b > 0.0) {
+        Some(budget) => {
+            let policy = if cfg.enforce_session_budget {
+                "enforced"
+            } else {
+                "warn-only"
+            };
+            format!(" · budget ${budget:.2} ({policy})")
+        }
+        None => String::new(),
+    };
+    format!(
+        "{title} listening on http://{listen_addr} (mode: {}{budget_desc})\n  \
+         ANTHROPIC_BASE_URL=http://{listen_addr}\n  \
+         OPENAI_BASE_URL=http://{listen_addr}/v1\n  \
+         session log: {}\n",
+        cfg.mode,
+        log_path.display()
+    )
+}
+
+/// Print the startup banner to stderr.
+pub fn print_startup_banner(
+    listen_addr: SocketAddr,
+    cfg: &Config,
+    log_path: &Path,
+    hud: HudConfig,
+) {
+    let banner = format_startup_banner(listen_addr, cfg, log_path, hud);
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(banner.as_bytes());
+    let _ = stderr.flush();
 }
 
 fn format_signed_usd(value: f64) -> String {
@@ -45,9 +280,9 @@ fn format_usd(value: f64) -> String {
     format!("${value:.4}")
 }
 
-fn print_summary_row(label: &str, value: impl std::fmt::Display) {
+fn push_summary_row(out: &mut String, label: &str, value: impl std::fmt::Display) {
     let content = format!("  {label:<22}{value}");
-    eprintln!("│{content:<52}│");
+    out.push_str(&format!("│{content:<56}│\n"));
 }
 
 fn request_delta_coverage_label(r: &Rollup) -> String {
@@ -63,75 +298,152 @@ fn request_delta_coverage_label(r: &Rollup) -> String {
     }
 }
 
-/// Print/refresh the live status line on stderr, rewriting in place with `\r`
-/// so it doesn't scroll. Called after each proxied request (unless `--no-tui`).
+/// Legacy single-line live status printer retained for compatibility.
 pub fn print_live_line(r: &Rollup) {
     // Trailing spaces clear any leftover chars from a longer previous line.
     eprint!("\r{}    ", format_live_line(r));
     let _ = std::io::stderr().flush();
 }
 
-pub fn print_summary(r: &Rollup, log_path: &Path) {
+/// Format the Ctrl-C / shutdown session summary box.
+#[must_use]
+pub fn format_summary(r: &Rollup, log_path: &Path, session_budget_usd: Option<f64>) -> String {
     let hit_rate = if r.requests > 0 {
         (r.cache_hits as f64) / (r.requests as f64) * 100.0
     } else {
         0.0
     };
-    eprintln!();
-    eprintln!("┌─ tokentrimmer session summary ─────────────────────┐");
-    print_summary_row("Requests:", r.requests);
-    print_summary_row("Total cost:", format_usd(r.total_cost_usd));
-    print_summary_row(
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str("┌─ tokentrimmer session summary ─────────────────────────┐\n");
+    push_summary_row(&mut out, "Requests:", r.requests);
+    push_summary_row(&mut out, "Total cost:", format_usd(r.total_cost_usd));
+    if let Some(budget) = session_budget_usd.filter(|b| b.is_finite() && *b > 0.0) {
+        let pct = r.budget_utilization(budget).unwrap_or(0.0) * 100.0;
+        let rem = r.budget_remaining(budget).unwrap_or(0.0);
+        let status = if r.total_cost_usd >= budget {
+            format!("${budget:.2} ({pct:.0}% · OVER BUDGET)")
+        } else {
+            format!("${budget:.2} ({pct:.0}% · ${rem:.2} left)")
+        };
+        push_summary_row(&mut out, "Session budget:", status);
+    }
+    if r.budget_rejections > 0 {
+        push_summary_row(&mut out, "Budget rejections:", r.budget_rejections);
+    }
+    push_summary_row(
+        &mut out,
         "Cached (L1+L2):",
         format!("{} ({hit_rate:.0}%)", r.cache_hits),
     );
+    if r.provider_cache_read_tokens > 0
+        || r.provider_cache_write_tokens > 0
+        || r.provider_cache_saved_usd > 0.0
+        || r.provider_cache_thrash_events > 0
+    {
+        let ratio_pct = r.provider_cache_hit_ratio().unwrap_or(0.0) * 100.0;
+        push_summary_row(
+            &mut out,
+            "Provider cache:",
+            format!(
+                "{}r / {}w ({ratio_pct:.0}%)",
+                format_compact_tokens(r.provider_cache_read_tokens),
+                format_compact_tokens(r.provider_cache_write_tokens),
+            ),
+        );
+        push_summary_row(
+            &mut out,
+            "Provider cache saved:",
+            format_usd(r.provider_cache_saved_usd),
+        );
+        push_summary_row(
+            &mut out,
+            "Cache thrash events:",
+            r.provider_cache_thrash_events,
+        );
+    }
     if r.measured_request_deltas == 0 {
-        print_summary_row("Signed request delta:", "not measured");
-        print_summary_row("Positive estimate:", "not measured");
-        print_summary_row("Regression magnitude:", "not measured");
+        push_summary_row(&mut out, "Signed request delta:", "not measured");
+        push_summary_row(&mut out, "Positive estimate:", "not measured");
+        push_summary_row(&mut out, "Regression magnitude:", "not measured");
     } else if r.unmeasured_request_deltas > 0 {
-        print_summary_row(
+        push_summary_row(
+            &mut out,
             "Signed delta (subset):",
             format_signed_usd(r.total_signed_request_delta_usd),
         );
-        print_summary_row(
+        push_summary_row(
+            &mut out,
             "Positive (subset):",
             format_usd(r.total_positive_request_delta_usd),
         );
-        print_summary_row(
+        push_summary_row(
+            &mut out,
             "Regression (subset):",
             format_usd(r.total_regression_request_delta_usd),
         );
     } else {
-        print_summary_row(
+        push_summary_row(
+            &mut out,
             "Signed request delta:",
             format_signed_usd(r.total_signed_request_delta_usd),
         );
-        print_summary_row(
+        push_summary_row(
+            &mut out,
             "Positive estimate:",
             format_usd(r.total_positive_request_delta_usd),
         );
-        print_summary_row(
+        push_summary_row(
+            &mut out,
             "Regression magnitude:",
             format_usd(r.total_regression_request_delta_usd),
         );
     }
-    print_summary_row("Delta coverage:", request_delta_coverage_label(r));
-    print_summary_row("Delta unmeasured:", r.unmeasured_request_deltas);
-    print_summary_row("Legacy saved (compat):", format_usd(r.total_savings_usd));
-    print_summary_row("Suggested savings:", format_usd(r.suggested_savings_usd));
-    eprintln!("│                                                    │");
-    print_summary_row("Session log:", log_path.display());
-    eprintln!("└────────────────────────────────────────────────────┘");
-    eprintln!(
-        "  Gateway request delta = baseline − cost − provider-cache − cache-bust − summarizer tax."
+    push_summary_row(&mut out, "Delta coverage:", request_delta_coverage_label(r));
+    push_summary_row(&mut out, "Delta unmeasured:", r.unmeasured_request_deltas);
+    push_summary_row(
+        &mut out,
+        "Legacy saved (compat):",
+        format_usd(r.total_savings_usd),
     );
-    eprintln!("  It excludes judge/shadow measurement taxes and provider-invoice reconciliation.");
+    push_summary_row(
+        &mut out,
+        "Suggested savings:",
+        format_usd(r.suggested_savings_usd),
+    );
+    out.push_str("│                                                        │\n");
+    push_summary_row(&mut out, "Session log:", log_path.display());
+    out.push_str("└────────────────────────────────────────────────────────┘\n");
+    out.push_str(
+        "  Gateway request delta = baseline − cost − provider-cache − cache-bust − summarizer tax.\n",
+    );
+    out.push_str(
+        "  It excludes judge/shadow measurement taxes and provider-invoice reconciliation.\n",
+    );
+    out
+}
+
+pub fn print_summary(r: &Rollup, log_path: &Path, session_budget_usd: Option<f64>) {
+    let summary = format_summary(r, log_path, session_budget_usd);
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(summary.as_bytes());
+    let _ = stderr.flush();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn hud(is_tty: bool, color: bool, budget: Option<f64>, enforce: bool) -> HudConfig {
+        HudConfig {
+            is_tty,
+            color,
+            session_budget_usd: budget,
+            enforce_session_budget: enforce,
+            mode: Mode::Gateway,
+        }
+    }
 
     #[test]
     fn live_line_shows_signed_request_delta_and_hit_rate() {
@@ -162,5 +474,219 @@ mod tests {
         let line = format_live_line(&r);
         assert!(line.contains("est. regression $0.0042"), "line = {line}");
         assert!(line.contains("2 unmeasured"), "line = {line}");
+    }
+
+    #[test]
+    fn hud_budget_bar_renders_ok_warn_and_exceeded_states() {
+        let ok_rollup = Rollup {
+            requests: 3,
+            total_cost_usd: 1.25,
+            ..Default::default()
+        };
+        let ok_line = format_hud_line(&ok_rollup, hud(true, true, Some(5.0), false));
+        assert!(ok_line.contains("spend $1.2500/$5.00 [██░░░░░░] 25% ($3.75 left)"));
+        assert!(
+            ok_line.contains(ANSI_GREEN),
+            "expected green ANSI: {ok_line}"
+        );
+        assert!(!ok_line.contains("WARN"));
+        assert!(!ok_line.contains("OVER BUDGET"));
+
+        let warn_rollup = Rollup {
+            requests: 10,
+            total_cost_usd: 4.25,
+            ..Default::default()
+        };
+        let warn_line = format_hud_line(&warn_rollup, hud(true, true, Some(5.0), false));
+        assert!(
+            warn_line.contains("85% ($0.75 left · WARN)"),
+            "line = {warn_line}"
+        );
+        assert!(
+            warn_line.contains(ANSI_YELLOW),
+            "expected yellow ANSI: {warn_line}"
+        );
+
+        let over_warn_only = Rollup {
+            requests: 15,
+            total_cost_usd: 5.20,
+            ..Default::default()
+        };
+        let over_line = format_hud_line(&over_warn_only, hud(true, true, Some(5.0), false));
+        assert!(
+            over_line.contains("[████████] 104% ($0.00 left · OVER BUDGET)"),
+            "line = {over_line}"
+        );
+        assert!(
+            over_line.contains(ANSI_BOLD_RED),
+            "expected bold red ANSI: {over_line}"
+        );
+
+        let cap_hit = Rollup {
+            requests: 15,
+            total_cost_usd: 5.00,
+            budget_rejections: 2,
+            ..Default::default()
+        };
+        let cap_line = format_hud_line(&cap_hit, hud(true, true, Some(5.0), true));
+        assert!(
+            cap_line.contains("100% ($0.00 left · CAP HIT · 2 blocked)"),
+            "line = {cap_line}"
+        );
+    }
+
+    #[test]
+    fn hud_prompt_cache_shows_hits_writes_saved_and_thrash_badge() {
+        let hit_rollup = Rollup {
+            requests: 5,
+            total_cost_usd: 0.08,
+            provider_cache_read_tokens: 12_400,
+            provider_cache_write_tokens: 850,
+            provider_cache_hits: 4,
+            provider_cache_saved_usd: 0.0335,
+            last_provider_cache_status: Some("hit".into()),
+            ..Default::default()
+        };
+        let hit_line = format_hud_line(&hit_rollup, hud(true, true, None, false));
+        assert!(
+            hit_line.contains("cache 94% (12.4kr/850w · saved $0.0335)"),
+            "line = {hit_line}"
+        );
+        assert!(hit_line.contains("HIT"), "line = {hit_line}");
+
+        let write_rollup = Rollup {
+            requests: 1,
+            total_cost_usd: 0.02,
+            provider_cache_write_tokens: 4_000,
+            provider_cache_writes: 1,
+            last_provider_cache_status: Some("write".into()),
+            ..Default::default()
+        };
+        let write_line = format_hud_line(&write_rollup, hud(true, true, None, false));
+        assert!(
+            write_line.contains("0% (0r/4.0kw · saved $0.0000)"),
+            "line = {write_line}"
+        );
+        assert!(write_line.contains("WRITE"), "line = {write_line}");
+
+        let thrash_rollup = Rollup {
+            requests: 6,
+            total_cost_usd: 0.30,
+            provider_cache_read_tokens: 1_000,
+            provider_cache_write_tokens: 4_000,
+            provider_cache_thrash_events: 3,
+            last_provider_cache_status: Some("thrash".into()),
+            ..Default::default()
+        };
+        let thrash_line = format_hud_line(&thrash_rollup, hud(true, true, None, false));
+        assert!(thrash_line.contains("THRASH ×3"), "line = {thrash_line}");
+        assert!(thrash_line.contains(ANSI_BOLD_RED), "line = {thrash_line}");
+    }
+
+    #[test]
+    fn hud_respects_no_color_and_non_tty_clean_output() {
+        let r = Rollup {
+            requests: 4,
+            total_cost_usd: 4.50,
+            provider_cache_read_tokens: 2_000,
+            provider_cache_write_tokens: 8_000,
+            provider_cache_thrash_events: 2,
+            provider_cache_saved_usd: 0.0054,
+            last_provider_cache_status: Some("thrash".into()),
+            ..Default::default()
+        };
+
+        // TTY + color enabled emits ANSI escape sequences and in-place CR erase.
+        let tty_color_out = format_live_hud_output(&r, hud(true, true, Some(5.0), false));
+        assert!(tty_color_out.starts_with("\r\x1b[2K"));
+        assert!(tty_color_out.contains("\x1b["));
+
+        // TTY + --no-color emits ZERO ANSI sequences in format_hud_line.
+        let no_color_line = format_hud_line(&r, hud(true, false, Some(5.0), false));
+        assert!(
+            !no_color_line.contains("\x1b["),
+            "no_color_line = {no_color_line:?}"
+        );
+
+        // Non-TTY emits ZERO ANSI sequences regardless of hud.color, uses ASCII bar,
+        // and emits plain newline without \r or \x1b[2K.
+        let non_tty_line = format_hud_line(&r, hud(false, true, Some(5.0), false));
+        assert!(
+            !non_tty_line.contains("\x1b["),
+            "non_tty_line = {non_tty_line:?}"
+        );
+        assert!(
+            non_tty_line.contains("[#######-]"),
+            "non_tty_line = {non_tty_line:?}"
+        );
+        let non_tty_out = format_live_hud_output(&r, hud(false, true, Some(5.0), false));
+        assert!(
+            !non_tty_out.contains("\x1b["),
+            "non_tty_out = {non_tty_out:?}"
+        );
+        assert!(!non_tty_out.contains('\r'), "non_tty_out = {non_tty_out:?}");
+        assert!(non_tty_out.ends_with('\n'), "non_tty_out = {non_tty_out:?}");
+    }
+
+    #[test]
+    fn startup_banner_and_summary_include_budget_and_provider_cache_metrics() {
+        let cfg = Config::build(
+            31415,
+            "127.0.0.1".parse().unwrap(),
+            Mode::Bypass,
+            None,
+            false,
+            false,
+            None,
+        )
+        .with_session_budget_usd(Some(5.0))
+        .with_enforce_session_budget(true);
+        let banner = format_startup_banner(
+            "127.0.0.1:31415".parse().unwrap(),
+            &cfg,
+            &PathBuf::from("/tmp/session.jsonl"),
+            hud(false, false, Some(5.0), true),
+        );
+        assert!(banner.contains("http://127.0.0.1:31415"));
+        assert!(banner.contains("mode: bypass"));
+        assert!(banner.contains("budget $5.00 (enforced)"));
+        assert!(banner.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:31415"));
+        assert!(banner.contains("OPENAI_BASE_URL=http://127.0.0.1:31415/v1"));
+        assert!(!banner.contains("\x1b["));
+
+        let r = Rollup {
+            requests: 8,
+            total_cost_usd: 2.50,
+            provider_cache_read_tokens: 18_000,
+            provider_cache_write_tokens: 2_000,
+            provider_cache_thrash_events: 1,
+            provider_cache_saved_usd: 0.045,
+            budget_rejections: 2,
+            ..Default::default()
+        };
+        let summary = format_summary(&r, &PathBuf::from("/tmp/session.jsonl"), Some(5.0));
+        assert!(summary.contains("Session budget:"), "summary =\n{summary}");
+        assert!(
+            summary.contains("$5.00 (50% · $2.50 left)"),
+            "summary =\n{summary}"
+        );
+        assert!(
+            summary.contains("Budget rejections:"),
+            "summary =\n{summary}"
+        );
+        assert!(summary.contains("Provider cache:"), "summary =\n{summary}");
+        assert!(
+            summary.contains("18.0kr / 2.0kw (90%)"),
+            "summary =\n{summary}"
+        );
+        assert!(
+            summary.contains("Provider cache saved:"),
+            "summary =\n{summary}"
+        );
+        assert!(summary.contains("$0.0450"), "summary =\n{summary}");
+        assert!(
+            summary.contains("Cache thrash events:"),
+            "summary =\n{summary}"
+        );
     }
 }
