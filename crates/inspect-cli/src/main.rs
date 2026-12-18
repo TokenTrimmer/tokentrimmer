@@ -8,12 +8,16 @@
 //! (drop-in compatible with `tt inspect ...` invocations), and
 //! `tt-inspect init [flags]` (1-command CI & budget scaffolder).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
 
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
-use tt_inspect_cli::fix::{format_dry_run_output, format_fix_summary, FixMode};
+use tt_inspect_cli::fix::{
+    fix_paths_with_options, format_dry_run_output, format_fix_summary, sarif_fixes_from_report,
+    FixMode, FixOptions,
+};
 use tt_inspect_cli::init::{InitOptions, ProviderChoice, RepoVisibility};
 use tt_inspect_core::Severity;
 
@@ -22,12 +26,13 @@ use tt_inspect_core::Severity;
     name = "tt-inspect",
     version,
     about = "Scan codebases for LLM token waste and gate PRs on projected model cost diffs.",
-    after_help = "Subcommands:\n  tt-inspect init [OPTIONS]    Scaffold .tokentrimmer/budgets.toml and a GitHub Actions workflow\n  tt-inspect inspect [PATH]    Alias for `tt-inspect [PATH]` (drop-in parity with `tt inspect`)"
+    after_help = "Subcommands:\n  tt-inspect init [OPTIONS]    Scaffold .tokentrimmer/budgets.toml, GitHub Actions workflow, and optional .pre-commit-config.yaml\n  tt-inspect inspect [PATH...] Alias for `tt-inspect [PATH...]` (drop-in parity with `tt inspect`)"
 )]
 struct Args {
-    /// Path to scan (rule mode) or to scope the diff to (`--cost-diff` mode).
-    #[arg(default_value = ".")]
-    path: String,
+    /// Path(s) to scan (rule mode) or to scope the diff to (`--cost-diff` mode).
+    /// Defaults to `.` when omitted.
+    #[arg(value_name = "PATH")]
+    paths: Vec<String>,
 
     /// Fail the process if any finding meets or exceeds this severity
     /// (`low` | `medium` | `high` | `critical`).
@@ -38,12 +43,13 @@ struct Args {
     #[arg(long)]
     output: Option<String>,
 
-    /// Output format for rule findings: `markdown` / `md` (default), `json`, or `sarif`.
+    /// Output format for rule findings: `markdown` / `md` (default), `json`,
+    /// `sarif`, `html`, `badge` (Shields.io endpoint JSON), or `svg`.
     #[arg(long)]
     format: Option<String>,
 
     /// Cost-diff mode: estimate projected per-call cost delta of model ids
-    /// added/removed in `git diff <base> -- <path>`.
+    /// added/removed in `git diff <base> -- <path...>`.
     #[arg(long)]
     cost_diff: bool,
 
@@ -64,14 +70,36 @@ struct Args {
     #[arg(long, conflicts_with = "cost_diff")]
     fix: bool,
 
-    /// Preview deterministic autofixes as a unified diff without writing any
-    /// files to disk.
+    /// Preview deterministic autofixes as a unified diff (or as SARIF 2.1.0
+    /// `result.fixes` with `--format sarif`) without writing any files to disk.
     #[arg(long, conflicts_with = "cost_diff")]
     fix_dry_run: bool,
+
+    /// Opt-in token ceiling used with `--fix` / `--fix-dry-run` to also autofix
+    /// `output-no-max-tokens` (`max_tokens` for Anthropic, `max_output_tokens`
+    /// for OpenAI Responses, `max_completion_tokens` for OpenAI Chat Completions).
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_positive_u32,
+        conflicts_with = "cost_diff"
+    )]
+    default_max_tokens: Option<u32>,
 
     /// Accepted for parity with `tt inspect --no-color`.
     #[arg(long)]
     no_color: bool,
+}
+
+fn parse_positive_u32(raw: &str) -> Result<u32, String> {
+    let val: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid integer '{raw}' (expected positive integer >= 1)"))?;
+    if val == 0 {
+        return Err("--default-max-tokens must be >= 1".to_string());
+    }
+    Ok(val)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -140,7 +168,11 @@ struct InitArgs {
     #[arg(long, default_value_t = 0.25)]
     max_call_usd: f64,
 
-    /// Overwrite existing `.tokentrimmer/budgets.toml` or workflow files.
+    /// Scaffold or update `.pre-commit-config.yaml` with the pinned `tt-inspect` hook.
+    #[arg(long)]
+    pre_commit: bool,
+
+    /// Overwrite existing `.tokentrimmer/budgets.toml`, workflow, or pre-commit files.
     #[arg(long)]
     force: bool,
 
@@ -158,6 +190,7 @@ impl From<&InitArgs> for InitOptions {
             advisory: a.advisory,
             max_pr_delta_usd: a.max_pr_delta_usd,
             max_call_usd: a.max_call_usd,
+            pre_commit: a.pre_commit,
             force: a.force,
             dry_run: a.dry_run,
         }
@@ -169,12 +202,17 @@ enum OutputFormat {
     Markdown,
     Json,
     Sarif,
+    Html,
+    Badge,
+    Svg,
 }
 
 fn output_format_for(output: Option<&str>) -> OutputFormat {
     match output {
         Some(p) if p.ends_with(".json") => OutputFormat::Json,
         Some(p) if p.ends_with(".sarif") => OutputFormat::Sarif,
+        Some(p) if p.ends_with(".html") || p.ends_with(".htm") => OutputFormat::Html,
+        Some(p) if p.ends_with(".svg") => OutputFormat::Svg,
         _ => OutputFormat::Markdown,
     }
 }
@@ -188,30 +226,77 @@ fn inspect_output_format(
             "md" | "markdown" => Ok(OutputFormat::Markdown),
             "json" => Ok(OutputFormat::Json),
             "sarif" => Ok(OutputFormat::Sarif),
-            other => anyhow::bail!("unknown --format '{other}' (expected: md, json, sarif)"),
+            "html" => Ok(OutputFormat::Html),
+            "badge" => Ok(OutputFormat::Badge),
+            "svg" => Ok(OutputFormat::Svg),
+            other => anyhow::bail!(
+                "unknown --format '{other}' (expected: md, json, sarif, html, badge, svg)"
+            ),
         },
         None => Ok(output_format_for(output)),
     }
 }
 
+fn resolve_paths(paths: &[String]) -> Vec<String> {
+    if paths.is_empty() {
+        vec![".".to_string()]
+    } else {
+        paths.to_vec()
+    }
+}
+
+fn scan_paths(paths: &[PathBuf]) -> Vec<tt_inspect_core::Finding> {
+    let mut engine = tt_inspect_core::Engine::new();
+    for rule in tt_inspect_rules_tier1::all_rules() {
+        engine.add_rule(rule);
+    }
+    let mut findings = Vec::new();
+    let mut seen: HashSet<(String, u32, String)> = HashSet::new();
+    for path in paths {
+        for f in engine.scan(path) {
+            if seen.insert((f.file.clone(), f.line, f.rule_id.clone())) {
+                findings.push(f);
+            }
+        }
+    }
+    findings.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    findings
+}
+
 fn run_inspect(
-    path: &str,
+    paths: &[String],
     fail_on: &str,
     output: Option<&str>,
     format: Option<&str>,
     fix: bool,
     fix_dry_run: bool,
+    default_max_tokens: Option<u32>,
 ) -> anyhow::Result<()> {
+    let resolved = resolve_paths(paths);
+    let path_bufs: Vec<PathBuf> = resolved.iter().map(PathBuf::from).collect();
+    let out_format = inspect_output_format(format, output)?;
+    let fix_opts = FixOptions { default_max_tokens };
+
     if fix_dry_run {
-        let report = tt_inspect_cli::fix::fix_path(Path::new(path), FixMode::DryRun)?;
-        let diff_out = format_dry_run_output(&report);
+        let report = fix_paths_with_options(&path_bufs, FixMode::DryRun, fix_opts)?;
+        let out_text = if out_format == OutputFormat::Sarif {
+            let sarif_fixes = sarif_fixes_from_report(&report);
+            tt_inspect_core::output::format_sarif_with_fixes(&report.initial_findings, &sarif_fixes)
+        } else {
+            format_dry_run_output(&report)
+        };
         match output {
             Some(p) if !p.is_empty() && p != "-" => {
-                std::fs::write(p, &diff_out)
-                    .map_err(|e| anyhow::anyhow!("failed to write diff preview to {p}: {e}"))?;
-                eprintln!("wrote dry-run diff preview to {p}");
+                std::fs::write(p, &out_text)
+                    .map_err(|e| anyhow::anyhow!("failed to write dry-run output to {p}: {e}"))?;
+                eprintln!("wrote dry-run preview to {p}");
             }
-            _ => print!("{diff_out}"),
+            _ => print!("{out_text}"),
         }
         eprint!("{}", format_fix_summary(&report));
         return Ok(());
@@ -220,19 +305,18 @@ fn run_inspect(
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
     let findings = if fix {
-        let report = tt_inspect_cli::fix::fix_path(Path::new(path), FixMode::Apply)?;
+        let report = fix_paths_with_options(&path_bufs, FixMode::Apply, fix_opts)?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
-        let mut engine = tt_inspect_core::Engine::new();
-        for rule in tt_inspect_rules_tier1::all_rules() {
-            engine.add_rule(rule);
-        }
-        engine.scan(Path::new(path))
+        scan_paths(&path_bufs)
     };
-    let formatted = match inspect_output_format(format, output)? {
+    let formatted = match out_format {
         OutputFormat::Json => tt_inspect_core::output::format_json(&findings),
         OutputFormat::Sarif => tt_inspect_core::output::format_sarif(&findings),
+        OutputFormat::Html => tt_inspect_core::output::format_html(&findings),
+        OutputFormat::Badge => tt_inspect_core::output::format_badge(&findings),
+        OutputFormat::Svg => tt_inspect_core::output::format_svg(&findings),
         OutputFormat::Markdown => tt_inspect_core::output::format_markdown(&findings),
     };
 
@@ -275,19 +359,24 @@ fn run_inspect(
 }
 
 fn run_cost_diff(
-    path: &str,
+    paths: &[String],
     base: &str,
     output: Option<&str>,
     fail_on_cost_increase: bool,
     budget_file: Option<&Path>,
 ) -> anyhow::Result<()> {
+    let resolved = resolve_paths(paths);
+    let mut git_args = vec!["diff".to_string(), base.to_string(), "--".to_string()];
+    git_args.extend(resolved.iter().cloned());
+
     let out = ProcCommand::new("git")
-        .args(["diff", base, "--", path])
+        .args(&git_args)
         .output()
         .context("failed to run `git diff` — is git installed and is this a repo?")?;
     if !out.status.success() {
         anyhow::bail!(
-            "`git diff {base} -- {path}` failed: {}",
+            "`git diff {base} -- {}` failed: {}",
+            resolved.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -299,7 +388,7 @@ fn run_cost_diff(
         .ok()
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
-        .unwrap_or_else(|| PathBuf::from(path));
+        .unwrap_or_else(|| PathBuf::from(&resolved[0]));
     let profile = tt_inspect_cli::cost_diff::CostProfile::load_from_repo(&repo_root);
     let report = tt_inspect_cli::cost_diff::analyze_with_profile(&diff_text, &profile);
 
@@ -315,7 +404,11 @@ fn run_cost_diff(
     let formatted = match output_format_for(output) {
         OutputFormat::Json => serde_json::to_string_pretty(&report)
             .unwrap_or_else(|e| format!("{{\"error\":\"serialize: {e}\"}}")),
-        OutputFormat::Markdown | OutputFormat::Sarif => {
+        OutputFormat::Markdown
+        | OutputFormat::Sarif
+        | OutputFormat::Html
+        | OutputFormat::Badge
+        | OutputFormat::Svg => {
             let mut md = tt_inspect_cli::cost_diff::format_markdown_with_profile(&report, &profile);
             md.push_str(&tt_inspect_cli::budgets::format_violations_with_mode(
                 &budget_violations,
@@ -418,7 +511,7 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse_from(normalize_inspect_argv(raw));
     if args.cost_diff {
         run_cost_diff(
-            &args.path,
+            &args.paths,
             &args.base,
             args.output.as_deref(),
             args.fail_on_cost_increase,
@@ -426,12 +519,13 @@ fn main() -> anyhow::Result<()> {
         )
     } else {
         run_inspect(
-            &args.path,
+            &args.paths,
             &args.fail_on,
             args.output.as_deref(),
             args.format.as_deref(),
             args.fix,
             args.fix_dry_run,
+            args.default_max_tokens,
         )
     }
 }
@@ -454,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn format_flag_accepts_markdown_and_md_aliases() {
+    fn format_flag_accepts_all_supported_formats_and_extensions() {
         assert_eq!(
             inspect_output_format(Some("markdown"), None).unwrap(),
             OutputFormat::Markdown
@@ -470,6 +564,26 @@ mod tests {
         assert_eq!(
             inspect_output_format(Some("sarif"), None).unwrap(),
             OutputFormat::Sarif
+        );
+        assert_eq!(
+            inspect_output_format(Some("html"), None).unwrap(),
+            OutputFormat::Html
+        );
+        assert_eq!(
+            inspect_output_format(Some("badge"), None).unwrap(),
+            OutputFormat::Badge
+        );
+        assert_eq!(
+            inspect_output_format(Some("svg"), None).unwrap(),
+            OutputFormat::Svg
+        );
+        assert_eq!(
+            inspect_output_format(None, Some("audit.html")).unwrap(),
+            OutputFormat::Html
+        );
+        assert_eq!(
+            inspect_output_format(None, Some("status.svg")).unwrap(),
+            OutputFormat::Svg
         );
         assert!(inspect_output_format(Some("xml"), None).is_err());
     }
@@ -538,9 +652,23 @@ mod tests {
         ];
         assert!(init_argv_if_requested(&direct_raw).is_none());
         let direct = Args::try_parse_from(normalize_inspect_argv(direct_raw)).unwrap();
-        assert_eq!(direct.path, ".");
+        assert_eq!(resolve_paths(&direct.paths), vec!["."]);
         assert_eq!(direct.fail_on, "medium");
         assert!(!direct.cost_diff);
+
+        // No explicit path defaults to ".".
+        let empty_raw = vec!["tt-inspect".to_string()];
+        let empty = Args::try_parse_from(normalize_inspect_argv(empty_raw)).unwrap();
+        assert_eq!(resolve_paths(&empty.paths), vec!["."]);
+
+        // Multiple filenames (as passed by pre-commit pass_filenames: true).
+        let multi_raw: Vec<String> = ["tt-inspect", "--fix", "src/a.py", "src/b.ts"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let multi = Args::try_parse_from(normalize_inspect_argv(multi_raw)).unwrap();
+        assert_eq!(resolve_paths(&multi.paths), vec!["src/a.py", "src/b.ts"]);
+        assert!(multi.fix);
 
         let compat_raw = vec![
             "tt-inspect".to_string(),
@@ -552,7 +680,7 @@ mod tests {
         ];
         assert!(init_argv_if_requested(&compat_raw).is_none());
         let compat = Args::try_parse_from(normalize_inspect_argv(compat_raw)).unwrap();
-        assert_eq!(compat.path, "src");
+        assert_eq!(resolve_paths(&compat.paths), vec!["src"]);
         assert!(compat.cost_diff);
         assert_eq!(compat.base, "origin/main");
     }
@@ -568,6 +696,7 @@ mod tests {
         assert!(!parsed.advisory);
         assert_eq!(parsed.max_pr_delta_usd, 5.0);
         assert_eq!(parsed.max_call_usd, 0.25);
+        assert!(!parsed.pre_commit);
         assert!(!parsed.force);
         assert!(!parsed.dry_run);
 
@@ -585,6 +714,7 @@ mod tests {
             "1.25",
             "--max-call-usd",
             "0.05",
+            "--pre-commit",
             "--force",
             "--dry-run",
         ]
@@ -599,34 +729,141 @@ mod tests {
         assert!(custom.advisory);
         assert_eq!(custom.max_pr_delta_usd, 1.25);
         assert_eq!(custom.max_call_usd, 0.05);
+        assert!(custom.pre_commit);
         assert!(custom.force);
         assert!(custom.dry_run);
     }
 
     #[test]
-    fn cli_parses_fix_and_fix_dry_run_and_rejects_cost_diff_conflict() {
-        let fix_raw: Vec<String> = ["tt-inspect", "src", "--fix"]
+    fn cli_parses_fix_and_default_max_tokens_and_rejects_invalid_values() {
+        let fix_raw: Vec<String> = ["tt-inspect", "src", "--fix", "--default-max-tokens", "1024"]
             .into_iter()
             .map(String::from)
             .collect();
         let parsed = Args::try_parse_from(normalize_inspect_argv(fix_raw)).unwrap();
-        assert_eq!(parsed.path, "src");
+        assert_eq!(resolve_paths(&parsed.paths), vec!["src"]);
         assert!(parsed.fix);
         assert!(!parsed.fix_dry_run);
+        assert_eq!(parsed.default_max_tokens, Some(1024));
 
-        let dry_raw: Vec<String> = ["tt-inspect", "inspect", "src", "--fix-dry-run"]
+        let dry_raw: Vec<String> = [
+            "tt-inspect",
+            "inspect",
+            "src",
+            "--fix-dry-run",
+            "--format",
+            "sarif",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed_dry = Args::try_parse_from(normalize_inspect_argv(dry_raw)).unwrap();
+        assert_eq!(resolve_paths(&parsed_dry.paths), vec!["src"]);
+        assert!(!parsed_dry.fix);
+        assert!(parsed_dry.fix_dry_run);
+        assert_eq!(parsed_dry.format.as_deref(), Some("sarif"));
+
+        // Zero is rejected for --default-max-tokens.
+        let zero_raw: Vec<String> = ["tt-inspect", ".", "--fix", "--default-max-tokens", "0"]
             .into_iter()
             .map(String::from)
             .collect();
-        let parsed_dry = Args::try_parse_from(normalize_inspect_argv(dry_raw)).unwrap();
-        assert_eq!(parsed_dry.path, "src");
-        assert!(!parsed_dry.fix);
-        assert!(parsed_dry.fix_dry_run);
+        assert!(Args::try_parse_from(normalize_inspect_argv(zero_raw)).is_err());
 
         let conflict_raw: Vec<String> = ["tt-inspect", ".", "--cost-diff", "--fix"]
             .into_iter()
             .map(String::from)
             .collect();
         assert!(Args::try_parse_from(normalize_inspect_argv(conflict_raw)).is_err());
+    }
+
+    #[test]
+    fn run_inspect_emits_html_badge_svg_and_sarif_fix_dry_run_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let py_file = src_dir.join("app.py");
+        std::fs::write(
+            &py_file,
+            r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4-0613",
+    max_completion_tokens=256,
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#,
+        )
+        .unwrap();
+
+        let paths = vec![py_file.to_string_lossy().into_owned()];
+
+        let html_out = tmp.path().join("report.html");
+        run_inspect(
+            &paths,
+            "critical",
+            Some(html_out.to_str().unwrap()),
+            Some("html"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let html = std::fs::read_to_string(&html_out).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("model-deprecated"));
+
+        let badge_out = tmp.path().join("badge.json");
+        run_inspect(
+            &paths,
+            "critical",
+            Some(badge_out.to_str().unwrap()),
+            Some("badge"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let badge: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&badge_out).unwrap()).unwrap();
+        assert_eq!(badge["schemaVersion"], 1);
+        assert_eq!(badge["label"], "tt-inspect");
+        assert_eq!(badge["color"], "yellow");
+
+        let svg_out = tmp.path().join("badge.svg");
+        run_inspect(
+            &paths,
+            "critical",
+            Some(svg_out.to_str().unwrap()),
+            Some("svg"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let svg = std::fs::read_to_string(&svg_out).unwrap();
+        assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(svg.contains("finding"));
+
+        let sarif_out = tmp.path().join("fixes.sarif");
+        run_inspect(
+            &paths,
+            "critical",
+            Some(sarif_out.to_str().unwrap()),
+            Some("sarif"),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let sarif: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sarif_out).unwrap()).unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        let dep = results
+            .iter()
+            .find(|r| r["ruleId"] == "model-deprecated")
+            .expect("model-deprecated result present");
+        assert_eq!(dep["properties"]["autofixable"], true);
+        assert_eq!(dep["fixes"].as_array().unwrap().len(), 1);
     }
 }

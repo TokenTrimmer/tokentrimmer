@@ -332,3 +332,147 @@ export async function analyzeDiff(diff: string) {
         "expected 0 edits on second pass; stderr:\n{stderr_again}"
     );
 }
+
+#[test]
+fn cli_wave5_autofixers_reports_badges_sarif_fixes_and_pre_commit_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+
+    let py_file = src.join("legacy_claude.py");
+    write_file(
+        &py_file,
+        r#"import anthropic
+from datetime import datetime
+
+client = anthropic.Anthropic()
+
+def review(diff: str):
+    return client.messages.create(
+        model="claude-3-opus-20240229",
+        system=f"You are a principal Rust reviewer.\nCurrent time: {datetime.now()}",
+        messages=[{"role": "user", "content": diff}],
+    )
+"#,
+    );
+
+    let ts_file = src.join("legacy_openai.ts");
+    write_file(
+        &ts_file,
+        r#"import OpenAI from "openai";
+
+const client = new OpenAI();
+
+export async function classify(text: string) {
+  return client.chat.completions.create({
+    model: 'gpt-4-turbo-preview',
+    messages: [{ role: 'user', content: text }],
+  });
+}
+"#,
+    );
+
+    // 1. HTML, Badge JSON, and SVG formats work cleanly on multi-file positional args.
+    let (ok_html, stdout_html, _) = run_tt_inspect(&[
+        py_file.to_str().unwrap(),
+        ts_file.to_str().unwrap(),
+        "--format",
+        "html",
+        "--fail-on",
+        "critical",
+    ]);
+    assert!(ok_html);
+    assert!(stdout_html.starts_with("<!DOCTYPE html>"));
+    assert!(stdout_html.contains("model-deprecated"));
+    assert!(stdout_html.contains("prompt-volatile-in-system-prompt"));
+    assert!(stdout_html.contains("tt-inspect . --fix-dry-run"));
+
+    let (ok_badge, stdout_badge, _) = run_tt_inspect(&[
+        py_file.to_str().unwrap(),
+        "--format",
+        "badge",
+        "--fail-on",
+        "critical",
+    ]);
+    assert!(ok_badge);
+    let badge_val: serde_json::Value = serde_json::from_str(&stdout_badge).unwrap();
+    assert_eq!(badge_val["schemaVersion"], 1);
+    assert_eq!(badge_val["label"], "tt-inspect");
+    assert_eq!(badge_val["color"], "red");
+
+    let (ok_svg, stdout_svg, _) = run_tt_inspect(&[
+        py_file.to_str().unwrap(),
+        "--format",
+        "svg",
+        "--fail-on",
+        "critical",
+    ]);
+    assert!(ok_svg);
+    assert!(stdout_svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+    assert!(stdout_svg.contains("findings"));
+
+    // 2. `--fix-dry-run --format sarif` attaches SARIF 2.1.0 `result.fixes` with `artifactChanges`.
+    let (ok_sarif, stdout_sarif, stderr_sarif) = run_tt_inspect(&[
+        py_file.to_str().unwrap(),
+        ts_file.to_str().unwrap(),
+        "--fix-dry-run",
+        "--format",
+        "sarif",
+        "--default-max-tokens",
+        "1024",
+    ]);
+    assert!(ok_sarif, "sarif dry-run failed: {stderr_sarif}");
+    let sarif_val: serde_json::Value = serde_json::from_str(&stdout_sarif).unwrap();
+    let results = sarif_val["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|r| r["ruleId"] == "model-deprecated" && r["fixes"].is_array()),
+        "expected SARIF fixes on model-deprecated:\n{stdout_sarif}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r["ruleId"] == "output-no-max-tokens" && r["fixes"].is_array()),
+        "expected opt-in SARIF fixes on output-no-max-tokens:\n{stdout_sarif}"
+    );
+
+    // 3. Apply `--fix --default-max-tokens 1024` across multiple explicit file paths.
+    let (ok_fix, stdout_fix, stderr_fix) = run_tt_inspect(&[
+        py_file.to_str().unwrap(),
+        ts_file.to_str().unwrap(),
+        "--fix",
+        "--default-max-tokens",
+        "1024",
+        "--fail-on",
+        "high",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        ok_fix,
+        "expected --fix --default-max-tokens 1024 to clear all High+ findings; stdout:\n{stdout_fix}\nstderr:\n{stderr_fix}"
+    );
+    let fixed_py = std::fs::read_to_string(&py_file).unwrap();
+    let fixed_ts = std::fs::read_to_string(&ts_file).unwrap();
+    assert!(fixed_py.contains(r#"model="claude-opus-4-7""#));
+    assert!(fixed_py.contains("max_tokens=1024"));
+    assert!(fixed_py.contains(r#""cache_control": {"type": "ephemeral"}"#));
+    assert!(fixed_py.contains(r#"f"Current time: {datetime.now()}""#));
+    assert!(fixed_ts.contains("model: 'gpt-5.4'"));
+    assert!(fixed_ts.contains("max_completion_tokens: 1024"));
+
+    // 4. `tt-inspect init --pre-commit` scaffolds budgets, workflow, and `.pre-commit-config.yaml`.
+    let (ok_init, stdout_init, stderr_init) = run_tt_inspect(&[
+        "init",
+        "--path",
+        dir.path().to_str().unwrap(),
+        "--pre-commit",
+    ]);
+    assert!(
+        ok_init,
+        "init --pre-commit failed; stdout:\n{stdout_init}\nstderr:\n{stderr_init}"
+    );
+    let pc = std::fs::read_to_string(dir.path().join(".pre-commit-config.yaml")).unwrap();
+    assert!(pc.contains("id: tt-inspect"));
+    assert!(pc.contains("inspect-v0.7.0"));
+}

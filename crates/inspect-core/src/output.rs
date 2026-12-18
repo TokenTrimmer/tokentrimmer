@@ -1,8 +1,12 @@
 //! Formatting helpers that turn a slice of [`Finding`]s into a human-readable
-//! markdown report, a machine-readable JSON array, or a SARIF 2.1.0 log.
+//! markdown report, a machine-readable JSON array, a SARIF 2.1.0 log, a
+//! self-contained HTML audit report, a Shields.io endpoint JSON badge, or an
+//! inline SVG status badge.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{Finding, Severity};
@@ -10,6 +14,74 @@ use crate::{Finding, Severity};
 /// SARIF schema URL that the 2.1.0 spec recommends for the `$schema` field.
 const SARIF_SCHEMA: &str =
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json";
+
+/// Total number of shipped Tier-1 static-analysis rules advertised in clean
+/// badge / report summaries.
+const SHIPPED_TIER1_RULE_COUNT: usize = 30;
+
+/// Canonical list of rule IDs with default deterministic AST-verified autofix
+/// support in `tt-inspect --fix`.
+///
+/// Shared as the single source of truth with `tt-inspect-cli`'s autofix engine
+/// so JSON/SARIF/HTML metadata and `--fix` behavior never drift.
+pub const AUTOFIXABLE_RULE_IDS: &[&str] = &[
+    "cache-openai-prompt-cache-key-missing",
+    "cache-non-deterministic-tools",
+    "cache-anthropic-breakpoint-overflow",
+    "output-n-greater-than-one",
+    "cache-anthropic-ttl-order-invalid",
+    "cache-anthropic-tools-not-cached",
+    "cache-anthropic-prompt-cache-missing",
+    "openai-responses-store-default-true",
+    "model-reasoning-effort-default-high",
+    "model-deprecated",
+    "lib-anthropic-sdk-no-cache-control",
+    "prompt-volatile-in-system-prompt",
+];
+
+/// Returns `true` when `rule_id` has a default deterministic autofixer in
+/// `tt-inspect --fix`.
+#[must_use]
+pub fn is_rule_autofixable(rule_id: &str) -> bool {
+    AUTOFIXABLE_RULE_IDS.contains(&rule_id)
+}
+
+/// A single SARIF 2.1.0 text replacement inside an artifact change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SarifReplacement {
+    /// 1-based inclusive start line in the original file.
+    pub start_line: u32,
+    /// 1-based inclusive start UTF-8 character column in the original file.
+    pub start_column: u32,
+    /// 1-based inclusive end line in the original file.
+    pub end_line: u32,
+    /// 1-based exclusive end UTF-8 character column in the original file.
+    pub end_column: u32,
+    /// 0-based UTF-8 character offset from start of file.
+    pub char_offset: usize,
+    /// Number of UTF-8 characters deleted starting at `char_offset`.
+    pub char_length: usize,
+    /// UTF-8 text inserted in place of the deleted region.
+    pub inserted_text: String,
+}
+
+/// A SARIF 2.1.0 `artifactChange` carrying deterministic replacements for one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SarifArtifactChange {
+    pub artifact_uri: String,
+    pub replacements: Vec<SarifReplacement>,
+}
+
+/// A SARIF 2.1.0 `fix` object bound to a specific finding index in `findings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SarifResultFix {
+    /// Index into the `findings` slice passed to [`format_sarif_with_fixes`].
+    pub finding_index: usize,
+    /// Human-readable description of the fix (`fix.description.text`).
+    pub description: String,
+    /// One or more artifact changes implementing the fix.
+    pub artifact_changes: Vec<SarifArtifactChange>,
+}
 
 /// Map an Inspect [`Severity`] to a SARIF result/configuration `level`.
 ///
@@ -25,12 +97,46 @@ fn sarif_level(sev: Severity) -> &'static str {
     }
 }
 
+#[derive(Serialize)]
+struct JsonFinding<'a> {
+    #[serde(flatten)]
+    finding: &'a Finding,
+    autofixable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix_command: Option<String>,
+}
+
+fn fix_command_for_finding(finding: &Finding) -> String {
+    let target = finding.file.trim();
+    if target.is_empty() {
+        "tt-inspect . --fix".to_string()
+    } else if target.chars().any(char::is_whitespace) {
+        format!("tt-inspect \"{}\" --fix", target.replace('"', "\\\""))
+    } else {
+        format!("tt-inspect {target} --fix")
+    }
+}
+
 /// Render `findings` as a pretty-printed JSON array.
+///
+/// Each element preserves every [`Finding`] field at top level and adds
+/// `autofixable: bool` (plus `fix_command` when autofixable).
 ///
 /// Returns `"[]"` on serialisation failure (which should never occur given
 /// the types involved).
 pub fn format_json(findings: &[Finding]) -> String {
-    serde_json::to_string_pretty(findings).unwrap_or_else(|_| "[]".into())
+    let enriched: Vec<JsonFinding<'_>> = findings
+        .iter()
+        .map(|finding| {
+            let autofixable = is_rule_autofixable(&finding.rule_id);
+            JsonFinding {
+                finding,
+                autofixable,
+                fix_command: autofixable.then(|| fix_command_for_finding(finding)),
+            }
+        })
+        .collect();
+    serde_json::to_string_pretty(&enriched).unwrap_or_else(|_| "[]".into())
 }
 
 /// Maximum number of findings rendered in a Markdown summary table before
@@ -151,6 +257,13 @@ pub fn format_markdown(findings: &[Finding]) -> String {
 /// Returns `"{}"` on serialisation failure (which should never occur given the
 /// types involved).
 pub fn format_sarif(findings: &[Finding]) -> String {
+    format_sarif_with_fixes(findings, &[])
+}
+
+/// Render `findings` as a **SARIF 2.1.0** log, attaching any deterministic
+/// `result.fixes` entries (standard SARIF `artifactChanges` + `replacements`)
+/// produced by `--fix-dry-run --format sarif`.
+pub fn format_sarif_with_fixes(findings: &[Finding], result_fixes: &[SarifResultFix]) -> String {
     // Derive the rule descriptors from the findings. A BTreeMap keeps the
     // `rules[]` array deterministic (sorted by ruleId) regardless of finding
     // order, and de-duplicates rules that fire more than once. We keep the
@@ -178,30 +291,85 @@ pub fn format_sarif(findings: &[Finding]) -> String {
         })
         .collect();
 
+    let mut fixes_by_idx: BTreeMap<usize, Vec<&SarifResultFix>> = BTreeMap::new();
+    for fix in result_fixes {
+        if fix.finding_index < findings.len() && !fix.artifact_changes.is_empty() {
+            fixes_by_idx.entry(fix.finding_index).or_default().push(fix);
+        }
+    }
+
     let results: Vec<Value> = findings
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(idx, f)| {
             // SARIF physicalLocation.region.startLine must be >= 1.
             let start_line = f.line.max(1);
+            let attached_fixes = fixes_by_idx.get(&idx);
+            let autofixable = is_rule_autofixable(&f.rule_id) || attached_fixes.is_some();
 
             let mut properties = serde_json::Map::new();
             properties.insert("confidence".into(), json!(f.confidence));
+            properties.insert("autofixable".into(), json!(autofixable));
             if let Some(hint) = &f.fix_hint {
                 properties.insert("fixHint".into(), json!(hint));
             }
 
-            json!({
-                "ruleId": f.rule_id,
-                "level": sarif_level(f.severity),
-                "message": { "text": f.message },
-                "locations": [{
+            let mut result_obj = serde_json::Map::new();
+            result_obj.insert("ruleId".into(), json!(f.rule_id));
+            result_obj.insert("level".into(), json!(sarif_level(f.severity)));
+            result_obj.insert("message".into(), json!({ "text": f.message }));
+            result_obj.insert(
+                "locations".into(),
+                json!([{
                     "physicalLocation": {
                         "artifactLocation": { "uri": f.file },
                         "region": { "startLine": start_line }
                     }
-                }],
-                "properties": Value::Object(properties)
-            })
+                }]),
+            );
+            if let Some(fix_list) = attached_fixes {
+                let sarif_fixes: Vec<Value> = fix_list
+                    .iter()
+                    .map(|fix| {
+                        let changes: Vec<Value> = fix
+                            .artifact_changes
+                            .iter()
+                            .map(|change| {
+                                let replacements: Vec<Value> = change
+                                    .replacements
+                                    .iter()
+                                    .map(|r| {
+                                        json!({
+                                            "deletedRegion": {
+                                                "startLine": r.start_line.max(1),
+                                                "startColumn": r.start_column.max(1),
+                                                "endLine": r.end_line.max(1),
+                                                "endColumn": r.end_column.max(1),
+                                                "charOffset": r.char_offset,
+                                                "charLength": r.char_length
+                                            },
+                                            "insertedContent": {
+                                                "text": r.inserted_text
+                                            }
+                                        })
+                                    })
+                                    .collect();
+                                json!({
+                                    "artifactLocation": { "uri": change.artifact_uri },
+                                    "replacements": replacements
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "description": { "text": fix.description },
+                            "artifactChanges": changes
+                        })
+                    })
+                    .collect();
+                result_obj.insert("fixes".into(), Value::Array(sarif_fixes));
+            }
+            result_obj.insert("properties".into(), Value::Object(properties));
+            Value::Object(result_obj)
         })
         .collect();
 
@@ -222,6 +390,520 @@ pub fn format_sarif(findings: &[Finding]) -> String {
     });
 
     serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| "{}".into())
+}
+
+/// Escape text for safe inclusion in HTML / XML text nodes and quoted attributes.
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn severity_counts(findings: &[Finding]) -> (usize, usize, usize, usize) {
+    let count = |s: Severity| findings.iter().filter(|f| f.severity == s).count();
+    (
+        count(Severity::Critical),
+        count(Severity::High),
+        count(Severity::Medium),
+        count(Severity::Low),
+    )
+}
+
+fn severity_label(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "critical",
+        Severity::High => "high",
+        Severity::Medium => "medium",
+        Severity::Low => "low",
+    }
+}
+
+/// Render `findings` as a **Shields.io Endpoint Schema** JSON badge payload:
+///
+/// ```json
+/// {
+///   "schemaVersion": 1,
+///   "label": "tt-inspect",
+///   "message": "passing (30 rules)",
+///   "color": "brightgreen"
+/// }
+/// ```
+#[must_use]
+pub fn format_badge(findings: &[Finding]) -> String {
+    let (c, h, m, l) = severity_counts(findings);
+    let (message, color) = if findings.is_empty() {
+        (
+            format!("passing ({SHIPPED_TIER1_RULE_COUNT} rules)"),
+            "brightgreen",
+        )
+    } else {
+        let mut parts = Vec::with_capacity(4);
+        if c > 0 {
+            parts.push(format!("{c} critical"));
+        }
+        if h > 0 {
+            parts.push(format!("{h} high"));
+        }
+        if m > 0 {
+            parts.push(format!("{m} medium"));
+        }
+        if l > 0 {
+            parts.push(format!("{l} low"));
+        }
+        let color = if c > 0 || h > 0 { "red" } else { "yellow" };
+        (parts.join(", "), color)
+    };
+
+    let payload = json!({
+        "schemaVersion": 1,
+        "label": "tt-inspect",
+        "message": message,
+        "color": color
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+}
+
+/// Render `findings` as a self-contained inline SVG status badge suitable for
+/// direct README or build-artifact embedding.
+#[must_use]
+pub fn format_svg(findings: &[Finding]) -> String {
+    let (c, h, _, _) = severity_counts(findings);
+    let label = "tt-inspect";
+    let status = match findings.len() {
+        0 => "passing".to_string(),
+        1 => "1 finding".to_string(),
+        n => format!("{n} findings"),
+    };
+    let status_color = if findings.is_empty() {
+        "#2ea043"
+    } else if c > 0 || h > 0 {
+        "#cf222e"
+    } else {
+        "#d29922"
+    };
+
+    // Estimate flat badge segment widths cleanly for 11px sans-serif text.
+    let left_width: usize = (label.len() * 7 + 16).max(66);
+    let right_width: usize = (status.len() * 7 + 16).max(58);
+    let total_width = left_width + right_width;
+    let left_x = left_width * 5;
+    let right_x = left_width * 10 + right_width * 5;
+    let left_text_len = (left_width.saturating_sub(12)) * 10;
+    let right_text_len = (right_width.saturating_sub(12)) * 10;
+
+    let escaped_label = escape_html(label);
+    let escaped_status = escape_html(&status);
+    let aria = format!("{escaped_label}: {escaped_status}");
+
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{total_width}" height="20" role="img" aria-label="{aria}">
+  <title>{aria}</title>
+  <linearGradient id="tt-grad" x2="0" y2="100%">
+    <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
+    <stop offset="1" stop-opacity=".1"/>
+  </linearGradient>
+  <clipPath id="tt-clip">
+    <rect width="{total_width}" height="20" rx="3" fill="#fff"/>
+  </clipPath>
+  <g clip-path="url(#tt-clip)">
+    <rect width="{left_width}" height="20" fill="#181c22"/>
+    <rect x="{left_width}" width="{right_width}" height="20" fill="{status_color}"/>
+    <rect width="{total_width}" height="20" fill="url(#tt-grad)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">
+    <text aria-hidden="true" x="{left_x}" y="150" fill="#010101" fill-opacity=".3" transform="scale(.1)" textLength="{left_text_len}">{escaped_label}</text>
+    <text x="{left_x}" y="140" transform="scale(.1)" fill="#fff" textLength="{left_text_len}">{escaped_label}</text>
+    <text aria-hidden="true" x="{right_x}" y="150" fill="#010101" fill-opacity=".3" transform="scale(.1)" textLength="{right_text_len}">{escaped_status}</text>
+    <text x="{right_x}" y="140" transform="scale(.1)" fill="#fff" textLength="{right_text_len}">{escaped_status}</text>
+  </g>
+</svg>
+"##
+    )
+}
+
+/// Render `findings` as a self-contained, zero-external-JS, dark
+/// Instrument-styled single-file HTML5 audit report.
+///
+/// Every dynamic field (`rule_id`, `file`, `message`, `fix_hint`) is strictly
+/// HTML-escaped to prevent XSS even when scanning untrusted repositories.
+#[must_use]
+pub fn format_html(findings: &[Finding]) -> String {
+    let mut ordered: Vec<&Finding> = findings.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.severity
+            .weight()
+            .cmp(&a.severity.weight())
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+
+    let (crit, high, med, low) = severity_counts(findings);
+    let autofixable_count = findings
+        .iter()
+        .filter(|f| is_rule_autofixable(&f.rule_id))
+        .count();
+
+    let mut per_rule: BTreeMap<&str, (Severity, usize)> = BTreeMap::new();
+    for f in &ordered {
+        per_rule
+            .entry(f.rule_id.as_str())
+            .and_modify(|(sev, cnt)| {
+                if f.severity.weight() > sev.weight() {
+                    *sev = f.severity;
+                }
+                *cnt += 1;
+            })
+            .or_insert((f.severity, 1));
+    }
+    let mut rule_rows: Vec<(&str, Severity, usize)> = per_rule
+        .into_iter()
+        .map(|(id, (sev, cnt))| (id, sev, cnt))
+        .collect();
+    rule_rows.sort_by(|a, b| {
+        b.1.weight()
+            .cmp(&a.1.weight())
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(b.0))
+    });
+
+    let (status_class, status_text) = if findings.is_empty() {
+        ("status-pass", "PASSING".to_string())
+    } else if crit > 0 || high > 0 {
+        (
+            "status-fail",
+            format!(
+                "{} FINDING{}",
+                findings.len(),
+                if findings.len() == 1 { "" } else { "S" }
+            ),
+        )
+    } else {
+        (
+            "status-warn",
+            format!(
+                "{} FINDING{}",
+                findings.len(),
+                if findings.len() == 1 { "" } else { "S" }
+            ),
+        )
+    };
+
+    let mut rule_table_html = String::new();
+    if rule_rows.is_empty() {
+        rule_table_html.push_str(
+            r#"<tr><td colspan="4" class="empty-cell">No rules fired — clean scan across 30 Tier-1 rules.</td></tr>"#,
+        );
+    } else {
+        for (rule_id, sev, count) in &rule_rows {
+            let sev_lbl = severity_label(*sev);
+            let escaped_rule = escape_html(rule_id);
+            let autofix_pill = if is_rule_autofixable(rule_id) {
+                r#"<span class="pill pill-fix">Auto-fixable</span>"#
+            } else {
+                r#"<span class="pill pill-manual">Manual</span>"#
+            };
+            let _ = writeln!(
+                rule_table_html,
+                r#"<tr><td><code>{escaped_rule}</code></td><td><span class="sev sev-{sev_lbl}">{sev_lbl}</span></td><td class="num">{count}</td><td>{autofix_pill}</td></tr>"#
+            );
+        }
+    }
+
+    let mut findings_html = String::new();
+    if ordered.is_empty() {
+        findings_html.push_str(
+            r#"<div class="clean-banner"><strong>Clean scan</strong> — 0 static-analysis findings across 30 deterministic Tier-1 rules.</div>"#,
+        );
+    } else {
+        findings_html.push_str(
+            r#"<div class="table-wrap"><table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Message &amp; Fix Hint</th></tr></thead><tbody>"#,
+        );
+        for f in &ordered {
+            let sev_lbl = severity_label(f.severity);
+            let escaped_rule = escape_html(&f.rule_id);
+            let escaped_loc = format!("{}:{}", escape_html(&f.file), f.line);
+            let escaped_msg = escape_html(&f.message);
+            let fix_badge = if is_rule_autofixable(&f.rule_id) {
+                r#" <span class="pill pill-fix">auto-fix</span>"#
+            } else {
+                ""
+            };
+            let hint_html = match &f.fix_hint {
+                Some(hint) if !hint.trim().is_empty() => {
+                    format!(r#"<div class="fix-hint">Fix: {}</div>"#, escape_html(hint))
+                }
+                _ => String::new(),
+            };
+            let _ = writeln!(
+                findings_html,
+                r#"<tr><td><span class="sev sev-{sev_lbl}">{sev_lbl}</span></td><td><code>{escaped_rule}</code>{fix_badge}</td><td class="loc"><code>{escaped_loc}</code></td><td><div>{escaped_msg}</div>{hint_html}</td></tr>"#
+            );
+        }
+        findings_html.push_str("</tbody></table></div>");
+    }
+
+    let version = escape_html(env!("CARGO_PKG_VERSION"));
+    let total = findings.len();
+
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TokenTrimmer Inspect Audit Report</title>
+  <style>
+    :root {{
+      --bg: #0b0d10;
+      --surface: #12161c;
+      --surface-2: #181d25;
+      --border: #242c38;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --crit: #f85149;
+      --high: #f0883e;
+      --med: #d29922;
+      --low: #58a6ff;
+      --ok: #3fb950;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 32px 20px 64px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }}
+    .wrap {{ max-width: 1120px; margin: 0 auto; }}
+    header {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }}
+    .brand h1 {{ margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }}
+    .brand p {{ margin: 4px 0 0; color: var(--muted); font-size: 13px; font-family: var(--mono); }}
+    .status-pill {{
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }}
+    .status-pass {{ color: var(--ok); background: rgba(63, 185, 80, 0.12); border-color: rgba(63, 185, 80, 0.35); }}
+    .status-warn {{ color: var(--med); background: rgba(210, 153, 34, 0.12); border-color: rgba(210, 153, 34, 0.35); }}
+    .status-fail {{ color: var(--crit); background: rgba(248, 81, 73, 0.12); border-color: rgba(248, 81, 73, 0.35); }}
+    .kpi-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }}
+    .kpi {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }}
+    .kpi-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-family: var(--mono); }}
+    .kpi-val {{ font-size: 28px; font-weight: 700; font-family: var(--mono); margin-top: 6px; }}
+    .kpi-crit .kpi-val {{ color: var(--crit); }}
+    .kpi-high .kpi-val {{ color: var(--high); }}
+    .kpi-med .kpi-val {{ color: var(--med); }}
+    .kpi-low .kpi-val {{ color: var(--low); }}
+    .kpi-fix .kpi-val {{ color: var(--ok); }}
+    section {{ margin-top: 28px; }}
+    h2 {{
+      font-size: 14px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin: 0 0 12px;
+    }}
+    .cmd-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+    }}
+    .cmd-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }}
+    .cmd-card code {{
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--fg);
+      user-select: all;
+      overflow-x: auto;
+    }}
+    .copy-btn {{
+      background: var(--surface-2);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }}
+    .copy-btn:hover {{ border-color: var(--ok); color: var(--ok); }}
+    .table-wrap {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow-x: auto;
+    }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+    th, td {{ text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }}
+    th {{
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      background: var(--surface-2);
+    }}
+    tbody tr:last-child td {{ border-bottom: none; }}
+    code {{ font-family: var(--mono); font-size: 12px; }}
+    .num {{ font-family: var(--mono); font-weight: 600; }}
+    .loc {{ white-space: nowrap; color: var(--muted); }}
+    .sev {{
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      padding: 2px 8px;
+      border-radius: 4px;
+    }}
+    .sev-critical {{ color: var(--crit); background: rgba(248, 81, 73, 0.14); }}
+    .sev-high {{ color: var(--high); background: rgba(240, 136, 62, 0.14); }}
+    .sev-medium {{ color: var(--med); background: rgba(210, 153, 34, 0.14); }}
+    .sev-low {{ color: var(--low); background: rgba(88, 166, 255, 0.14); }}
+    .pill {{
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }}
+    .pill-fix {{ color: var(--ok); background: rgba(63, 185, 80, 0.14); border: 1px solid rgba(63, 185, 80, 0.3); }}
+    .pill-manual {{ color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); }}
+    .fix-hint {{ margin-top: 6px; font-size: 12px; color: var(--muted); }}
+    .clean-banner {{
+      background: rgba(63, 185, 80, 0.08);
+      border: 1px solid rgba(63, 185, 80, 0.35);
+      color: var(--fg);
+      border-radius: 10px;
+      padding: 18px 20px;
+      font-size: 14px;
+    }}
+    .empty-cell {{ color: var(--muted); text-align: center; padding: 18px; }}
+    footer {{
+      margin-top: 36px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      font-family: var(--mono);
+    }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>TokenTrimmer Inspect &mdash; Static Audit Report</h1>
+        <p>tt-inspect v{version} &middot; 30 deterministic Tier-1 rules &middot; 12 AST-safe autofixers</p>
+      </div>
+      <div class="status-pill {status_class}">{status_text}</div>
+    </header>
+
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-label">Total Findings</div><div class="kpi-val">{total}</div></div>
+      <div class="kpi kpi-crit"><div class="kpi-label">Critical</div><div class="kpi-val">{crit}</div></div>
+      <div class="kpi kpi-high"><div class="kpi-label">High</div><div class="kpi-val">{high}</div></div>
+      <div class="kpi kpi-med"><div class="kpi-label">Medium</div><div class="kpi-val">{med}</div></div>
+      <div class="kpi kpi-low"><div class="kpi-label">Low</div><div class="kpi-val">{low}</div></div>
+      <div class="kpi kpi-fix"><div class="kpi-label">Autofixable</div><div class="kpi-val">{autofixable_count}</div></div>
+    </div>
+
+    <section>
+      <h2>Auto-Fix Commands</h2>
+      <div class="cmd-grid">
+        <div class="cmd-card">
+          <code>tt-inspect . --fix-dry-run</code>
+          <button type="button" class="copy-btn" data-cmd="tt-inspect . --fix-dry-run">Copy</button>
+        </div>
+        <div class="cmd-card">
+          <code>tt-inspect . --fix</code>
+          <button type="button" class="copy-btn" data-cmd="tt-inspect . --fix">Copy</button>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Per-Rule Breakdown</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Rule</th><th>Severity</th><th>Count</th><th>Autofix</th></tr></thead>
+          <tbody>
+{rule_table_html}          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Findings ({total})</h2>
+      {findings_html}
+    </section>
+
+    <footer>Generated offline by TokenTrimmer Inspect &middot; zero external dependencies</footer>
+  </div>
+  <script>
+    document.querySelectorAll('.copy-btn').forEach(function (btn) {{
+      btn.addEventListener('click', function () {{
+        var cmd = btn.getAttribute('data-cmd') || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          navigator.clipboard.writeText(cmd).then(function () {{
+            btn.textContent = 'Copied';
+            setTimeout(function () {{ btn.textContent = 'Copy'; }}, 1500);
+          }});
+        }}
+      }});
+    }});
+  </script>
+</body>
+</html>
+"##
+    )
 }
 
 #[cfg(test)]
@@ -371,5 +1053,191 @@ mod tests {
             })
             .count();
         assert_eq!(table_rows, 25);
+    }
+
+    #[test]
+    fn json_format_includes_autofixable_and_fix_command_and_preserves_finding_compat() {
+        let findings = vec![
+            finding("model-deprecated", Severity::Medium, "src/app.py", 12),
+            finding(
+                "agent-no-termination-condition",
+                Severity::Critical,
+                "src/loop.py",
+                5,
+            ),
+        ];
+        let raw = format_json(&findings);
+        let parsed: Value = serde_json::from_str(&raw).expect("valid JSON");
+        let arr = parsed.as_array().expect("top-level JSON array");
+        assert_eq!(arr.len(), 2);
+
+        assert_eq!(arr[0]["rule_id"], "model-deprecated");
+        assert_eq!(arr[0]["autofixable"], true);
+        assert_eq!(arr[0]["fix_command"], "tt-inspect src/app.py --fix");
+
+        assert_eq!(arr[1]["rule_id"], "agent-no-termination-condition");
+        assert_eq!(arr[1]["autofixable"], false);
+        assert!(arr[1].get("fix_command").is_none());
+
+        // Backwards compatibility: consumers deserializing Vec<Finding> continue to work.
+        let round_tripped: Vec<Finding> =
+            serde_json::from_str(&raw).expect("must deserialize back to Vec<Finding>");
+        assert_eq!(round_tripped.len(), 2);
+        assert_eq!(round_tripped[0].rule_id, "model-deprecated");
+    }
+
+    #[test]
+    fn sarif_includes_autofixable_property_and_attaches_deterministic_fixes() {
+        let findings = vec![
+            finding("model-deprecated", Severity::Medium, "src/app.py", 4),
+            finding("prompt-bloated-system", Severity::High, "src/app.py", 10),
+        ];
+
+        // Plain SARIF carries properties.autofixable without fixes[].
+        let plain: Value = serde_json::from_str(&format_sarif(&findings)).expect("valid SARIF");
+        let plain_results = plain["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(plain_results[0]["properties"]["autofixable"], true);
+        assert!(plain_results[0].get("fixes").is_none());
+        assert_eq!(plain_results[1]["properties"]["autofixable"], false);
+
+        // With dry-run fixes attached, standard SARIF result.fixes + artifactChanges appear.
+        let fixes = vec![SarifResultFix {
+            finding_index: 0,
+            description: "replace deprecated model with gpt-5.4".to_string(),
+            artifact_changes: vec![SarifArtifactChange {
+                artifact_uri: "src/app.py".to_string(),
+                replacements: vec![SarifReplacement {
+                    start_line: 4,
+                    start_column: 11,
+                    end_line: 4,
+                    end_column: 25,
+                    char_offset: 48,
+                    char_length: 14,
+                    inserted_text: "\"gpt-5.4\"".to_string(),
+                }],
+            }],
+        }];
+        let with_fixes: Value =
+            serde_json::from_str(&format_sarif_with_fixes(&findings, &fixes)).expect("valid SARIF");
+        let results = with_fixes["runs"][0]["results"].as_array().unwrap();
+        let attached = results[0]["fixes"].as_array().expect("fixes attached");
+        assert_eq!(attached.len(), 1);
+        assert_eq!(
+            attached[0]["description"]["text"],
+            "replace deprecated model with gpt-5.4"
+        );
+        let change = &attached[0]["artifactChanges"][0];
+        assert_eq!(change["artifactLocation"]["uri"], "src/app.py");
+        let repl = &change["replacements"][0];
+        assert_eq!(repl["deletedRegion"]["startLine"], 4);
+        assert_eq!(repl["deletedRegion"]["startColumn"], 11);
+        assert_eq!(repl["deletedRegion"]["charOffset"], 48);
+        assert_eq!(repl["deletedRegion"]["charLength"], 14);
+        assert_eq!(repl["insertedContent"]["text"], "\"gpt-5.4\"");
+        assert!(results[1].get("fixes").is_none());
+    }
+
+    #[test]
+    fn html_report_renders_kpis_tables_commands_and_escapes_xss() {
+        let clean = format_html(&[]);
+        assert!(clean.starts_with("<!DOCTYPE html>"));
+        assert!(clean.contains("PASSING"));
+        assert!(clean.contains("tt-inspect . --fix-dry-run"));
+        assert!(clean.contains("tt-inspect . --fix"));
+        assert!(!clean.contains("<script src="));
+        assert!(!clean.contains("<link rel="));
+
+        let xss_finding = Finding {
+            rule_id: "model-deprecated".to_string(),
+            severity: Severity::Critical,
+            file: r#"src/<img src=x onerror="alert(1)">.py"#.to_string(),
+            line: 7,
+            message: r#"Bad <script>alert('xss')</script> & "quote""#.to_string(),
+            confidence: 0.95,
+            fix_hint: Some(r#"Use <gpt-5.4> & 'safe'"#.to_string()),
+        };
+        let manual_finding = finding("prompt-bloated-system", Severity::Medium, "src/b.ts", 20);
+        let html = format_html(&[xss_finding, manual_finding]);
+
+        // Zero unescaped XSS payloads anywhere in the rendered HTML.
+        assert!(!html.contains("<script>alert("));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;.py:7"));
+        assert!(html.contains("Use &lt;gpt-5.4&gt; &amp; &#39;safe&#39;"));
+
+        // KPIs + breakdown + autofix badge present.
+        assert!(html.contains("2 FINDINGS"));
+        assert!(html.contains("Auto-fixable"));
+        assert!(html.contains("Manual"));
+        assert!(html.contains("model-deprecated"));
+        assert!(html.contains("prompt-bloated-system"));
+    }
+
+    #[test]
+    fn badge_format_matches_shields_io_endpoint_schema() {
+        let clean: Value = serde_json::from_str(&format_badge(&[])).expect("valid JSON");
+        assert_eq!(clean["schemaVersion"], 1);
+        assert_eq!(clean["label"], "tt-inspect");
+        assert_eq!(clean["message"], "passing (30 rules)");
+        assert_eq!(clean["color"], "brightgreen");
+
+        let yellow_findings = vec![
+            finding("r1", Severity::Medium, "a.py", 1),
+            finding("r2", Severity::Low, "b.py", 2),
+        ];
+        let yellow: Value =
+            serde_json::from_str(&format_badge(&yellow_findings)).expect("valid JSON");
+        assert_eq!(yellow["schemaVersion"], 1);
+        assert_eq!(yellow["label"], "tt-inspect");
+        assert_eq!(yellow["message"], "1 medium, 1 low");
+        assert_eq!(yellow["color"], "yellow");
+
+        let red_findings = vec![
+            finding("r1", Severity::Critical, "a.py", 1),
+            finding("r2", Severity::High, "b.py", 2),
+            finding("r3", Severity::High, "c.py", 3),
+        ];
+        let red: Value = serde_json::from_str(&format_badge(&red_findings)).expect("valid JSON");
+        assert_eq!(red["schemaVersion"], 1);
+        assert_eq!(red["label"], "tt-inspect");
+        assert_eq!(red["message"], "1 critical, 2 high");
+        assert_eq!(red["color"], "red");
+    }
+
+    #[test]
+    fn svg_badge_is_valid_self_contained_svg_for_passing_and_findings() {
+        let passing = format_svg(&[]);
+        assert!(passing.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(passing.trim_end().ends_with("</svg>"));
+        assert!(passing.contains("<title>tt-inspect: passing</title>"));
+        assert!(passing.contains(">tt-inspect</text>"));
+        assert!(passing.contains(">passing</text>"));
+        assert!(passing.contains("#2ea043"));
+
+        let one = format_svg(&[finding("r1", Severity::Medium, "a.py", 1)]);
+        assert!(one.contains("<title>tt-inspect: 1 finding</title>"));
+        assert!(one.contains(">1 finding</text>"));
+        assert!(one.contains("#d29922"));
+
+        let multi = format_svg(&[
+            finding("r1", Severity::High, "a.py", 1),
+            finding("r2", Severity::Low, "b.py", 2),
+        ]);
+        assert!(multi.contains("<title>tt-inspect: 2 findings</title>"));
+        assert!(multi.contains(">2 findings</text>"));
+        assert!(multi.contains("#cf222e"));
+    }
+
+    #[test]
+    fn autofixable_rule_ids_has_twelve_unique_entries() {
+        assert_eq!(AUTOFIXABLE_RULE_IDS.len(), 12);
+        let unique: std::collections::BTreeSet<&str> =
+            AUTOFIXABLE_RULE_IDS.iter().copied().collect();
+        assert_eq!(unique.len(), 12);
+        assert!(is_rule_autofixable("model-deprecated"));
+        assert!(is_rule_autofixable("lib-anthropic-sdk-no-cache-control"));
+        assert!(is_rule_autofixable("prompt-volatile-in-system-prompt"));
+        assert!(!is_rule_autofixable("output-no-max-tokens"));
     }
 }

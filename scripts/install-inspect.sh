@@ -3,11 +3,11 @@
 # verification against the release's SHA256SUMS.txt.
 #
 # Environment overrides:
-#   TT_INSPECT_VERSION  Release tag to install (default: inspect-v0.6.0)
+#   TT_INSPECT_VERSION  Release tag to install (default: inspect-v0.7.0)
 #   TT_INSTALL_DIR      Destination directory (default: $HOME/.local/bin)
 set -euo pipefail
 
-TT_INSPECT_VERSION="${TT_INSPECT_VERSION:-inspect-v0.6.0}"
+TT_INSPECT_VERSION="${TT_INSPECT_VERSION:-inspect-v0.7.0}"
 TT_INSTALL_DIR="${TT_INSTALL_DIR:-${HOME}/.local/bin}"
 REPO="tokentrimmer/tokentrimmer"
 

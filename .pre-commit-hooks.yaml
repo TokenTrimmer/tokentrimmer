@@ -1,0 +1,24 @@
+- id: tt-inspect
+  name: TokenTrimmer Inspect
+  description: >-
+    Scan staged Python, TypeScript, and JavaScript files for LLM token-waste
+    and prompt-caching regressions with `tt-inspect`.
+  entry: tt-inspect
+  language: system
+  types_or: [python, ts, tsx, javascript, jsx]
+  pass_filenames: true
+  require_serial: false
+  minimum_pre_commit_version: "2.9.2"
+
+- id: tt-inspect-fix
+  name: TokenTrimmer Inspect Auto-Fix
+  description: >-
+    Apply deterministic, AST-verified `tt-inspect --fix` autofixes to staged
+    Python, TypeScript, and JavaScript files.
+  entry: tt-inspect --fix
+  language: system
+  types_or: [python, ts, tsx, javascript, jsx]
+  pass_filenames: true
+  require_serial: true
+  stages: [manual]
+  minimum_pre_commit_version: "2.9.2"
