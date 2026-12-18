@@ -894,15 +894,13 @@ fn plan_openai_key_js(source: &str, call: Node<'_>, key: &str) -> Result<TextEdi
     let props = non_comment_named_children(first_arg);
     for prop in &props {
         match prop.kind() {
-            "pair" => {
-                if pair_key_name(*prop, source) == Some("prompt_cache_key") {
-                    return Err("prompt_cache_key already present".to_string());
-                }
+            "pair" if pair_key_name(*prop, source) == Some("prompt_cache_key") => {
+                return Err("prompt_cache_key already present".to_string());
             }
-            "shorthand_property_identifier" => {
-                if prop.utf8_text(bytes).ok() == Some("prompt_cache_key") {
-                    return Err("prompt_cache_key already present".to_string());
-                }
+            "shorthand_property_identifier"
+                if prop.utf8_text(bytes).ok() == Some("prompt_cache_key") =>
+            {
+                return Err("prompt_cache_key already present".to_string());
             }
             _ => {}
         }
@@ -1420,27 +1418,25 @@ fn collect_cache_control_props<'a>(
     while let Some(node) = stack.pop() {
         let mut matched = false;
         match node.kind() {
-            "pair" => {
-                if pair_key_name(node, source) == Some("cache_control") {
-                    let is_literal_obj = node
-                        .child_by_field_name("value")
-                        .is_some_and(|v| is_well_formed_cache_control_value(v, language));
-                    props.push((node, is_literal_obj));
-                    matched = true;
-                }
+            "pair" if pair_key_name(node, source) == Some("cache_control") => {
+                let is_literal_obj = node
+                    .child_by_field_name("value")
+                    .is_some_and(|v| is_well_formed_cache_control_value(v, language));
+                props.push((node, is_literal_obj));
+                matched = true;
             }
-            "keyword_argument" if language == Language::Python => {
-                if node
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(bytes).ok())
-                    == Some("cache_control")
-                {
-                    let is_literal_obj = node
-                        .child_by_field_name("value")
-                        .is_some_and(|v| is_well_formed_cache_control_value(v, language));
-                    props.push((node, is_literal_obj));
-                    matched = true;
-                }
+            "keyword_argument"
+                if language == Language::Python
+                    && node
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(bytes).ok())
+                        == Some("cache_control") =>
+            {
+                let is_literal_obj = node
+                    .child_by_field_name("value")
+                    .is_some_and(|v| is_well_formed_cache_control_value(v, language));
+                props.push((node, is_literal_obj));
+                matched = true;
             }
             _ => {}
         }
