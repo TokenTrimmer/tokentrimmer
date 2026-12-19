@@ -456,6 +456,17 @@ fn probe_loopback_port(host: &str, port: u16) -> bool {
     false
 }
 
+const PROXY_ENV_UNSET_HINT: &str =
+    "proxy:   ANTHROPIC_BASE_URL / OPENAI_BASE_URL / GOOGLE_GEMINI_BASE_URL not pointed at local tt proxy \
+     (run `eval \"$(tt proxy env)\"` to export all 3 provider base URLs, or set ANTHROPIC_BASE_URL=http://127.0.0.1:31415, OPENAI_BASE_URL=http://127.0.0.1:31415/v1, GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:31415)";
+
+/// Return the remediation hint printed by `tt doctor` when no local proxy env
+/// variables are currently exported.
+#[must_use]
+pub fn format_proxy_env_unset_hint() -> &'static str {
+    PROXY_ENV_UNSET_HINT
+}
+
 async fn check_proxy_env() {
     let anthropic = std::env::var("ANTHROPIC_BASE_URL").ok();
     let openai = std::env::var("OPENAI_BASE_URL").ok();
@@ -467,10 +478,7 @@ async fn check_proxy_env() {
         probe_loopback_port,
     );
     if entries.is_empty() {
-        ui::note(
-            "proxy:   ANTHROPIC_BASE_URL / OPENAI_BASE_URL / GOOGLE_GEMINI_BASE_URL not pointed at local tt proxy \
-             (set e.g. ANTHROPIC_BASE_URL=http://127.0.0.1:31415, OPENAI_BASE_URL=http://127.0.0.1:31415/v1, or GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:31415)",
-        );
+        ui::note(format_proxy_env_unset_hint());
         return;
     }
     let mut probed_status: HashMap<(String, u16), Option<ProxyStatusSnapshot>> = HashMap::new();
@@ -916,6 +924,16 @@ mod tests {
             .expect("IPv6 loopback must parse");
         assert_eq!(v6.host, "::1");
         assert_eq!(v6.port, 31415);
+
+        // Unset remediation hint recommends `eval "$(tt proxy env)"`.
+        let hint = format_proxy_env_unset_hint();
+        assert!(
+            hint.contains(r#"eval "$(tt proxy env)""#),
+            "unset hint must mention tt proxy env: {hint}"
+        );
+        assert!(hint.contains("ANTHROPIC_BASE_URL"));
+        assert!(hint.contains("OPENAI_BASE_URL"));
+        assert!(hint.contains("GOOGLE_GEMINI_BASE_URL"));
     }
 
     #[test]

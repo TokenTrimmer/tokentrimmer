@@ -18,6 +18,7 @@ use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use clap::ValueEnum;
 use serde::Serialize;
 
+use crate::proxy::prefix_diff::explain_miss_cause;
 use crate::proxy::session::StoredLogLine;
 use crate::proxy::stream_observe::lookup_model_pricing;
 use crate::proxy::tui::format_compact_tokens;
@@ -106,6 +107,9 @@ pub struct CacheMissCauseSummary {
     pub count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_divergent_section: Option<String>,
+    pub title: String,
+    pub explanation: String,
+    pub fix_action: String,
 }
 
 /// Aggregated local `tt proxy` spend and prompt-cache report.
@@ -444,10 +448,14 @@ pub fn build_report(
                     cnt_a.cmp(cnt_b).then_with(|| sec_b.cmp(sec_a))
                 })
                 .map(|(sec, _)| sec);
+            let guidance = explain_miss_cause(&cause);
             CacheMissCauseSummary {
                 cause,
                 count: acc.count,
                 top_divergent_section,
+                title: guidance.title.to_owned(),
+                explanation: guidance.plain_english.to_owned(),
+                fix_action: guidance.fix_action.to_owned(),
             }
         })
         .collect();
@@ -487,6 +495,108 @@ fn format_hit_ratio(ratio: Option<f64>) -> String {
     match ratio {
         Some(r) => format!("{:.1}%", r * 100.0),
         None => "n/a".to_string(),
+    }
+}
+
+fn plural(count: u64, singular: &'static str, plural_word: &'static str) -> &'static str {
+    if count == 1 {
+        singular
+    } else {
+        plural_word
+    }
+}
+
+fn resolve_cause_copy(c: &CacheMissCauseSummary) -> (&str, &str, &str) {
+    let guidance = explain_miss_cause(&c.cause);
+    let title = if c.title.is_empty() {
+        guidance.title
+    } else {
+        c.title.as_str()
+    };
+    let explanation = if c.explanation.is_empty() {
+        guidance.plain_english
+    } else {
+        c.explanation.as_str()
+    };
+    let fix_action = if c.fix_action.is_empty() {
+        guidance.fix_action
+    } else {
+        c.fix_action.as_str()
+    };
+    (title, explanation, fix_action)
+}
+
+fn escape_markdown_cell(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Build a concise 1-2 sentence plain-English executive summary for Markdown
+/// and HTML report headers. Returns `None` when no requests were recorded.
+fn build_executive_summary(report: &ProxyReport) -> Option<String> {
+    if report.total_requests == 0 {
+        return None;
+    }
+
+    let req_word = plural(report.total_requests, "request", "requests");
+    if report.thrash_requests > 0 || !report.cache_miss_causes.is_empty() {
+        let hit_part = match report.cache_hit_ratio {
+            Some(r) => format!(
+                "Prompt-cache hit rate was {:.1}% across {} {req_word}",
+                r * 100.0,
+                report.total_requests
+            ),
+            None => format!(
+                "Observed {} {req_word} with no provider prompt-cache hits yet",
+                report.total_requests
+            ),
+        };
+        if let Some(top) = report.cache_miss_causes.first() {
+            let (title, _, _) = resolve_cause_copy(top);
+            if report.thrash_requests > 0 {
+                let thrash_word = plural(report.thrash_requests, "request", "requests");
+                return Some(format!(
+                    "{hit_part}, with {} thrash {thrash_word}. Top waste cause: {title} ({}, {}x).",
+                    report.thrash_requests, top.cause, top.count
+                ));
+            }
+            let logged_misses: u64 = report.cache_miss_causes.iter().map(|c| c.count).sum();
+            let miss_word = plural(logged_misses, "event", "events");
+            return Some(format!(
+                "{hit_part}, with {logged_misses} logged cache-miss {miss_word}. Top waste cause: {title} ({}, {}x).",
+                top.cause, top.count
+            ));
+        }
+        let thrash_word = plural(report.thrash_requests, "request", "requests");
+        return Some(format!(
+            "{hit_part}, with {} thrash {thrash_word} and no cause labels logged yet. Re-run with `tt proxy --show-prefix-diff` to pinpoint the prefix change.",
+            report.thrash_requests
+        ));
+    }
+
+    match report.cache_hit_ratio {
+        Some(r) if r >= 0.5 => Some(format!(
+            "Prompt caching is healthy at {:.1}% hit rate across {} {req_word} with zero thrash events, saving an estimated ${:.4} in provider-native cache discounts.",
+            r * 100.0,
+            report.total_requests,
+            report.estimated_provider_cache_saved_usd
+        )),
+        Some(r) => Some(format!(
+            "Prompt-cache hit rate is {:.1}% across {} {req_word} with zero thrash events. Run `tt-inspect .` to check if more of your static prefix can be cached.",
+            r * 100.0,
+            report.total_requests
+        )),
+        None => Some(format!(
+            "Captured {} {req_word} totaling ${:.4} with no provider prompt-cache activity or thrash events recorded yet.",
+            report.total_requests, report.total_cost_usd
+        )),
     }
 }
 
@@ -603,12 +713,15 @@ pub fn render_table(report: &ProxyReport) -> String {
         ));
         out.push_str(&format!("  {}\n", "-".repeat(62)));
         for c in &report.cache_miss_causes {
+            let (_, explanation, fix_action) = resolve_cause_copy(c);
             out.push_str(&format!(
                 "  {:<28} {:>8} {:<24}\n",
                 c.cause,
                 c.count,
                 c.top_divergent_section.as_deref().unwrap_or("(unknown)"),
             ));
+            out.push_str(&format!("    What happened: {explanation}\n"));
+            out.push_str(&format!("    Fix: {fix_action}\n"));
         }
     }
 
@@ -642,6 +755,10 @@ pub fn render_markdown(report: &ProxyReport) -> String {
     if report.total_requests == 0 {
         out.push_str("_No local `tt proxy` requests recorded in this window._\n");
         return out;
+    }
+
+    if let Some(summary) = build_executive_summary(report) {
+        out.push_str(&format!("> {summary}\n\n"));
     }
 
     out.push_str(&format!("- **Requests:** {}\n", report.total_requests));
@@ -710,14 +827,19 @@ pub fn render_markdown(report: &ProxyReport) -> String {
 
     if !report.cache_miss_causes.is_empty() {
         out.push_str("\n#### Cache Miss Causes\n\n");
-        out.push_str("| Cause | Count | Top Divergent Section |\n");
-        out.push_str("| :--- | ---: | :--- |\n");
+        out.push_str("| Cause | Count | Top Divergent Section | What Happened | Fix |\n");
+        out.push_str("| :--- | ---: | :--- | :--- | :--- |\n");
         for c in &report.cache_miss_causes {
+            let (title, explanation, fix_action) = resolve_cause_copy(c);
+            let what_happened = escape_markdown_cell(&format!("**{title}**: {explanation}"));
+            let fix_cell = escape_markdown_cell(fix_action);
             out.push_str(&format!(
-                "| `{}` | {} | `{}` |\n",
+                "| `{}` | {} | `{}` | {} | {} |\n",
                 c.cause,
                 c.count,
                 c.top_divergent_section.as_deref().unwrap_or("(unknown)"),
+                what_happened,
+                fix_cell,
             ));
         }
     }
@@ -745,25 +867,6 @@ fn escape_html(input: &str) -> String {
         }
     }
     out
-}
-
-fn remediation_hint_for_cause(cause: &str, top_section: Option<&str>) -> String {
-    let lower = cause.to_ascii_lowercase();
-    if lower.contains("volatile") || lower.contains("timestamp") || lower.contains("uuid") {
-        "Move volatile timestamps, UUIDs, or request IDs out of the static prefix. Run `tt-inspect . --fix` or capture live diffs with `tt proxy --show-prefix-diff`.".to_string()
-    } else if lower.contains("tool") {
-        "Canonicalize tool definitions deterministically (e.g. `canonicalizeTools()` / `prepareAnthropicCache()` / `prepareOpenAICache()` / `prepareGeminiCache()`) or run `tt-inspect . --fix`.".to_string()
-    } else if lower.contains("ttl") {
-        "Order Anthropic cache breakpoints monotonically (`1h` before `5m`) and cap explicit breakpoints at 4 via `tt-inspect . --fix`.".to_string()
-    } else if lower.contains("breakpoint") || lower.contains("cache_control") {
-        "Place stable `cache_control` breakpoints on `tools[last]` and `system[last]` using `tt-inspect . --fix`.".to_string()
-    } else if let Some(sec) = top_section {
-        format!(
-            "Inspect `{sec}` prefix drift with `tt proxy --show-prefix-diff` and run `tt-inspect . --fix` to stabilize static prompt prefixes."
-        )
-    } else {
-        "Run `tt proxy --show-prefix-diff` to inspect live prefix divergence and `tt-inspect . --fix` to remediate static prompt-cache issues.".to_string()
-    }
 }
 
 fn render_daily_svg(by_day: &[DaySummary]) -> String {
@@ -1115,21 +1218,21 @@ pub fn render_html(report: &ProxyReport) -> String {
             causes_html.push_str(
                 r#"      <div class="table-wrap">
         <table>
-          <thead><tr><th>Cause</th><th class="num">Count</th><th>Top Divergent Section</th><th>Remediation Hint</th></tr></thead>
+          <thead><tr><th>Cause</th><th class="num">Count</th><th>Top Divergent Section</th><th>What Happened &amp; Fix</th></tr></thead>
           <tbody>
 "#,
             );
             for c in &report.cache_miss_causes {
+                let (title, explanation, fix_action) = resolve_cause_copy(c);
+                let esc_title = escape_html(title);
                 let esc_cause = escape_html(&c.cause);
                 let esc_section =
                     escape_html(c.top_divergent_section.as_deref().unwrap_or("(unknown)"));
-                let hint = escape_html(&remediation_hint_for_cause(
-                    &c.cause,
-                    c.top_divergent_section.as_deref(),
-                ));
+                let esc_explanation = escape_html(explanation);
+                let esc_fix = escape_html(fix_action);
                 let _ = writeln!(
                     causes_html,
-                    r#"            <tr><td><span class="cause-pill">{esc_cause}</span></td><td class="num">{}</td><td><code>{esc_section}</code></td><td class="hint-cell">{hint}</td></tr>"#,
+                    r#"            <tr><td><div class="cause-title">{esc_title}</div><span class="cause-pill">{esc_cause}</span></td><td class="num">{}</td><td><code>{esc_section}</code></td><td class="hint-cell"><div class="cause-explain">{esc_explanation}</div><div class="cause-fix"><strong>Fix:</strong> {esc_fix}</div></td></tr>"#,
                     c.count
                 );
             }
@@ -1166,6 +1269,24 @@ pub fn render_html(report: &ProxyReport) -> String {
 "#
         );
     }
+
+    let exec_summary_html = match build_executive_summary(report) {
+        Some(summary) => {
+            let summary_class =
+                if report.thrash_requests > 0 || !report.cache_miss_causes.is_empty() {
+                    "exec-summary summary-warn"
+                } else if report.cache_hit_ratio.is_some_and(|r| r >= 0.5) {
+                    "exec-summary summary-ok"
+                } else {
+                    "exec-summary summary-neutral"
+                };
+            let esc_summary = escape_html(&summary);
+            format!(
+                "    <div class=\"{summary_class}\"><strong>Summary:</strong> {esc_summary}</div>\n\n"
+            )
+        }
+        None => String::new(),
+    };
 
     let mut notes_html = String::new();
     if report.malformed_lines_skipped > 0 {
@@ -1310,6 +1431,11 @@ pub fn render_html(report: &ProxyReport) -> String {
     code {{ font-family: var(--mono); font-size: 12px; }}
     .num {{ text-align: right; font-family: var(--mono); font-weight: 600; white-space: nowrap; }}
     .ok-text {{ color: var(--ok); }}
+    .cause-title {{
+      font-weight: 600;
+      color: var(--fg);
+      margin-bottom: 4px;
+    }}
     .cause-pill {{
       display: inline-block;
       font-family: var(--mono);
@@ -1321,6 +1447,22 @@ pub fn render_html(report: &ProxyReport) -> String {
       background: rgba(240, 136, 62, 0.14);
     }}
     .hint-cell {{ font-size: 12px; color: var(--muted); }}
+    .cause-explain {{ color: var(--fg); margin-bottom: 6px; }}
+    .cause-fix {{ color: var(--muted); }}
+    .cause-fix strong {{ color: var(--ok); }}
+    .exec-summary {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--low);
+      border-radius: 8px;
+      padding: 12px 16px;
+      font-size: 13px;
+      color: var(--fg);
+      margin-bottom: 18px;
+    }}
+    .summary-ok {{ border-left-color: var(--ok); }}
+    .summary-warn {{ border-left-color: var(--high); }}
+    .summary-neutral {{ border-left-color: var(--low); }}
     .cmd-grid {{
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
@@ -1397,7 +1539,7 @@ pub fn render_html(report: &ProxyReport) -> String {
       <div class="status-pill {status_class}">{status_text}</div>
     </header>
 
-    <div class="kpi-grid">
+{exec_summary_html}    <div class="kpi-grid">
       <div class="kpi kpi-low">
         <div class="kpi-label">Total Spend</div>
         <div class="kpi-val">${:.4}</div>
@@ -1886,6 +2028,9 @@ mod tests {
                 cause: r#"cause<svg/onload=alert(1)>"#.to_string(),
                 count: 1,
                 top_divergent_section: Some(r#"sys&"'><script>"#.to_string()),
+                title: r#"Title<script>alert('t')</script>"#.to_string(),
+                explanation: r#"Explain <img src=x onerror="alert(2)">"#.to_string(),
+                fix_action: r#"Fix & <svg/onload=alert(3)>"#.to_string(),
             }],
             estimated_provider_cache_saved_usd: 0.01,
             provider_cache_savings_note: PROVIDER_CACHE_SAVINGS_NOTE.to_string(),
@@ -1902,6 +2047,133 @@ mod tests {
         assert!(html.contains("cause&lt;svg/onload=alert(1)&gt;"));
         assert!(html.contains("sys&amp;&quot;&#39;&gt;&lt;script&gt;"));
         assert!(html.contains("/tmp/&lt;script&gt;alert(&quot;dir&quot;)&lt;/script&gt;"));
+        assert!(html.contains("Title&lt;script&gt;alert(&#39;t&#39;)&lt;/script&gt;"));
+        assert!(html.contains("Explain &lt;img src=x onerror=&quot;alert(2)&quot;&gt;"));
+        assert!(html.contains("Fix &amp; &lt;svg/onload=alert(3)&gt;"));
+    }
+
+    #[test]
+    fn plain_english_cause_guidance_and_executive_summary_render_across_all_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+        write_day_jsonl(
+            dir.path(),
+            "2026-12-18",
+            &[
+                r#"{"timestamp":"2026-12-18T10:00:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.10,"provider_cache_read_tokens":200,"provider_cache_write_tokens":3000,"cache_miss_cause":"system_volatile_line","first_divergent_section":"system"}"#,
+                r#"{"timestamp":"2026-12-18T10:01:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.12,"provider_cache_read_tokens":0,"provider_cache_write_tokens":4000,"cache_miss_cause":"tools_reordered","first_divergent_section":"tools"}"#,
+            ],
+        );
+
+        let report = build_report(dir.path(), today, 1, MAX_LOG_FILE_BYTES);
+        let sys_guidance = explain_miss_cause("system_volatile_line");
+        let tools_guidance = explain_miss_cause("tools_reordered");
+
+        assert_eq!(report.cache_miss_causes[0].title, sys_guidance.title);
+        assert_eq!(
+            report.cache_miss_causes[0].explanation,
+            sys_guidance.plain_english
+        );
+        assert_eq!(
+            report.cache_miss_causes[0].fix_action,
+            sys_guidance.fix_action
+        );
+
+        // Table renders indented What happened + Fix lines beneath each cause.
+        let table = render_table(&report);
+        assert!(
+            table.contains(&format!(
+                "    What happened: {}",
+                sys_guidance.plain_english
+            )),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("    Fix: {}", sys_guidance.fix_action)),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!(
+                "    What happened: {}",
+                tools_guidance.plain_english
+            )),
+            "{table}"
+        );
+
+        // Markdown renders executive summary + expanded What Happened / Fix columns.
+        let md = render_markdown(&report);
+        assert!(md.contains("> Prompt-cache hit rate was"), "{md}");
+        assert!(md.contains("Top waste cause:"), "{md}");
+        assert!(
+            md.contains("| Cause | Count | Top Divergent Section | What Happened | Fix |"),
+            "{md}"
+        );
+        assert!(md.contains(sys_guidance.title), "{md}");
+        assert!(md.contains(sys_guidance.plain_english), "{md}");
+        assert!(md.contains(sys_guidance.fix_action), "{md}");
+
+        // HTML renders executive summary + human title + code pill + explanation + fix with zero JS.
+        let html = render_html(&report);
+        assert!(!html.to_ascii_lowercase().contains("<script"));
+        assert!(!html.contains("NaN"));
+        assert!(!html.contains("inf"));
+        assert!(html.contains("exec-summary summary-warn"), "{html}");
+        assert!(html.contains("Top waste cause:"), "{html}");
+        assert!(
+            html.contains(&format!(
+                r#"<div class="cause-title">{}</div>"#,
+                escape_html(sys_guidance.title)
+            )),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<span class="cause-pill">system_volatile_line</span>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(&escape_html(sys_guidance.plain_english)),
+            "{html}"
+        );
+        assert!(
+            html.contains(&escape_html(sys_guidance.fix_action)),
+            "{html}"
+        );
+
+        // JSON includes additive title, explanation, and fix_action fields.
+        let json_str = render_json(&report).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let causes = val["cache_miss_causes"].as_array().unwrap();
+        assert_eq!(causes[0]["title"], sys_guidance.title);
+        assert_eq!(causes[0]["explanation"], sys_guidance.plain_english);
+        assert_eq!(causes[0]["fix_action"], sys_guidance.fix_action);
+        assert_eq!(causes[1]["title"], tools_guidance.title);
+
+        // Clean healthy report produces healthy executive summary in Markdown and HTML.
+        let clean_dir = tempfile::tempdir().unwrap();
+        write_day_jsonl(
+            clean_dir.path(),
+            "2026-12-18",
+            &[
+                r#"{"timestamp":"2026-12-18T10:00:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.05,"provider_cache_read_tokens":9000,"provider_cache_write_tokens":500}"#,
+            ],
+        );
+        let clean_report = build_report(clean_dir.path(), today, 1, MAX_LOG_FILE_BYTES);
+        let clean_md = render_markdown(&clean_report);
+        assert!(
+            clean_md.contains("> Prompt caching is healthy at"),
+            "{clean_md}"
+        );
+        let clean_html = render_html(&clean_report);
+        assert!(
+            clean_html.contains("exec-summary summary-ok"),
+            "{clean_html}"
+        );
+        assert!(
+            clean_html.contains("Prompt caching is healthy at"),
+            "{clean_html}"
+        );
+        assert!(!clean_html.contains("inf"));
     }
 
     #[test]

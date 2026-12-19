@@ -184,6 +184,65 @@ enum Command {
             conflicts_with_all = ["cost_diff", "suggest_plan", "changed_only", "changed_files_only"]
         )]
         staged: bool,
+        /// Restrict scanning and `--fix` to these comma-separated rule IDs
+        /// (may be repeated; fails closed on unknown rule IDs).
+        #[arg(
+            long,
+            value_name = "RULE_ID[,...]",
+            value_delimiter = ',',
+            conflicts_with_all = ["cost_diff", "suggest_plan", "list_rules", "explain"]
+        )]
+        only: Vec<String>,
+        /// Exclude these comma-separated rule IDs from scanning and `--fix`
+        /// (may be repeated; fails closed on unknown rule IDs).
+        #[arg(
+            long,
+            value_name = "RULE_ID[,...]",
+            value_delimiter = ',',
+            conflicts_with_all = ["cost_diff", "suggest_plan", "list_rules", "explain"]
+        )]
+        exclude: Vec<String>,
+        /// List all shipped Tier-1 rules offline (`--format table|markdown|json`) and exit 0.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "cost_diff",
+                "suggest_plan",
+                "fix",
+                "fix_dry_run",
+                "write_baseline",
+                "baseline",
+                "changed_only",
+                "changed_files_only",
+                "staged",
+                "explain"
+            ]
+        )]
+        list_rules: bool,
+        /// With `--list-rules`, show only rules with deterministic `--fix` patches.
+        #[arg(long, requires = "list_rules")]
+        autofix_only: bool,
+        /// With `--list-rules`, filter by rule category (e.g. "Prompt Cache", "Agent Loops").
+        #[arg(long, value_name = "CATEGORY", requires = "list_rules")]
+        category: Option<String>,
+        /// Print a plain-English offline explainer card for a single Tier-1 rule ID and exit 0.
+        #[arg(
+            long,
+            value_name = "RULE_ID",
+            conflicts_with_all = [
+                "cost_diff",
+                "suggest_plan",
+                "fix",
+                "fix_dry_run",
+                "write_baseline",
+                "baseline",
+                "changed_only",
+                "changed_files_only",
+                "staged",
+                "list_rules"
+            ]
+        )]
+        explain: Option<String>,
     },
     /// Replay historical telemetry against a proposed config and project
     /// cost/savings/cache-hit-rate impact with bootstrap confidence intervals.
@@ -756,6 +815,22 @@ enum ProxyAction {
         #[arg(long, value_enum, default_value_t = tt_cli::proxy::status::StatusFormat::Statusline)]
         format: tt_cli::proxy::status::StatusFormat,
     },
+    /// Print copy/eval-ready shell exports pointing Anthropic, OpenAI, and
+    /// Gemini CLI clients at a loopback `tt proxy` instance.
+    Env {
+        /// Target shell syntax (`sh`, `bash`, `zsh`, `fish`, `powershell`, `cmd`).
+        #[arg(long, value_enum, default_value_t = tt_cli::proxy::env::EnvShell::Sh)]
+        shell: tt_cli::proxy::env::EnvShell,
+        /// Loopback port of the running `tt proxy` instance (default: 31415).
+        #[arg(long, default_value_t = tt_cli::proxy::env::DEFAULT_ENV_PORT)]
+        port: u16,
+        /// Loopback host of the running `tt proxy` instance (default: 127.0.0.1).
+        #[arg(long, default_value = tt_cli::proxy::env::DEFAULT_ENV_HOST)]
+        host: String,
+        /// Print unset commands to clear the proxy environment variables.
+        #[arg(long)]
+        unset: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1179,8 +1254,42 @@ async fn main() -> anyhow::Result<()> {
             changed_only,
             changed_files_only,
             staged,
+            only,
+            exclude,
+            list_rules,
+            autofix_only,
+            category,
+            explain,
         } => {
-            if path == "lsp"
+            if list_rules {
+                let list_fmt = tt_inspect_cli::explain::ListRulesFormat::resolve(
+                    format.as_deref(),
+                    output.as_deref(),
+                )?;
+                let rules =
+                    tt_inspect_cli::explain::filter_catalog(category.as_deref(), autofix_only)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let rendered = tt_inspect_cli::explain::format_rule_list(&rules, list_fmt);
+                match output.as_deref() {
+                    Some(p) if !p.is_empty() && p != "-" => {
+                        std::fs::write(p, &rendered).map_err(|e| {
+                            anyhow::anyhow!("failed to write rule list to {p}: {e}")
+                        })?;
+                    }
+                    _ => print!("{rendered}"),
+                }
+            } else if let Some(rule_id) = explain {
+                let card = tt_inspect_cli::explain::format_rule_explanation(&rule_id)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                match output.as_deref() {
+                    Some(p) if !p.is_empty() && p != "-" => {
+                        std::fs::write(p, &card).map_err(|e| {
+                            anyhow::anyhow!("failed to write explanation to {p}: {e}")
+                        })?;
+                    }
+                    _ => print!("{card}"),
+                }
+            } else if path == "lsp"
                 && !cost_diff
                 && !suggest_plan
                 && !fix
@@ -1190,6 +1299,8 @@ async fn main() -> anyhow::Result<()> {
                 && changed_only.is_none()
                 && changed_files_only.is_none()
                 && !staged
+                && only.is_empty()
+                && exclude.is_empty()
             {
                 tt_inspect_cli::lsp::run_stdio()?;
             } else if cost_diff {
@@ -1218,6 +1329,14 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await?;
             } else {
+                let rule_filter = if only.is_empty() && exclude.is_empty() {
+                    None
+                } else {
+                    Some(
+                        tt_inspect_rules_tier1::RuleFilter::new(only, exclude)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                    )
+                };
                 let diff_target = if staged {
                     Some(tt_inspect_cli::git_diff::DiffTarget::Staged)
                 } else if let Some(base_ref) = changed_only {
@@ -1238,6 +1357,7 @@ async fn main() -> anyhow::Result<()> {
                     diff_target.as_ref(),
                     write_baseline.as_deref(),
                     baseline.as_deref(),
+                    rule_filter.as_ref(),
                 )?;
             }
         }
@@ -1406,8 +1526,8 @@ async fn main() -> anyhow::Result<()> {
                 cost::{CostControlBackend, HttpCostBackend},
                 resources::{cost_ledger, inspect_baseline},
                 tools::{
-                    budget_cache_health, compare_model_pricing, cost_control, find_route_for,
-                    fix_prompt_cache_payload, inspect_diff, inspect_prompt_cache,
+                    budget_cache_health, compare_model_pricing, cost_control, explain_rule,
+                    find_route_for, fix_prompt_cache_payload, inspect_diff, inspect_prompt_cache,
                     lookup_semantic_cache, preview_cost,
                 },
                 Server,
@@ -1434,6 +1554,9 @@ async fn main() -> anyhow::Result<()> {
             server
                 .tools
                 .register(Box::new(compare_model_pricing::CompareModelPricingTool));
+            server
+                .tools
+                .register(Box::new(explain_rule::ExplainRuleTool));
             server
                 .tools
                 .register(Box::new(inspect_diff::InspectDiffTool));
@@ -1946,6 +2069,18 @@ async fn main() -> anyhow::Result<()> {
             ..
         } => {
             tt_cli::proxy::status::run_status(&host, port, format).await?;
+        }
+        Command::Proxy {
+            action:
+                Some(ProxyAction::Env {
+                    shell,
+                    port,
+                    host,
+                    unset,
+                }),
+            ..
+        } => {
+            tt_cli::proxy::env::run_env(shell, &host, port, unset)?;
         }
         Command::Proxy {
             port,
@@ -3463,8 +3598,13 @@ where
         return false;
     }
 
-    // `tt inspect lsp` speaks JSON-RPC 2.0 Content-Length framing on stdout.
-    if non_flag.get(1).is_some_and(|arg| arg.as_str() == "lsp") {
+    // `tt inspect lsp` speaks JSON-RPC 2.0 Content-Length framing on stdout,
+    // and `--list-rules` / `--explain` print clean human or JSON output directly.
+    if non_flag.get(1).is_some_and(|arg| arg.as_str() == "lsp")
+        || args
+            .iter()
+            .any(|a| a == "--list-rules" || a == "--explain" || a.starts_with("--explain="))
+    {
         return true;
     }
 
@@ -3566,7 +3706,7 @@ where
         .collect();
     matches!(
         non_flag.as_slice(),
-        [sub, action, ..] if sub.as_str() == "proxy" && matches!(action.as_str(), "report" | "status")
+        [sub, action, ..] if sub.as_str() == "proxy" && matches!(action.as_str(), "report" | "status" | "env")
     )
 }
 
@@ -3652,6 +3792,7 @@ fn run_inspect(
     diff_target: Option<&tt_inspect_cli::git_diff::DiffTarget>,
     write_baseline: Option<&std::path::Path>,
     baseline_path: Option<&std::path::Path>,
+    rule_filter: Option<&tt_inspect_rules_tier1::RuleFilter>,
 ) -> anyhow::Result<()> {
     use tt_inspect_cli::baseline::{
         apply_baseline, build_baseline, load_baseline, resolve_baseline_root,
@@ -3660,7 +3801,9 @@ fn run_inspect(
     use tt_inspect_cli::fix::{
         format_dry_run_output, format_fix_summary, sarif_fixes_from_report, FixMode, FixOptions,
     };
-    use tt_inspect_cli::git_diff::{fix_paths_scoped, scan_paths_scoped, GitDiffScope};
+    use tt_inspect_cli::git_diff::{
+        fix_paths_scoped_with_filter, scan_paths_scoped_with_filter, GitDiffScope,
+    };
     use tt_inspect_core::Severity;
 
     let path_bufs = vec![PathBuf::from(path)];
@@ -3671,7 +3814,7 @@ fn run_inspect(
         .transpose()?;
 
     if let Some(target_path) = write_baseline {
-        let findings = scan_paths_scoped(&path_bufs, diff_scope.as_ref());
+        let findings = scan_paths_scoped_with_filter(&path_bufs, diff_scope.as_ref(), rule_filter);
         let root = resolve_baseline_root(&path_bufs);
         let snapshot = build_baseline(&findings, &root);
         persist_baseline(target_path, &snapshot)?;
@@ -3687,7 +3830,13 @@ fn run_inspect(
     let loaded_baseline = baseline_path.map(load_baseline).transpose()?;
 
     if fix_dry_run {
-        let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::DryRun, fix_opts)?;
+        let report = fix_paths_scoped_with_filter(
+            &path_bufs,
+            diff_scope.as_ref(),
+            FixMode::DryRun,
+            fix_opts,
+            rule_filter,
+        )?;
         let out_text = if out_format == OutputFormat::Sarif {
             let sarif_fixes = sarif_fixes_from_report(&report);
             tt_inspect_core::output::format_sarif_with_fixes(&report.initial_findings, &sarif_fixes)
@@ -3711,11 +3860,17 @@ fn run_inspect(
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
     let scanned_findings = if fix {
-        let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::Apply, fix_opts)?;
+        let report = fix_paths_scoped_with_filter(
+            &path_bufs,
+            diff_scope.as_ref(),
+            FixMode::Apply,
+            fix_opts,
+            rule_filter,
+        )?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
-        scan_paths_scoped(&path_bufs, diff_scope.as_ref())
+        scan_paths_scoped_with_filter(&path_bufs, diff_scope.as_ref(), rule_filter)
     };
 
     let findings = if let Some(ref baseline) = loaded_baseline {
@@ -3772,6 +3927,10 @@ fn run_inspect(
             "{} finding(s) · {h} high · {m} medium · {l} low",
             findings.len()
         ));
+    }
+    let tips = tt_inspect_cli::explain::format_actionable_tips(&findings, fix);
+    if !tips.is_empty() {
+        eprint!("{tips}");
     }
 
     let above: Vec<_> = findings
@@ -5005,6 +5164,91 @@ mod mcp_install_cli_flag_tests {
                 assert_eq!(output_tokens, Some(800));
                 assert_eq!(turns, Some(6));
                 assert_eq!(cache_hit_rate, Some(0.85));
+            }
+            _ => panic!("expected Command::Inspect"),
+        }
+    }
+
+    #[test]
+    fn proxy_env_and_inspect_v011_flags_parse_cleanly() {
+        let env_cli = Cli::try_parse_from([
+            "tt", "proxy", "env", "--shell", "zsh", "--port", "41234", "--unset",
+        ])
+        .expect("tt proxy env flags must parse");
+        match env_cli.command {
+            Command::Proxy {
+                action:
+                    Some(ProxyAction::Env {
+                        shell,
+                        port,
+                        host,
+                        unset,
+                    }),
+                ..
+            } => {
+                assert_eq!(shell, tt_cli::proxy::env::EnvShell::Zsh);
+                assert_eq!(port, 41234);
+                assert_eq!(host, tt_cli::proxy::env::DEFAULT_ENV_HOST);
+                assert!(unset);
+            }
+            _ => panic!("expected Command::Proxy Env"),
+        }
+        assert!(proxy_report_emits_to_stdout(["tt", "proxy", "env"]));
+        assert!(inspect_emits_machine_output_to_stdout([
+            "tt",
+            "inspect",
+            "--list-rules"
+        ]));
+        assert!(inspect_emits_machine_output_to_stdout([
+            "tt",
+            "inspect",
+            "--explain",
+            "model-deprecated"
+        ]));
+
+        let filter_cli = Cli::try_parse_from([
+            "tt",
+            "inspect",
+            ".",
+            "--only",
+            "model-deprecated,cache-non-deterministic-tools",
+            "--exclude",
+            "output-no-max-tokens",
+        ])
+        .expect("tt inspect --only / --exclude flags must parse");
+        match filter_cli.command {
+            Command::Inspect { only, exclude, .. } => {
+                assert_eq!(
+                    only,
+                    vec![
+                        "model-deprecated".to_string(),
+                        "cache-non-deterministic-tools".to_string()
+                    ]
+                );
+                assert_eq!(exclude, vec!["output-no-max-tokens".to_string()]);
+            }
+            _ => panic!("expected Command::Inspect"),
+        }
+
+        let list_cli = Cli::try_parse_from([
+            "tt",
+            "inspect",
+            "--list-rules",
+            "--autofix-only",
+            "--category",
+            "Prompt Cache",
+        ])
+        .expect("tt inspect --list-rules flags must parse");
+        match list_cli.command {
+            Command::Inspect {
+                list_rules,
+                autofix_only,
+                category,
+                ..
+            } => {
+                assert!(list_rules);
+                assert!(autofix_only);
+                assert_eq!(category.as_deref(), Some("Prompt Cache"));
             }
             _ => panic!("expected Command::Inspect"),
         }

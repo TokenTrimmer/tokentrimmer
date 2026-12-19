@@ -226,6 +226,9 @@ pub struct Rollup {
     /// Bounded tally (at most 32 distinct sanitized keys) of value-free
     /// prompt-cache miss/thrash root causes seen in this session.
     pub cache_miss_cause_counts: BTreeMap<String, u32>,
+    /// Most recent sanitized prompt-cache miss/thrash cause code recorded in
+    /// this session (matches `last_prefix_diff_summary`).
+    pub last_cache_miss_cause: Option<String>,
     pub last_provider_cache_status: Option<String>,
     pub last_model: Option<String>,
     pub budget_rejections: u32,
@@ -255,6 +258,7 @@ impl Default for Rollup {
             provider_cache_saved_usd: 0.0,
             thrash_write_surcharge_usd: 0.0,
             cache_miss_cause_counts: BTreeMap::new(),
+            last_cache_miss_cause: None,
             last_provider_cache_status: None,
             last_model: None,
             budget_rejections: 0,
@@ -534,6 +538,7 @@ impl SessionLog {
             .as_deref()
             .and_then(sanitize_miss_cause_key)
         {
+            r.last_cache_miss_cause = Some(cause.clone());
             if let Some(count) = r.cache_miss_cause_counts.get_mut(&cause) {
                 *count = count.saturating_add(1);
             } else if r.cache_miss_cause_counts.len() < MAX_CACHE_MISS_CAUSE_KEYS {

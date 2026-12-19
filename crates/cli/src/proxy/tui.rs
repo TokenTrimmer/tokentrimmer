@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use crate::proxy::config::{Config, Mode};
+use crate::proxy::prefix_diff::explain_miss_cause;
 use crate::proxy::session::Rollup;
 
 const ANSI_RESET: &str = "\x1b[0m";
@@ -234,6 +235,15 @@ pub fn format_prefix_diff_block(r: &Rollup, hud: HudConfig) -> Option<String> {
                 lines.push(format!("    {painted}"));
             }
         }
+        let cause = r
+            .last_cache_miss_cause
+            .as_deref()
+            .or_else(|| r.top_miss_cause().map(|(c, _)| c));
+        if let Some(cause) = cause {
+            let guidance = explain_miss_cause(cause);
+            let fix_label = paint(use_color, ANSI_CYAN, "fix:");
+            lines.push(format!("  ↳ {fix_label} {}", guidance.fix_action));
+        }
     }
     Some(lines.join("\n"))
 }
@@ -304,6 +314,7 @@ pub fn format_startup_banner(
          ANTHROPIC_BASE_URL=http://{listen_addr}\n  \
          OPENAI_BASE_URL=http://{listen_addr}/v1\n  \
          GOOGLE_GEMINI_BASE_URL=http://{listen_addr}\n  \
+         tip: eval \"$(tt proxy env)\" to point Claude Code, Codex, and Gemini CLI at this proxy\n  \
          session log: {}\n",
         cfg.mode,
         log_path.display()
@@ -721,7 +732,21 @@ mod tests {
         assert!(banner.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:31415"));
         assert!(banner.contains("OPENAI_BASE_URL=http://127.0.0.1:31415/v1"));
         assert!(banner.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:31415"));
+        assert!(banner.contains(
+            r#"  tip: eval "$(tt proxy env)" to point Claude Code, Codex, and Gemini CLI at this proxy"#
+        ));
         assert!(!banner.contains("\x1b["));
+
+        let color_banner = format_startup_banner(
+            "127.0.0.1:31415".parse().unwrap(),
+            &cfg,
+            &PathBuf::from("/tmp/session.jsonl"),
+            hud(true, true, Some(5.0), true),
+        );
+        assert!(color_banner.contains(ANSI_BOLD_CYAN));
+        assert!(color_banner.contains(
+            r#"  tip: eval "$(tt proxy env)" to point Claude Code, Codex, and Gemini CLI at this proxy"#
+        ));
 
         let r = Rollup {
             requests: 8,
@@ -867,6 +892,94 @@ mod tests {
         assert!(
             waste_summary.contains("$0.0912"),
             "summary =\n{waste_summary}"
+        );
+    }
+
+    #[test]
+    fn prefix_diff_block_appends_fix_action_when_enabled_with_ansi_and_plain_modes() {
+        use std::collections::BTreeMap;
+
+        let guidance = explain_miss_cause("system_volatile_line");
+        let r = Rollup {
+            requests: 2,
+            total_cost_usd: 0.20,
+            provider_cache_read_tokens: 100,
+            provider_cache_write_tokens: 3_500,
+            provider_cache_thrash_events: 1,
+            last_provider_cache_status: Some("thrash".into()),
+            last_cache_miss_cause: Some("system_volatile_line".into()),
+            last_prefix_diff_summary: Some(
+                "system diverged at byte 42 (volatile line changed)".into(),
+            ),
+            last_prefix_diff_snippet: Some(
+                "- Current time: 2026-12-18T10:00:00Z\n+ Current time: 2026-12-18T10:01:00Z".into(),
+            ),
+            ..Default::default()
+        };
+
+        // 1. Default (show_prefix_diff = false): preserves non-prefix-diff HUD output without fix line.
+        let mut plain_cfg = hud(false, false, None, false);
+        let default_block = format_prefix_diff_block(&r, plain_cfg).unwrap();
+        assert!(
+            !default_block.contains("fix:"),
+            "fix line must stay hidden without --show-prefix-diff: {default_block}"
+        );
+        assert!(!default_block.contains("\x1b["));
+
+        // 2. Plain non-TTY with --show-prefix-diff: exact plain fix line and ZERO ANSI.
+        plain_cfg.show_prefix_diff = true;
+        let plain_block = format_prefix_diff_block(&r, plain_cfg).unwrap();
+        assert!(
+            plain_block.contains(&format!("  ↳ fix: {}", guidance.fix_action)),
+            "plain_block = {plain_block}"
+        );
+        assert!(
+            !plain_block.contains("\x1b["),
+            "non-TTY must emit zero ANSI: {plain_block:?}"
+        );
+
+        // 3. TTY with --no-color (color = false): ZERO ANSI even when is_tty = true.
+        let mut no_color_tty = hud(true, false, None, false);
+        no_color_tty.show_prefix_diff = true;
+        let no_color_block = format_prefix_diff_block(&r, no_color_tty).unwrap();
+        assert!(
+            no_color_block.contains(&format!("  ↳ fix: {}", guidance.fix_action)),
+            "no_color_block = {no_color_block}"
+        );
+        assert!(
+            !no_color_block.contains("\x1b["),
+            "--no-color TTY must emit zero ANSI: {no_color_block:?}"
+        );
+
+        // 4. TTY with color enabled: ANSI-colored fix label with clean reset.
+        let mut color_tty = hud(true, true, None, false);
+        color_tty.show_prefix_diff = true;
+        let color_block = format_prefix_diff_block(&r, color_tty).unwrap();
+        assert!(
+            color_block.contains(&format!(
+                "  ↳ {ANSI_CYAN}fix:{ANSI_RESET} {}",
+                guidance.fix_action
+            )),
+            "color_block = {color_block:?}"
+        );
+
+        // 5. Fallback to top_miss_cause when only cache_miss_cause_counts is populated.
+        let mut counts = BTreeMap::new();
+        counts.insert("tools_reordered".to_owned(), 2);
+        let fallback_rollup = Rollup {
+            cache_miss_cause_counts: counts,
+            last_prefix_diff_summary: Some(
+                "tools diverged at byte 12 (tool definitions reordered)".into(),
+            ),
+            ..Default::default()
+        };
+        let fallback_block = format_prefix_diff_block(&fallback_rollup, plain_cfg).unwrap();
+        assert!(
+            fallback_block.contains(&format!(
+                "  ↳ fix: {}",
+                explain_miss_cause("tools_reordered").fix_action
+            )),
+            "fallback_block = {fallback_block}"
         );
     }
 }
