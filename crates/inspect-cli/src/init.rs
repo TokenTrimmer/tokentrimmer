@@ -1096,7 +1096,10 @@ mod tests {
 
         let budgets_path = dir.path().join(".tokentrimmer/budgets.toml");
         let budgets_text = fs::read_to_string(&budgets_path).unwrap();
-        assert!(budgets_text.contains("Detected SDK: Gemini"), "{budgets_text}");
+        assert!(
+            budgets_text.contains("Detected SDK: Gemini"),
+            "{budgets_text}"
+        );
         assert!(
             budgets_text.contains("Detected SDK: Vercel AI SDK"),
             "{budgets_text}"

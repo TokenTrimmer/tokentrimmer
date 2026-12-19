@@ -329,9 +329,12 @@ mod tests {
             .uri("/__tt/status")
             .body(Body::empty())
             .unwrap();
-        remote_peer_req.extensions_mut().insert(ConnectInfo(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 54321),
-        ));
+        remote_peer_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                54321,
+            )));
         let resp2 = get_status(State(loopback_bind.clone()), remote_peer_req).await;
         assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
         assert_eq!(
@@ -352,9 +355,12 @@ mod tests {
             .uri("/__tt/status")
             .body(Body::empty())
             .unwrap();
-        v6_peer_req.extensions_mut().insert(ConnectInfo(
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 54321),
-        ));
+        v6_peer_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                54321,
+            )));
         let resp3 = get_status(State(loopback_bind.clone()), v6_peer_req).await;
         assert_eq!(resp3.status(), StatusCode::OK);
 

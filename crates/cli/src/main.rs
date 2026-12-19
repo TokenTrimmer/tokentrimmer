@@ -3906,7 +3906,8 @@ fn run_cost_diff(
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
         .unwrap_or_else(|| PathBuf::from(path));
-    let profile = tt_cli::cost_diff::CostProfile::load_from_repo(&repo_root).with_overrides(overrides);
+    let profile =
+        tt_cli::cost_diff::CostProfile::load_from_repo(&repo_root).with_overrides(overrides);
 
     let report = tt_cli::cost_diff::analyze_with_profile(&diff_text, &profile);
 
@@ -4919,7 +4920,11 @@ mod mcp_install_cli_flag_tests {
             "tt", "proxy", "report", "--format", "json"
         ]));
         assert!(proxy_report_emits_to_stdout([
-            "tt", "proxy", "status", "--format", "statusline"
+            "tt",
+            "proxy",
+            "status",
+            "--format",
+            "statusline"
         ]));
         assert!(proxy_report_emits_to_stdout(["tt", "proxy", "status"]));
         assert!(!proxy_report_emits_to_stdout([
@@ -4935,7 +4940,15 @@ mod mcp_install_cli_flag_tests {
     #[test]
     fn proxy_status_and_inspect_v010_flags_parse_cleanly() {
         let status_cli = Cli::try_parse_from([
-            "tt", "proxy", "status", "--port", "41234", "--host", "localhost", "--format", "json",
+            "tt",
+            "proxy",
+            "status",
+            "--port",
+            "41234",
+            "--host",
+            "localhost",
+            "--format",
+            "json",
         ])
         .expect("tt proxy status flags must parse");
         match status_cli.command {

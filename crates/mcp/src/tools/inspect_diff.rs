@@ -1012,7 +1012,10 @@ def ask(msg: str):
 
     #[test]
     fn compute_changed_line_ranges_handles_hunks_deletions_and_huge_fallback() {
-        assert_eq!(compute_changed_line_ranges("a\nb\nc\n", "a\nb\nc\n"), vec![]);
+        assert_eq!(
+            compute_changed_line_ranges("a\nb\nc\n", "a\nb\nc\n"),
+            vec![]
+        );
         assert_eq!(
             compute_changed_line_ranges("a\nOLD1\nmid\nOLD2\nz\n", "a\nNEW1\nmid\nNEW2\nz\n"),
             vec![(2, 2), (4, 4)]

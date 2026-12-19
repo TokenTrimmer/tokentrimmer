@@ -1080,10 +1080,17 @@ def agent_loop():
     )
     .unwrap();
     let finding_hover = read_message(&mut reader).unwrap().unwrap();
-    let finding_md = finding_hover["result"]["contents"]["value"].as_str().unwrap();
-    assert!(finding_md.contains("agent-runaway-loop-tripwire"), "{finding_md}");
+    let finding_md = finding_hover["result"]["contents"]["value"]
+        .as_str()
+        .unwrap();
     assert!(
-        finding_md.contains("[Rule docs ↗](https://tokentrimmer.com/inspect/agent-runaway-loop-tripwire)"),
+        finding_md.contains("agent-runaway-loop-tripwire"),
+        "{finding_md}"
+    );
+    assert!(
+        finding_md.contains(
+            "[Rule docs ↗](https://tokentrimmer.com/inspect/agent-runaway-loop-tripwire)"
+        ),
         "{finding_md}"
     );
     assert!(finding_md.contains("Auto-fix:"), "{finding_md}");
@@ -1118,7 +1125,9 @@ def agent_loop():
     assert_eq!(suppress_action["kind"], "quickfix");
     assert_eq!(suppress_action["isPreferred"], false);
 
-    let suppress_edits = suppress_action["edit"]["changes"][&py_uri].as_array().unwrap();
+    let suppress_edits = suppress_action["edit"]["changes"][&py_uri]
+        .as_array()
+        .unwrap();
     let suppressed_py = apply_lsp_edits(py_src, suppress_edits);
     assert!(
         suppressed_py.contains("    # tt-inspect-ignore: agent-runaway-loop-tripwire\n    while True:  # existing comment"),
@@ -1198,7 +1207,12 @@ def agent_loop():
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["isPreferred"] == false && a["title"].as_str().is_some_and(|t| t.contains("model-deprecated")))
+        .find(|a| {
+            a["isPreferred"] == false
+                && a["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("model-deprecated"))
+        })
         .expect("expected TS suppress action");
     let ts_suppressed = apply_lsp_edits(
         ts_src,
@@ -1401,7 +1415,10 @@ resp2 = client.chat.completions.create(
     let cd_md_str = String::from_utf8_lossy(&cd_md.stdout);
     assert!(cd_md_str.contains("Projected cost increase"), "{cd_md_str}");
     assert!(cd_md_str.contains("$/session (cached)"), "{cd_md_str}");
-    assert!(cd_md_str.contains("10 turns · 80% cached input"), "{cd_md_str}");
+    assert!(
+        cd_md_str.contains("10 turns · 80% cached input"),
+        "{cd_md_str}"
+    );
 
     let cd_json = Command::new(tt_inspect_bin())
         .current_dir(repo.path())

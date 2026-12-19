@@ -1157,10 +1157,15 @@ resp = client.chat.completions.create(
         );
 
         // --baseline path.
-        let base_raw: Vec<String> = ["tt-inspect", ".", "--baseline", ".tokentrimmer/baseline.json"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let base_raw: Vec<String> = [
+            "tt-inspect",
+            ".",
+            "--baseline",
+            ".tokentrimmer/baseline.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let parsed_base = Args::try_parse_from(normalize_inspect_argv(base_raw)).unwrap();
         assert_eq!(
             parsed_base.baseline,
@@ -1168,10 +1173,16 @@ resp = client.chat.completions.create(
         );
 
         // --write-baseline conflicts with --baseline and --cost-diff.
-        let wb_conflict: Vec<String> = ["tt-inspect", ".", "--write-baseline", "--baseline", "a.json"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let wb_conflict: Vec<String> = [
+            "tt-inspect",
+            ".",
+            "--write-baseline",
+            "--baseline",
+            "a.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         assert!(Args::try_parse_from(normalize_inspect_argv(wb_conflict)).is_err());
 
         // Multi-turn cache-aware cost-diff flags.

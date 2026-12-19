@@ -412,10 +412,9 @@ fn resolve_model_in_catalog(
     if let Some((prefix, rest)) = trimmed.split_once('/').or_else(|| trimmed.split_once(':')) {
         let norm_prov = canonical_provider_alias(&prefix.trim().to_ascii_lowercase()).to_string();
         let rest_trimmed = rest.trim();
-        if let Some(hit) = pairs
-            .iter()
-            .find(|(p, m)| p.eq_ignore_ascii_case(&norm_prov) && m.eq_ignore_ascii_case(rest_trimmed))
-        {
+        if let Some(hit) = pairs.iter().find(|(p, m)| {
+            p.eq_ignore_ascii_case(&norm_prov) && m.eq_ignore_ascii_case(rest_trimmed)
+        }) {
             return Some(hit.clone());
         }
     }
@@ -426,9 +425,7 @@ fn resolve_model_in_catalog(
         .iter()
         .filter(|(_, m)| {
             let m_lower = m.to_ascii_lowercase();
-            lower
-                .strip_prefix(&m_lower)
-                .is_some_and(is_date_suffix)
+            lower.strip_prefix(&m_lower).is_some_and(is_date_suffix)
         })
         .collect();
     if !dated.is_empty() {
@@ -657,7 +654,8 @@ impl Tool for CompareModelPricingTool {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: "compare_model_pricing",
-            description: "Compare LLM pricing, context limits, capabilities, prompt-cache break-even \
+            description:
+                "Compare LLM pricing, context limits, capabilities, prompt-cache break-even \
                 turns (5m and 1h TTLs), modeled multi-turn session USD costs (uncached vs cached), \
                 and cheaper capability-matched catalog siblings across providers. 100% offline — \
                 reads TokenTrimmer's embedded pricing.toml and models.toml snapshots with zero \
@@ -742,9 +740,7 @@ impl Tool for CompareModelPricingTool {
             Some(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
-                    return Err(McpError::InvalidParams(
-                        "provider must not be blank".into(),
-                    ));
+                    return Err(McpError::InvalidParams("provider must not be blank".into()));
                 }
                 Some(canonical_provider_alias(&trimmed.to_ascii_lowercase()).to_string())
             }
@@ -1049,7 +1045,10 @@ mod tests {
         assert!(sib_costs
             .iter()
             .all(|&c| c < sonnet["estimated_cached_session_usd"].as_f64().unwrap()));
-        assert_eq!(sonnet["cheaper_siblings_note"], json!(CHEAPER_SIBLINGS_NOTE));
+        assert_eq!(
+            sonnet["cheaper_siblings_note"],
+            json!(CHEAPER_SIBLINGS_NOTE)
+        );
 
         // Verify OpenAI gpt-5.4 exposes flex + batch rates and no Anthropic 1h surcharge.
         let gpt54 = comparisons
@@ -1134,7 +1133,10 @@ mod tests {
             "honest metering must never clamp negative cache savings: {savings_pct}"
         );
         // Exact expected: (0.045 - 0.051) / 0.045 * 100 = -13.333333...%
-        assert!((savings_pct - (-40.0 / 3.0)).abs() < 1e-6, "got {savings_pct}");
+        assert!(
+            (savings_pct - (-40.0 / 3.0)).abs() < 1e-6,
+            "got {savings_pct}"
+        );
     }
 
     #[tokio::test]
@@ -1181,7 +1183,10 @@ mod tests {
                 .await
                 .unwrap();
             let list = res["comparisons"].as_array().unwrap();
-            assert!(!list.is_empty(), "expected active models for family '{family}'");
+            assert!(
+                !list.is_empty(),
+                "expected active models for family '{family}'"
+            );
             assert!(list.iter().all(|c| c["deprecated"] == json!(false)));
         }
     }

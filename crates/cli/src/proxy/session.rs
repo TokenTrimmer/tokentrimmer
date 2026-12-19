@@ -999,14 +999,7 @@ mod tests {
             log.append(&line).unwrap();
         }
         // Increment two existing keys so they tie at 3; lexicographically smaller key wins.
-        for cause in [
-            "cause_05",
-            "cause_05",
-            "cause_02",
-            "cause_02",
-            "   ",
-            "!!!",
-        ] {
+        for cause in ["cause_05", "cause_05", "cause_02", "cause_02", "   ", "!!!"] {
             let mut line = log_line(RequestDeltaEstimate::Unmeasured);
             line.cache_miss_cause = Some(cause.to_owned());
             line.cache_write_surcharge_usd = Some(-1.0); // invalid negative ignored
@@ -1095,10 +1088,7 @@ mod tests {
         assert!((snap.thrash_write_surcharge_usd - 0.09).abs() < 1e-12);
         assert_eq!(snap.last_provider_cache_status.as_deref(), Some("thrash"));
         assert_eq!(snap.last_model.as_deref(), Some("claude-sonnet-4-6"));
-        assert_eq!(
-            snap.top_miss_cause.as_deref(),
-            Some("system_volatile_line")
-        );
+        assert_eq!(snap.top_miss_cause.as_deref(), Some("system_volatile_line"));
         assert_eq!(
             snap.last_prefix_diff_summary.as_deref(),
             Some("system_volatile_line · block[0] @ byte 142")

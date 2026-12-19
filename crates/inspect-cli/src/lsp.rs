@@ -418,7 +418,10 @@ fn format_finding_hover(finding: &Finding) -> String {
 fn format_model_pricing_hover(model: &str, hit: &LookupHit) -> String {
     let mut lines = Vec::new();
     let header = if hit.deprecated {
-        format!("**Model:** `{model}` (`{}`) · ⚠️ **Deprecated**", hit.provider)
+        format!(
+            "**Model:** `{model}` (`{}`) · ⚠️ **Deprecated**",
+            hit.provider
+        )
     } else {
         format!("**Model:** `{model}` (`{}`)", hit.provider)
     };
@@ -430,7 +433,10 @@ fn format_model_pricing_hover(model: &str, hit: &LookupHit) -> String {
         );
     }
 
-    lines.push(format!("- **Input:** {}/1M", format_rate_per_m(hit.input_per_m)));
+    lines.push(format!(
+        "- **Input:** {}/1M",
+        format_rate_per_m(hit.input_per_m)
+    ));
 
     if let Some(cached) = hit.cached_input_per_m {
         if hit.input_per_m > 0.0 && cached < hit.input_per_m {
@@ -504,7 +510,11 @@ fn format_model_pricing_hover(model: &str, hit: &LookupHit) -> String {
 /// `\r` or `\n`.
 fn line_byte_bounds(source: &str, line_1based: u32) -> Option<(usize, usize, &'static str)> {
     let target_idx = line_1based.saturating_sub(1) as usize;
-    let default_eol = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let default_eol = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let bytes = source.as_bytes();
     let mut cur_idx = 0usize;
     let mut line_start = 0usize;
@@ -565,11 +575,7 @@ fn line_has_trailing_comment_or_multiline_risk(line: &str, language: Language) -
         if b == b'`' {
             return true;
         }
-        if (b == b'"' || b == b'\'')
-            && i + 2 < len
-            && bytes[i + 1] == b
-            && bytes[i + 2] == b
-        {
+        if (b == b'"' || b == b'\'') && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b {
             return true;
         }
         if b == b'"' || b == b'\'' {
@@ -757,9 +763,7 @@ impl LspServer {
             }
             "textDocument/hover" => {
                 if let Some(req_id) = id {
-                    let hover = params
-                        .map(|p| self.compute_hover(p))
-                        .unwrap_or(Value::Null);
+                    let hover = params.map(|p| self.compute_hover(p)).unwrap_or(Value::Null);
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": req_id,

@@ -230,8 +230,7 @@ pub fn find_catalog_models_in_line(line: &str) -> Vec<(String, LookupHit)> {
 
     // 2. Scan unquoted / prose model-like identifier tokens `[A-Za-z0-9._/\-]+`
     //    containing at least one digit, `-`, or `/`.
-    let is_model_char =
-        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-');
+    let is_model_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-');
     let mut k = 0;
     while k < len {
         if is_model_char(bytes[k]) {

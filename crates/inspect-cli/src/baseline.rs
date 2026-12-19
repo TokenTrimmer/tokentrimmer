@@ -399,11 +399,7 @@ mod tests {
     fn apply_baseline_handles_line_shifts_duplicates_new_findings_and_resolutions() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("app.py");
-        std::fs::write(
-            &app,
-            "model='gpt-4-0613'\nmodel='gpt-4-0613'\nn=4\n",
-        )
-        .unwrap();
+        std::fs::write(&app, "model='gpt-4-0613'\nmodel='gpt-4-0613'\nn=4\n").unwrap();
 
         let initial = vec![
             mk_finding(&app, 1, "model-deprecated"),
@@ -432,7 +428,11 @@ mod tests {
         let res = apply_baseline(current, &baseline, dir.path());
         assert_eq!(res.suppressed_count, 2, "2 duplicate lines suppressed");
         assert_eq!(res.resolved_count, 1, "fixed n=4 counts as 1 resolved");
-        assert_eq!(res.remaining.len(), 2, "3rd duplicate + distinct line remain");
+        assert_eq!(
+            res.remaining.len(),
+            2,
+            "3rd duplicate + distinct line remain"
+        );
         assert_eq!(res.remaining[0].line, 5);
         assert_eq!(res.remaining[1].line, 6);
     }
