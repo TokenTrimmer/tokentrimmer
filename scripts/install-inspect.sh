@@ -1,29 +1,38 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
 # Install the prebuilt standalone `tt-inspect` binary with fail-closed SHA-256
 # verification against the release's SHA256SUMS.txt.
 #
 # Environment overrides:
-#   TT_INSPECT_VERSION  Release tag to install (default: inspect-v0.7.0)
+#   TT_INSPECT_VERSION  Release tag to install (default: inspect-v0.11.0)
 #   TT_INSTALL_DIR      Destination directory (default: $HOME/.local/bin)
-set -euo pipefail
+set -eu
 
-TT_INSPECT_VERSION="${TT_INSPECT_VERSION:-inspect-v0.7.0}"
+TT_INSPECT_VERSION="${TT_INSPECT_VERSION:-inspect-v0.11.0}"
 TT_INSTALL_DIR="${TT_INSTALL_DIR:-${HOME}/.local/bin}"
 REPO="tokentrimmer/tokentrimmer"
 
+is_sha256_hex() {
+  case "$1" in
+    ''|*[!0123456789abcdef]*)
+      return 1
+      ;;
+  esac
+  [ "${#1}" -eq 64 ]
+}
+
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
+    sha256_out="$(sha256sum "$1")"
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
+    sha256_out="$(shasum -a 256 "$1")"
   else
     echo "error: neither sha256sum nor shasum is available for SHA-256 verification" >&2
     exit 1
   fi
+  printf '%s\n' "$sha256_out" | awk '{print tolower($1)}'
 }
 
 detect_archive() {
-  local os arch
   os="$(uname -s)"
   arch="$(uname -m)"
   case "${os}-${arch}" in
@@ -85,12 +94,12 @@ expected_sha="$(awk -v target="$archive" '
   }
 ' "$sums_path")"
 
-if ! [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+if ! is_sha256_hex "$expected_sha"; then
   echo "error: could not find a valid SHA-256 entry for ${archive} in SHA256SUMS.txt" >&2
   exit 1
 fi
 
-actual_sha="$(sha256_file "$archive_path" | tr '[:upper:]' '[:lower:]')"
+actual_sha="$(sha256_file "$archive_path")"
 if [ "$actual_sha" != "$expected_sha" ]; then
   echo "error: SHA-256 verification failed for ${archive}" >&2
   echo "  expected: ${expected_sha}" >&2
@@ -109,8 +118,9 @@ install_path="${TT_INSTALL_DIR}/tt-inspect"
 mv -f "${tmp_dir}/tt-inspect" "$install_path"
 chmod +x "$install_path"
 
-echo "Installed $("${install_path}" --version) to ${install_path}"
-case ":${PATH}:" in
+installed_version="$("${install_path}" --version)"
+echo "Installed ${installed_version} to ${install_path}"
+case ":${PATH:-}:" in
   *":${TT_INSTALL_DIR}:"*)
     ;;
   *)
