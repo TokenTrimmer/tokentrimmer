@@ -17,7 +17,9 @@ use crate::budget::{BudgetEnforcer, DynamicBudgetEnforcer};
 use crate::budget_reservation::BudgetReservationStore;
 use crate::failover::CircuitBreaker;
 use crate::middleware::argon2_cap::{Argon2Cap, Argon2CapConfig, Argon2VerifyCap};
-use crate::middleware::key_cache::{KeyVerifyCache, RevocationRegistry, VerifyCache};
+use crate::middleware::key_cache::{
+    KeyVerifyCache, LastUsedDebouncer, RevocationRegistry, VerifyCache,
+};
 use crate::registry::{register_default_providers, ProviderRegistry};
 use crate::single_flight::SingleFlight;
 use crate::tier_resolver::TierResolver;
@@ -172,6 +174,10 @@ pub struct AppState {
     /// See [`crate::middleware::key_cache`] for TTL constants and the
     /// revocation-staleness tradeoff documentation.
     pub verify_cache: VerifyCache,
+    /// In-process 5-minute per-key debouncer for `KeyStore::touch_last_used`
+    /// writes. Always present; prevents high-RPS API keys from spawning a
+    /// Postgres `UPDATE api_keys SET last_used_at = ...` on every request.
+    pub last_used_debounce: Arc<LastUsedDebouncer>,
     /// Optional cross-instance API-key revocation registry (SEC-4). Backed by
     /// the same Redis the L1 cache uses; auto-wired by [`AppState::with_l1`].
     ///
@@ -401,6 +407,7 @@ impl AppState {
             body_capture_writer: None,
             routing_store: None,
             verify_cache: Arc::new(KeyVerifyCache::new()),
+            last_used_debounce: Arc::new(LastUsedDebouncer::new()),
             revocation: None,
             argon2_cap: Argon2VerifyCap::new(Argon2CapConfig::from_env()),
             dogfood_enabled: false,

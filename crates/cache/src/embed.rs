@@ -16,6 +16,7 @@
 //! logic: instantiate a different [`OpenAIEmbedder`] (e.g. with
 //! `text-embedding-3-large`) or provide a custom `impl EmbeddingProvider`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +29,81 @@ use tt_shared::{
     Provider, ProviderError,
 };
 use unicode_normalization::UnicodeNormalization as _;
+
+// ---------------------------------------------------------------------------
+// Embedding input truncation (Wave 14A — COGS & 8,191-token limit safeguard)
+// ---------------------------------------------------------------------------
+
+/// Maximum character length sent to the embedding provider (~1,024 tokens at
+/// ~4 chars/token). Bounds per-embedding API spend on long multi-turn threads
+/// and eliminates silent HTTP 400s from upstream embedding models with an
+/// 8,191-token limit (e.g. `text-embedding-3-small`).
+pub const MAX_EMBED_INPUT_CHARS: usize = 4_000;
+
+/// Separator inserted between the preserved head and tail when an embedding
+/// input exceeds `max_chars` (3 Unicode scalar values).
+const TRUNCATE_SEPARATOR: &str = "\n…\n";
+const TRUNCATE_SEPARATOR_CHARS: usize = 3;
+
+/// Truncate `text` to at most `max_chars` Unicode scalar values for embedding,
+/// preserving both the head (~37.5%, e.g. `[system]` prefix) and the tail
+/// (remaining budget, e.g. final `[user]` question) separated by `"\n…\n"`.
+///
+/// - When `text.chars().count() <= max_chars`, returns `Cow::Borrowed(text)`
+///   with zero allocation.
+/// - When `text` exceeds `max_chars` and `max_chars >= 64`, keeps
+///   `floor(max_chars * 3 / 8)` leading chars (`1_500` at `4_000`), then
+///   `"\n…\n"` (3 chars), then `max_chars - head - 3` trailing chars (`2_497`
+///   at `4_000`).
+/// - For tiny caps (`max_chars < 64`), safely takes the `max_chars`-char
+///   prefix.
+/// - Always slices on UTF-8 character boundaries via [`str::char_indices`], so
+///   multi-byte scripts (CJK, emoji, combining marks) never panic.
+#[must_use]
+pub fn truncate_for_embedding(text: &str, max_chars: usize) -> Cow<'_, str> {
+    // Byte length is an upper bound on char count; skip the scan when even the
+    // byte count is within the character cap.
+    if text.len() <= max_chars {
+        return Cow::Borrowed(text);
+    }
+
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return Cow::Borrowed(text);
+    }
+
+    if max_chars < 64 {
+        let end_byte = text
+            .char_indices()
+            .nth(max_chars)
+            .map_or(text.len(), |(idx, _)| idx);
+        return Cow::Borrowed(&text[..end_byte]);
+    }
+
+    let head_chars = (max_chars / 8) * 3 + ((max_chars % 8) * 3) / 8;
+    let tail_chars = max_chars - head_chars - TRUNCATE_SEPARATOR_CHARS;
+    let tail_start_char = total_chars - tail_chars;
+
+    let mut head_end_byte = 0;
+    let mut tail_start_byte = text.len();
+    for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
+        if char_idx == head_chars {
+            head_end_byte = byte_idx;
+        }
+        if char_idx == tail_start_char {
+            tail_start_byte = byte_idx;
+            break;
+        }
+    }
+
+    let head = &text[..head_end_byte];
+    let tail = &text[tail_start_byte..];
+    let mut out = String::with_capacity(head.len() + TRUNCATE_SEPARATOR.len() + tail.len());
+    out.push_str(head);
+    out.push_str(TRUNCATE_SEPARATOR);
+    out.push_str(tail);
+    Cow::Owned(out)
+}
 
 // ---------------------------------------------------------------------------
 // EmbedError
@@ -131,9 +207,10 @@ impl EmbeddingProvider for OpenAIEmbedder {
             node_id: None,
         };
 
+        let truncated = truncate_for_embedding(text, MAX_EMBED_INPUT_CHARS);
         let req = EmbeddingsRequest {
             model: self.model_name.clone(),
-            input: EmbeddingInput::Single(text.to_owned()),
+            input: EmbeddingInput::Single(truncated.into_owned()),
             dimensions: None,
             encoding_format: None,
         };
@@ -339,7 +416,8 @@ impl EmbeddingProvider for MemoizingEmbedder {
     /// since they compute the same vector — but the common sequential
     /// repeated-prompt path calls the inner embedder exactly once.
     async fn embed(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        let key = embed_cache_key(text);
+        let truncated = truncate_for_embedding(text, MAX_EMBED_INPUT_CHARS);
+        let key = embed_cache_key(&truncated);
         if let Some(hit) = self
             .cache
             .lock()
@@ -348,7 +426,7 @@ impl EmbeddingProvider for MemoizingEmbedder {
         {
             return Ok(hit);
         }
-        let vector = self.inner.embed(text).await?;
+        let vector = self.inner.embed(&truncated).await?;
         self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -484,5 +562,155 @@ mod memoize_tests {
         }
         let len = mem.cache.lock().unwrap().len();
         assert_eq!(len, 3, "the cache must stay within its bound");
+    }
+
+    // -----------------------------------------------------------------------
+    // truncate_for_embedding + MemoizingEmbedder truncation forwarding
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn truncate_under_and_at_cap_returns_borrowed_passthrough() {
+        assert!(matches!(
+            truncate_for_embedding("", MAX_EMBED_INPUT_CHARS),
+            Cow::Borrowed("")
+        ));
+
+        let short = "hello world";
+        let out = truncate_for_embedding(short, MAX_EMBED_INPUT_CHARS);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), short);
+
+        let exact = "a".repeat(MAX_EMBED_INPUT_CHARS);
+        let out_exact = truncate_for_embedding(&exact, MAX_EMBED_INPUT_CHARS);
+        assert!(matches!(out_exact, Cow::Borrowed(_)));
+        assert_eq!(out_exact.as_ref(), exact.as_str());
+
+        // Multi-byte text whose byte length exceeds MAX_EMBED_INPUT_CHARS
+        // (16,000 bytes) but whose char count is exactly MAX_EMBED_INPUT_CHARS
+        // must still pass through borrowed without truncation.
+        let exact_emoji = "🚀".repeat(MAX_EMBED_INPUT_CHARS);
+        assert!(exact_emoji.len() > MAX_EMBED_INPUT_CHARS);
+        let out_emoji = truncate_for_embedding(&exact_emoji, MAX_EMBED_INPUT_CHARS);
+        assert!(matches!(out_emoji, Cow::Borrowed(_)));
+        assert_eq!(out_emoji.as_ref(), exact_emoji.as_str());
+    }
+
+    #[test]
+    fn truncate_over_cap_preserves_head_and_tail() {
+        let system_prefix = "[system] You are a careful assistant.\n";
+        let final_question = "\n[user] What is the exact final answer?";
+        let head_fill = "H".repeat(1_600);
+        let middle = "M".repeat(5_000);
+        let tail_fill = "T".repeat(2_600);
+        let full = format!("{system_prefix}{head_fill}{middle}{tail_fill}{final_question}");
+        assert!(full.chars().count() > MAX_EMBED_INPUT_CHARS);
+
+        let out = truncate_for_embedding(&full, MAX_EMBED_INPUT_CHARS);
+        assert!(matches!(out, Cow::Owned(_)));
+        assert_eq!(
+            out.chars().count(),
+            MAX_EMBED_INPUT_CHARS,
+            "truncated output must be exactly MAX_EMBED_INPUT_CHARS chars"
+        );
+        assert!(
+            out.starts_with(system_prefix),
+            "head ([system] prefix) must survive"
+        );
+        assert!(
+            out.ends_with(final_question),
+            "tail (final [user] question) must survive"
+        );
+        assert!(
+            out.contains("\n…\n"),
+            "head and tail must be joined by ellipsis separator"
+        );
+        // Verify exact 1_500 + 3 + 2_497 split.
+        let expected_head: String = full.chars().take(1_500).collect();
+        let expected_tail: String = full.chars().skip(full.chars().count() - 2_497).collect();
+        assert_eq!(out.as_ref(), format!("{expected_head}\n…\n{expected_tail}"));
+    }
+
+    #[test]
+    fn truncate_handles_multibyte_utf8_boundaries_safely() {
+        // Mix 1-byte ASCII, 3-byte CJK, and 4-byte emoji so byte offsets never
+        // align with char offsets at either the 1_500-char head cut or the
+        // 2_497-char tail cut.
+        let pattern = "a漢🚀b語✨"; // 6 chars, 16 bytes
+        let full = pattern.repeat(1_000); // 6,000 chars, 16,000 bytes
+        let out = truncate_for_embedding(&full, MAX_EMBED_INPUT_CHARS);
+        assert_eq!(out.chars().count(), MAX_EMBED_INPUT_CHARS);
+        let expected_head: String = full.chars().take(1_500).collect();
+        let expected_tail: String = full.chars().skip(6_000 - 2_497).collect();
+        assert_eq!(out.as_ref(), format!("{expected_head}\n…\n{expected_tail}"));
+
+        // Tiny cap (< 64) on multi-byte text takes a safe UTF-8 prefix.
+        let tiny = truncate_for_embedding("漢🚀語✨hello", 3);
+        assert_eq!(tiny.as_ref(), "漢🚀語");
+        assert_eq!(tiny.chars().count(), 3);
+
+        // Zero cap yields empty string safely.
+        assert_eq!(truncate_for_embedding("🚀abc", 0).as_ref(), "");
+    }
+
+    /// An embedder that records every input string it receives.
+    struct RecordingEmbedder {
+        seen: Mutex<Vec<String>>,
+        model: String,
+    }
+
+    impl RecordingEmbedder {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                seen: Mutex::new(Vec::new()),
+                model: "mock-v1".to_string(),
+            })
+        }
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for RecordingEmbedder {
+        async fn embed(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+            self.seen.lock().unwrap().push(text.to_owned());
+            Ok(vec![text.chars().count() as f32])
+        }
+        fn model(&self) -> &str {
+            &self.model
+        }
+    }
+
+    #[tokio::test]
+    async fn memoizing_embedder_forwards_truncated_text_and_coalesces_middle() {
+        let recorder = RecordingEmbedder::new();
+        let mem = MemoizingEmbedder::new(recorder.clone());
+
+        let head = format!("[system] {}", "A".repeat(1_600));
+        let tail = format!("{} [user] final?", "Z".repeat(2_600));
+        let long_a = format!("{head}{}{tail}", "1".repeat(2_000));
+        let long_b = format!("{head}{}{tail}", "2".repeat(3_500));
+
+        let expected = truncate_for_embedding(&long_a, MAX_EMBED_INPUT_CHARS).into_owned();
+        assert_eq!(expected.chars().count(), MAX_EMBED_INPUT_CHARS);
+
+        let v1 = mem.embed(&long_a).await.unwrap();
+        let v2 = mem.embed(&long_b).await.unwrap();
+
+        assert_eq!(v1, vec![MAX_EMBED_INPUT_CHARS as f32]);
+        assert_eq!(
+            v1, v2,
+            "prompts identical after head+tail truncation must share one memoized vector"
+        );
+        let seen = recorder.seen();
+        assert_eq!(
+            seen.len(),
+            1,
+            "second prompt with identical truncated head+tail must hit memo cache"
+        );
+        assert_eq!(
+            seen[0], expected,
+            "MemoizingEmbedder must forward truncated text to inner embedder"
+        );
     }
 }

@@ -26,6 +26,20 @@ use uuid::Uuid;
 /// Length of the rolling request-rate window.
 const RATE_WINDOW_SECS: i64 = 60;
 
+/// Monthly billed-request hard cap during a cardless paid-tier trial (Wave 14A).
+pub const TRIAL_MONTHLY_REQUEST_CAP: u32 = 100_000;
+/// Monthly served-request ceiling (cache hits included) during a trial (Wave 14A).
+pub const TRIAL_MONTHLY_SERVED_CAP: u32 = 250_000;
+/// Rolling per-minute request cap during a trial (Wave 14A).
+pub const TRIAL_MAX_REQUESTS_PER_MIN: u32 = 120;
+
+/// 5× fair-use monthly served-request ceiling for active Pro (5 × 250K included).
+pub const PRO_MONTHLY_SERVED_CAP: u32 = 1_250_000;
+/// 5× fair-use monthly served-request ceiling for active Team (5 × 2.5M included).
+pub const TEAM_MONTHLY_SERVED_CAP: u32 = 12_500_000;
+/// 5× fair-use monthly served-request ceiling for active Scale (5 × 15M included).
+pub const SCALE_MONTHLY_SERVED_CAP: u32 = 75_000_000;
+
 /// What the gateway does when an org's month-to-date spend reaches its
 /// `monthly_cap_usd` (CO-4). Persisted on `org_budget_caps.breach_policy`
 /// (migration 0039); read by the tier resolver alongside the cap + folded into
@@ -82,11 +96,13 @@ pub struct BudgetLimits {
     /// spend accumulator at the month boundary.
     pub monthly_request_cap: Option<u32>,
     /// Max **served** requests per calendar month — EVERY served request counts,
-    /// cache hits included (P0-3 COGS guard). Once cache hits stop counting
-    /// toward `monthly_request_cap`, a pathological high-hit-rate free tenant
-    /// could otherwise serve unbounded traffic at pure infra cost; this ceiling
-    /// (defaulting to ~10x `monthly_request_cap`) bounds that. `None` =
-    /// unlimited served volume (paid tiers). Resets with the billed counter.
+    /// cache hits included (P0-3 / Wave 14A COGS guard). Once cache hits stop
+    /// counting toward `monthly_request_cap`, a pathological high-hit-rate
+    /// tenant could otherwise serve unbounded traffic at pure infra cost; Free
+    /// and trialing orgs cap at 250K served/mo and active paid tiers carry 5×
+    /// fair-use ceilings (`PRO_MONTHLY_SERVED_CAP`, `TEAM_MONTHLY_SERVED_CAP`,
+    /// `SCALE_MONTHLY_SERVED_CAP`). `None` = unlimited served volume (e.g.
+    /// internal orgs). Resets with the billed counter.
     pub monthly_served_cap: Option<u32>,
     /// Whether the L2 semantic cache is available for this tier.
     /// Free is L1-only (`false`); Pro/Team/Scale enable L2 (`true`).
@@ -143,38 +159,52 @@ impl BudgetLimits {
 /// (`limits_for`). When the cloud canonical values change, update both files and
 /// keep this comment pointing at the cloud source.
 ///
-/// | Tier  | rpm cap | monthly cap | L2 cache |
-/// |-------|---------|-------------|----------|
-/// | free  | 60      | 25 000      | no       |
-/// | pro   | 600     | unlimited   | yes      |
-/// | team  | unlimited | unlimited | yes      |
-/// | scale | unlimited | unlimited | yes      |
+/// | Tier / status       | rpm cap   | billed cap | served cap  | L2 cache |
+/// |---------------------|-----------|------------|-------------|----------|
+/// | free / non-paying   | 60        | 25 000     | 250 000     | no       |
+/// | pro/team/scale trial| 120       | 100 000    | 250 000     | yes      |
+/// | pro (active/past_due)| 600      | unlimited  | 1 250 000   | yes      |
+/// | team (active/past_due)| unlimited | unlimited | 12 500 000 | yes      |
+/// | scale (active/past_due)| unlimited | unlimited | 75 000 000 | yes     |
 #[must_use]
 pub fn tier_budget_limits(tier: &str, status: &str) -> BudgetLimits {
-    // Apply the cancel-downgrade collapse (mirrors cloud effective_tier).
-    let effective = match status {
-        "active" | "trialing" | "past_due" => tier,
-        // canceled, unpaid, incomplete, incomplete_expired → Free.
-        _ => "free",
-    };
-    match effective {
-        "pro" => BudgetLimits {
+    // Apply the cancel-downgrade collapse (mirrors cloud effective_tier) plus
+    // Wave 14A cardless-trial caps and 5× fair-use paid served ceilings.
+    match (tier, status) {
+        ("pro" | "team" | "scale", "trialing") => BudgetLimits {
+            monthly_cap_usd: None,
+            max_requests_per_min: Some(TRIAL_MAX_REQUESTS_PER_MIN),
+            monthly_request_cap: Some(TRIAL_MONTHLY_REQUEST_CAP),
+            monthly_served_cap: Some(TRIAL_MONTHLY_SERVED_CAP),
+            l2_cache: true,
+            breach_policy: BreachPolicy::Block,
+        },
+        ("pro", "active" | "past_due") => BudgetLimits {
             monthly_cap_usd: None,
             max_requests_per_min: Some(600),
             monthly_request_cap: None, // paid tiers bill overage, no hard-stop
-            monthly_served_cap: None,  // paid tiers have no COGS ceiling
+            monthly_served_cap: Some(PRO_MONTHLY_SERVED_CAP),
             l2_cache: true,
             breach_policy: BreachPolicy::Block,
         },
-        "team" | "scale" => BudgetLimits {
+        ("team", "active" | "past_due") => BudgetLimits {
             monthly_cap_usd: None,
             max_requests_per_min: None, // unlimited rpm for team/scale
             monthly_request_cap: None,
-            monthly_served_cap: None,
+            monthly_served_cap: Some(TEAM_MONTHLY_SERVED_CAP),
             l2_cache: true,
             breach_policy: BreachPolicy::Block,
         },
-        // "free", "", "enterprise", unknown → Free caps.
+        ("scale", "active" | "past_due") => BudgetLimits {
+            monthly_cap_usd: None,
+            max_requests_per_min: None, // unlimited rpm for team/scale
+            monthly_request_cap: None,
+            monthly_served_cap: Some(SCALE_MONTHLY_SERVED_CAP),
+            l2_cache: true,
+            breach_policy: BreachPolicy::Block,
+        },
+        // "free", "", "enterprise", unknown, or non-paying status
+        // (canceled, unpaid, incomplete, incomplete_expired) → Free caps.
         //
         // `enterprise` is intentionally NOT a paid tier (rv-enterprise-dead-tier,
         // §7.5): no Stripe product exists for it, so a stray
@@ -1107,20 +1137,29 @@ mod tests {
             l.monthly_request_cap, None,
             "paid tiers bill overage, no hard-stop"
         );
+        assert_eq!(
+            l.monthly_served_cap,
+            Some(PRO_MONTHLY_SERVED_CAP),
+            "Pro active gets 5x fair-use served cap (1.25M)"
+        );
         assert!(l.l2_cache, "Pro has L2 cache");
     }
 
     #[test]
-    fn team_and_scale_have_unlimited_rpm() {
-        for tier in &["team", "scale"] {
-            let l = tier_budget_limits(tier, "active");
-            assert_eq!(
-                l.max_requests_per_min, None,
-                "{tier} should have unlimited rpm"
-            );
-            assert_eq!(l.monthly_request_cap, None);
-            assert!(l.l2_cache);
-        }
+    fn team_and_scale_have_unlimited_rpm_and_5x_served_caps() {
+        let team = tier_budget_limits("team", "active");
+        assert_eq!(team.max_requests_per_min, None, "team has unlimited rpm");
+        assert_eq!(team.monthly_request_cap, None);
+        assert_eq!(team.monthly_served_cap, Some(TEAM_MONTHLY_SERVED_CAP));
+        assert_eq!(TEAM_MONTHLY_SERVED_CAP, 12_500_000);
+        assert!(team.l2_cache);
+
+        let scale = tier_budget_limits("scale", "active");
+        assert_eq!(scale.max_requests_per_min, None, "scale has unlimited rpm");
+        assert_eq!(scale.monthly_request_cap, None);
+        assert_eq!(scale.monthly_served_cap, Some(SCALE_MONTHLY_SERVED_CAP));
+        assert_eq!(SCALE_MONTHLY_SERVED_CAP, 75_000_000);
+        assert!(scale.l2_cache);
     }
 
     #[test]
@@ -1164,15 +1203,53 @@ mod tests {
     }
 
     #[test]
-    fn past_due_and_trialing_keep_paid_tier() {
-        for status in &["past_due", "trialing"] {
-            let l = tier_budget_limits("pro", status);
+    fn past_due_keeps_active_paid_tier_limits() {
+        let pro = tier_budget_limits("pro", "past_due");
+        assert_eq!(pro.max_requests_per_min, Some(600));
+        assert_eq!(pro.monthly_request_cap, None);
+        assert_eq!(pro.monthly_served_cap, Some(PRO_MONTHLY_SERVED_CAP));
+        assert!(pro.l2_cache);
+
+        let team = tier_budget_limits("team", "past_due");
+        assert_eq!(team.max_requests_per_min, None);
+        assert_eq!(team.monthly_served_cap, Some(TEAM_MONTHLY_SERVED_CAP));
+        assert!(team.l2_cache);
+
+        let scale = tier_budget_limits("scale", "past_due");
+        assert_eq!(scale.max_requests_per_min, None);
+        assert_eq!(scale.monthly_served_cap, Some(SCALE_MONTHLY_SERVED_CAP));
+        assert!(scale.l2_cache);
+    }
+
+    #[test]
+    fn trialing_paid_tiers_get_capped_cardless_trial_limits() {
+        for tier in &["pro", "team", "scale"] {
+            let l = tier_budget_limits(tier, "trialing");
             assert_eq!(
                 l.max_requests_per_min,
-                Some(600),
-                "status={status} should keep Pro rpm"
+                Some(TRIAL_MAX_REQUESTS_PER_MIN),
+                "trialing {tier} must be capped at 120 RPM"
             );
-            assert!(l.l2_cache, "status={status} should keep L2");
+            assert_eq!(
+                l.monthly_request_cap,
+                Some(TRIAL_MONTHLY_REQUEST_CAP),
+                "trialing {tier} must be capped at 100K billed requests"
+            );
+            assert_eq!(
+                l.monthly_served_cap,
+                Some(TRIAL_MONTHLY_SERVED_CAP),
+                "trialing {tier} must be capped at 250K served requests"
+            );
+            assert!(l.l2_cache, "trialing {tier} keeps L2 cache enabled");
+        }
+
+        // Non-paid / dead tiers in trialing status still collapse to Free.
+        for non_paid in &["free", "enterprise", "unknown"] {
+            let l = tier_budget_limits(non_paid, "trialing");
+            assert_eq!(l.max_requests_per_min, Some(60));
+            assert_eq!(l.monthly_request_cap, Some(25_000));
+            assert_eq!(l.monthly_served_cap, Some(250_000));
+            assert!(!l.l2_cache);
         }
     }
 
@@ -1508,8 +1585,8 @@ mod tests {
 
     #[test]
     fn served_cap_none_disables_the_cogs_guard() {
-        // Paid tiers carry no served cap (monthly_served_cap = None) → unbounded
-        // served volume, never DenyServed.
+        // Internal/unmetered orgs carrying monthly_served_cap = None have
+        // unbounded served volume and never trip DenyServed.
         let e = InMemoryBudgetEnforcer::new(BudgetLimits {
             monthly_cap_usd: None,
             max_requests_per_min: None,

@@ -1578,7 +1578,7 @@ No, not by default. By default the gateway records only request **metadata** (to
 
 - applies your route's **redaction** pass (`then.redact`) *before* anything is stored, so masked secrets never reach the capture table;
 - **encrypts** the request and response bodies with XChaCha20-Poly1305 under a per-org key derived from the operator's `TT_MASTER_KEY` — the plaintext never lands in Postgres;
-- caps each stored body at a configurable size (`TT_BODY_CAPTURE_MAX_BYTES`, default 256 KiB): over-cap bodies are truncated and an explicit `[tt-body-capture:truncated original_bytes=…]` marker is appended inside the encrypted payload, while the original byte length is still recorded honestly;
+- caps each stored body at a configurable size (`TT_BODY_CAPTURE_MAX_BYTES`, default 64 KiB): over-cap bodies are truncated and an explicit `[tt-body-capture:truncated original_bytes=…]` marker is appended inside the encrypted payload, while the original byte length is still recorded honestly;
 - enforces **retention** (1–30 days, per-org setting; default 7) after which rows expire;
 - stamps `X-TokenTrimmer-Captured: true` only on responses whose body was actually persisted — the gateway checks your org's per-org opt-in before stamping, so the header reflects a stored body, never merely an armed deployment. It is **absent** on every default-path response and for orgs that have not opted in. (Streaming traces persist the request body only; non-streaming traces persist request and response.)
 

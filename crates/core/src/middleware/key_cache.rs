@@ -120,6 +120,11 @@ pub const REVOCATION_MARKER_TTL_SECS: u64 = POSITIVE_TTL_SECS + 30;
 /// of concurrent inserters (bounded by in-flight auth requests).
 pub const MAX_ENTRIES: usize = 100_000;
 
+/// Minimum interval between `KeyStore::touch_last_used` database writes per API
+/// key (per gateway replica). Bounds Postgres write amplification on high-RPS
+/// keys while keeping the dashboard's informational "Last used" column fresh.
+pub const LAST_USED_DEBOUNCE_SECS: u64 = 300;
+
 /// When the map reaches this size, a full O(n) `retain` sweep is run on every
 /// subsequent insert until enough entries expire.  While `len() >= SWEEP_THRESHOLD`,
 /// each insert runs the sweep — the O(n) scan is bounded in practice because every
@@ -368,6 +373,113 @@ impl<C: Clock> KeyVerifyCache<C> {
 
 /// Type alias for the production cache used by [`AppState`].
 pub type VerifyCache = Arc<KeyVerifyCache<SystemClock>>;
+
+/// In-process per-key debouncer for `KeyStore::touch_last_used` updates.
+///
+/// Shared across requests via `Arc` on [`AppState`](crate::AppState). The hot
+/// path takes only a `DashMap` shard read lock and returns `false` when the key
+/// was touched less than [`LAST_USED_DEBOUNCE_SECS`] ago, avoiding both write
+/// contention and a Postgres `UPDATE` per request.
+///
+/// Soft-capped at [`MAX_ENTRIES`] with an expired-entry `retain` sweep before
+/// admitting new keys at the cap (matching [`KeyVerifyCache`]).
+pub struct LastUsedDebouncer<C = SystemClock> {
+    map: DashMap<Uuid, Instant>,
+    window: Duration,
+    max_entries: usize,
+    clock: C,
+}
+
+impl LastUsedDebouncer<SystemClock> {
+    /// Create a production debouncer with the system clock and the default
+    /// [`LAST_USED_DEBOUNCE_SECS`] window.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_clock(SystemClock)
+    }
+}
+
+impl Default for LastUsedDebouncer<SystemClock> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<C: Clock> LastUsedDebouncer<C> {
+    /// Create a debouncer with a custom clock (useful for tests).
+    #[must_use]
+    pub fn with_clock(clock: C) -> Self {
+        Self {
+            map: DashMap::new(),
+            window: Duration::from_secs(LAST_USED_DEBOUNCE_SECS),
+            max_entries: MAX_ENTRIES,
+            clock,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock_and_cap(clock: C, max_entries: usize) -> Self {
+        Self {
+            map: DashMap::new(),
+            window: Duration::from_secs(LAST_USED_DEBOUNCE_SECS),
+            max_entries,
+            clock,
+        }
+    }
+
+    /// Return `true` if `key_id` should trigger a `touch_last_used` write now,
+    /// recording the current timestamp so subsequent calls within the debounce
+    /// window return `false`.
+    pub fn should_touch(&self, key_id: Uuid) -> bool {
+        let now = self.clock.now();
+
+        // Fast path: shard read lock only. Drop the guard before any write or
+        // sweep to avoid DashMap same-thread shard deadlocks.
+        if let Some(last) = self.map.get(&key_id) {
+            if now.saturating_duration_since(*last) < self.window {
+                return false;
+            }
+        }
+
+        // Sweep expired entries before acquiring a shard write lock via
+        // `entry()` (`len()` / `retain()` visit all shards).
+        if self.map.len() >= self.max_entries {
+            let window = self.window;
+            self.map
+                .retain(|_, last| now.saturating_duration_since(*last) < window);
+        }
+        let at_cap = self.map.len() >= self.max_entries;
+
+        // Slow path: re-check under the shard write lock so concurrent requests
+        // for the same key only trigger one write per window.
+        match self.map.entry(key_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                if now.saturating_duration_since(*occ.get()) < self.window {
+                    return false;
+                }
+                occ.insert(now);
+                true
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                if !at_cap {
+                    vac.insert(now);
+                }
+                true
+            }
+        }
+    }
+
+    /// Number of tracked key timestamps currently in the map (including
+    /// expired entries not yet swept). Intended for metrics / tests only.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Return `true` when no key timestamps are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
 
 /// Cross-instance API-key revocation registry, backed by the same Redis the L1
 /// cache uses (any [`L1Cache`] backend — production Redis, or an in-memory mock
@@ -750,5 +862,96 @@ mod tests {
         let k = RevocationRegistry::marker_key(key_id);
         assert!(k.starts_with("revoked:key:"));
         assert!(k.contains(&key_id.to_string()));
+    }
+
+    // -----------------------------------------------------------------------
+    // LastUsedDebouncer (Wave 14A — 5-minute touch_last_used debounce)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn last_used_debouncer_allows_first_then_suppresses_until_window_elapses() {
+        let clock = FakeClock::new(Instant::now());
+        let debouncer = LastUsedDebouncer::with_clock(clock.clone());
+        let key_id = Uuid::new_v4();
+
+        assert!(debouncer.should_touch(key_id), "first touch must fire");
+        assert!(
+            !debouncer.should_touch(key_id),
+            "immediate repeat must be suppressed"
+        );
+
+        // Just before the 300s window expires → still suppressed.
+        clock.advance(Duration::from_secs(LAST_USED_DEBOUNCE_SECS - 1));
+        assert!(
+            !debouncer.should_touch(key_id),
+            "touch at 299s must still be suppressed"
+        );
+
+        // At exact 300s boundary → allowed again and timestamp refreshed.
+        clock.advance(Duration::from_secs(1));
+        assert!(
+            debouncer.should_touch(key_id),
+            "touch at 300s must fire again"
+        );
+        assert!(
+            !debouncer.should_touch(key_id),
+            "repeat right after refresh must be suppressed"
+        );
+
+        // Another full window → fires again.
+        clock.advance(Duration::from_secs(LAST_USED_DEBOUNCE_SECS));
+        assert!(debouncer.should_touch(key_id));
+    }
+
+    #[test]
+    fn last_used_debouncer_tracks_keys_independently() {
+        let clock = FakeClock::new(Instant::now());
+        let debouncer = LastUsedDebouncer::with_clock(clock);
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+
+        assert!(debouncer.should_touch(a));
+        assert!(debouncer.should_touch(b));
+        assert!(!debouncer.should_touch(a));
+        assert!(!debouncer.should_touch(b));
+        assert_eq!(debouncer.len(), 2);
+    }
+
+    #[test]
+    fn last_used_debouncer_sweeps_expired_and_respects_soft_cap() {
+        assert_eq!(LastUsedDebouncer::new().max_entries, MAX_ENTRIES);
+
+        let clock = FakeClock::new(Instant::now());
+        let debouncer = LastUsedDebouncer::with_clock_and_cap(clock.clone(), 32);
+
+        for _ in 0..32 {
+            assert!(debouncer.should_touch(Uuid::new_v4()));
+        }
+        assert_eq!(debouncer.len(), 32);
+
+        // Unexpired keys at cap: new keys do not grow the map past max_entries.
+        for _ in 0..10 {
+            assert!(debouncer.should_touch(Uuid::new_v4()));
+        }
+        assert_eq!(
+            debouncer.len(),
+            32,
+            "map must stay bounded at max_entries when entries are unexpired"
+        );
+
+        // Advance past the window: next touch triggers retain sweep, reclaiming
+        // all 32 expired entries and recording the new key.
+        clock.advance(Duration::from_secs(LAST_USED_DEBOUNCE_SECS));
+        let fresh = Uuid::new_v4();
+        assert!(debouncer.should_touch(fresh));
+        assert_eq!(
+            debouncer.len(),
+            1,
+            "expired entries must be swept when hitting cap"
+        );
+        assert!(
+            !debouncer.should_touch(fresh),
+            "newly admitted key after sweep must be debounced"
+        );
     }
 }

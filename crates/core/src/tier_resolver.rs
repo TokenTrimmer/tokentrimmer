@@ -170,18 +170,17 @@ pub fn apply_cap_override(
 /// applying the cancel-downgrade collapse. Unknown values → Free.
 fn caller_tier_from_strs(tier: &str, status: &str) -> (CallerTier, BudgetLimits) {
     let limits = tier_budget_limits(tier, status);
-    // Derive the CallerTier from the effective (post-collapse) limits.
-    // We detect the effective tier by checking l2_cache + rpm since
-    // tier_budget_limits already applied effective_tier collapse.
-    let caller_tier = match (limits.l2_cache, limits.max_requests_per_min) {
+    // Derive CallerTier directly from `(limits.l2_cache, tier)`:
+    // `tier_budget_limits` sets `l2_cache = true` iff `(tier, status)` is an
+    // active/trialing/past_due paid tier (`pro`, `team`, or `scale`) and
+    // collapses everything else (including `enterprise`, unknown tiers, and
+    // non-paying statuses) to Free (`l2_cache = false`). Matching `(l2_cache,
+    // tier)` keeps trialing Pro (120 RPM) mapped to `CallerTier::Pro`.
+    let caller_tier = match (limits.l2_cache, tier) {
         (false, _) => CallerTier::Free,
-        (true, Some(600)) => CallerTier::Pro,
-        // enterprise is not a paid tier (rv-enterprise-dead-tier) so it never
-        // reaches this arm — tier_budget_limits collapses it to Free (l2=false).
-        (true, None) => match tier {
-            "scale" => CallerTier::Scale,
-            _ => CallerTier::Team,
-        },
+        (true, "scale") => CallerTier::Scale,
+        (true, "team") => CallerTier::Team,
+        (true, "pro") => CallerTier::Pro,
         _ => CallerTier::Free,
     };
     (caller_tier, limits)
@@ -584,18 +583,80 @@ mod tests {
         assert_eq!(ct, CallerTier::Pro);
         assert!(l.l2_cache);
         assert_eq!(l.max_requests_per_min, Some(600));
+        assert_eq!(
+            l.monthly_served_cap,
+            Some(crate::budget::PRO_MONTHLY_SERVED_CAP)
+        );
+    }
+
+    #[test]
+    fn trialing_pro_maps_to_caller_pro_with_trial_caps() {
+        let (ct, l) = caller_tier_from_strs("pro", "trialing");
+        assert_eq!(
+            ct,
+            CallerTier::Pro,
+            "trialing Pro (120 RPM) must still resolve to CallerTier::Pro"
+        );
+        assert!(l.l2_cache);
+        assert_eq!(
+            l.max_requests_per_min,
+            Some(crate::budget::TRIAL_MAX_REQUESTS_PER_MIN)
+        );
+        assert_eq!(
+            l.monthly_request_cap,
+            Some(crate::budget::TRIAL_MONTHLY_REQUEST_CAP)
+        );
+        assert_eq!(
+            l.monthly_served_cap,
+            Some(crate::budget::TRIAL_MONTHLY_SERVED_CAP)
+        );
+    }
+
+    #[test]
+    fn trialing_team_and_scale_preserve_caller_tier_with_trial_caps() {
+        let (team_ct, team_l) = caller_tier_from_strs("team", "trialing");
+        assert_eq!(team_ct, CallerTier::Team);
+        assert!(team_l.l2_cache);
+        assert_eq!(
+            team_l.max_requests_per_min,
+            Some(crate::budget::TRIAL_MAX_REQUESTS_PER_MIN)
+        );
+        assert_eq!(
+            team_l.monthly_request_cap,
+            Some(crate::budget::TRIAL_MONTHLY_REQUEST_CAP)
+        );
+        assert_eq!(
+            team_l.monthly_served_cap,
+            Some(crate::budget::TRIAL_MONTHLY_SERVED_CAP)
+        );
+
+        let (scale_ct, scale_l) = caller_tier_from_strs("scale", "trialing");
+        assert_eq!(scale_ct, CallerTier::Scale);
+        assert!(scale_l.l2_cache);
+        assert_eq!(
+            scale_l.monthly_served_cap,
+            Some(crate::budget::TRIAL_MONTHLY_SERVED_CAP)
+        );
     }
 
     #[test]
     fn team_maps_to_caller_team() {
-        let (ct, _l) = caller_tier_from_strs("team", "active");
+        let (ct, l) = caller_tier_from_strs("team", "active");
         assert_eq!(ct, CallerTier::Team);
+        assert_eq!(
+            l.monthly_served_cap,
+            Some(crate::budget::TEAM_MONTHLY_SERVED_CAP)
+        );
     }
 
     #[test]
     fn scale_maps_to_caller_scale() {
-        let (ct, _l) = caller_tier_from_strs("scale", "active");
+        let (ct, l) = caller_tier_from_strs("scale", "active");
         assert_eq!(ct, CallerTier::Scale);
+        assert_eq!(
+            l.monthly_served_cap,
+            Some(crate::budget::SCALE_MONTHLY_SERVED_CAP)
+        );
     }
 
     #[test]

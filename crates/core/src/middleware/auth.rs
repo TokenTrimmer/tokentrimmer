@@ -237,17 +237,21 @@ pub async fn middleware(
             };
 
             if let Some(mut ctx) = ctx_opt {
-                // Fire-and-forget last_used_at update. We never block the
-                // request on this — the dashboard's "Last used" column
-                // is informational, and Postgres write latency on a
-                // cold-start path would burn the gateway's p50 budget.
-                let key_store = key_store.clone();
+                // Fire-and-forget last_used_at update, debounced per key_id
+                // (5 minutes per replica) so hot keys don't amplify into a
+                // Postgres UPDATE on every request. The dashboard's "Last used"
+                // column is informational, and skipping redundant writes keeps
+                // both DB write load and p50 overhead bounded.
                 let key_id = ctx.key_id;
-                tokio::spawn(async move {
-                    if let Err(e) = key_store.touch_last_used(key_id, chrono::Utc::now()).await {
-                        tracing::warn!(error = %e, "touch_last_used failed");
-                    }
-                });
+                if state.last_used_debounce.should_touch(key_id) {
+                    let key_store = key_store.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = key_store.touch_last_used(key_id, chrono::Utc::now()).await
+                        {
+                            tracing::warn!(error = %e, "touch_last_used failed");
+                        }
+                    });
+                }
 
                 // Resolve subscription tier and stamp ApiKeyContext.tier.
                 // Fail-open: a DB error returns Free defaults and logs a warn.
@@ -619,6 +623,7 @@ mod tests {
     struct CountingKeyStore {
         by_prefix: Mutex<HashMap<String, ApiKey>>,
         pub find_count: AtomicU32,
+        pub touch_count: AtomicU32,
     }
 
     impl CountingKeyStore {
@@ -626,6 +631,7 @@ mod tests {
             Arc::new(Self {
                 by_prefix: Mutex::new(HashMap::new()),
                 find_count: AtomicU32::new(0),
+                touch_count: AtomicU32::new(0),
             })
         }
     }
@@ -667,6 +673,11 @@ mod tests {
                 }
             }
             Ok(false)
+        }
+
+        async fn touch_last_used(&self, _id: Uuid, _at: DateTime<Utc>) -> Result<(), KeyError> {
+            self.touch_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -1519,5 +1530,74 @@ mod tests {
 
         // Still: the key store was never consulted by any sandbox request.
         assert_eq!(store.find_count.load(Ordering::SeqCst), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // (i) Wave 14A: touch_last_used is debounced per key_id (5-minute window).
+    //     Repeated requests within 300s trigger touch_last_used exactly once
+    //     for a given key, while a distinct key triggers its own touch.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn repeated_requests_within_debounce_window_touch_last_used_once() {
+        let org = Uuid::new_v4();
+        let token_a = "tt_live_deb1_aaaa1234";
+        let token_b = "tt_live_deb2_bbbb5678";
+
+        let store = CountingKeyStore::new();
+        seed_key(&store, org, token_a).await;
+        seed_key(&store, org, token_b).await;
+
+        let state = state_with_store(store.clone());
+        let router = build_router(state);
+
+        // Five consecutive requests with key A within the 300s window.
+        for _ in 0..5 {
+            let resp = router
+                .clone()
+                .oneshot(live_bearer(token_a))
+                .await
+                .expect("resp");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Wait for the spawned touch_last_used task(s) to settle.
+        for _ in 0..50 {
+            if store.touch_count.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Give any spurious extra spawned tasks a chance to run if debounce failed.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        assert_eq!(
+            store.touch_count.load(Ordering::SeqCst),
+            1,
+            "repeated requests for the same key within 300s must trigger touch_last_used only once"
+        );
+
+        // A distinct key B gets its own single touch_last_used call.
+        for _ in 0..3 {
+            let resp = router
+                .clone()
+                .oneshot(live_bearer(token_b))
+                .await
+                .expect("resp");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        for _ in 0..50 {
+            if store.touch_count.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        assert_eq!(
+            store.touch_count.load(Ordering::SeqCst),
+            2,
+            "distinct key B must trigger touch_last_used once across 3 requests"
+        );
     }
 }
