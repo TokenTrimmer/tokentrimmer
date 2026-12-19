@@ -14,11 +14,15 @@ use std::process::Command as ProcCommand;
 
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
+use tt_inspect_cli::baseline;
+use tt_inspect_cli::cost_diff::CostProfileOverrides;
 use tt_inspect_cli::fix::{
     format_dry_run_output, format_fix_summary, sarif_fixes_from_report, FixMode, FixOptions,
 };
 use tt_inspect_cli::git_diff::{fix_paths_scoped, scan_paths_scoped, DiffTarget, GitDiffScope};
-use tt_inspect_cli::init::{InitOptions, ProviderChoice, RepoVisibility};
+use tt_inspect_cli::init::{
+    format_gitlab_ci_tip, format_lsp_guidance, InitOptions, ProviderChoice, RepoVisibility,
+};
 use tt_inspect_core::Severity;
 
 #[derive(Parser, Debug)]
@@ -64,6 +68,38 @@ struct Args {
     /// In `--cost-diff` mode, path to `.tokentrimmer/budgets.toml`.
     #[arg(long, value_name = "PATH")]
     budget_file: Option<PathBuf>,
+
+    /// In `--cost-diff` mode, override representative input tokens per call.
+    #[arg(long, value_name = "N", value_parser = parse_positive_u32)]
+    input_tokens: Option<u32>,
+
+    /// In `--cost-diff` mode, override representative output tokens per call.
+    #[arg(long, value_name = "N", value_parser = parse_positive_u32)]
+    output_tokens: Option<u32>,
+
+    /// In `--cost-diff` mode, override number of turns per projected session (`>= 1`).
+    #[arg(long, value_name = "N", value_parser = parse_positive_u32)]
+    turns: Option<u32>,
+
+    /// In `--cost-diff` mode, override prompt-cache hit fraction (`0.0..=1.0`).
+    #[arg(long, value_name = "RATE", value_parser = parse_unit_rate)]
+    cache_hit_rate: Option<f64>,
+
+    /// Write a deterministic finding baseline snapshot (defaults to
+    /// `.tokentrimmer/baseline.json`) and exit 0.
+    #[arg(
+        long,
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = baseline::DEFAULT_BASELINE_PATH,
+        conflicts_with_all = ["cost_diff", "baseline", "fix", "fix_dry_run"]
+    )]
+    write_baseline: Option<PathBuf>,
+
+    /// Suppress findings already present in a baseline snapshot (ratchet mode);
+    /// fails closed if the file is missing, unreadable, or invalid.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["cost_diff", "write_baseline"])]
+    baseline: Option<PathBuf>,
 
     /// Apply deterministic, AST-verified autofixes in place, then re-scan and
     /// report applied vs remaining findings.
@@ -131,7 +167,20 @@ fn parse_positive_u32(raw: &str) -> Result<u32, String> {
         .parse()
         .map_err(|_| format!("invalid integer '{raw}' (expected positive integer >= 1)"))?;
     if val == 0 {
-        return Err("--default-max-tokens must be >= 1".to_string());
+        return Err("value must be >= 1".to_string());
+    }
+    Ok(val)
+}
+
+fn parse_unit_rate(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid float '{raw}' (expected number between 0.0 and 1.0)"))?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(format!(
+            "cache-hit-rate must be between 0.0 and 1.0 (got '{raw}')"
+        ));
     }
     Ok(val)
 }
@@ -206,7 +255,11 @@ struct InitArgs {
     #[arg(long)]
     pre_commit: bool,
 
-    /// Overwrite existing `.tokentrimmer/budgets.toml`, workflow, or pre-commit files.
+    /// Scaffold `.vscode/tasks.json` running `tt-inspect .` and print `tt-inspect lsp` editor guidance.
+    #[arg(long)]
+    vscode: bool,
+
+    /// Overwrite existing `.tokentrimmer/budgets.toml`, workflow, pre-commit, or VS Code task files.
     #[arg(long)]
     force: bool,
 
@@ -225,6 +278,7 @@ impl From<&InitArgs> for InitOptions {
             max_pr_delta_usd: a.max_pr_delta_usd,
             max_call_usd: a.max_call_usd,
             pre_commit: a.pre_commit,
+            vscode: a.vscode,
             force: a.force,
             dry_run: a.dry_run,
         }
@@ -289,6 +343,8 @@ fn run_inspect(
     fix_dry_run: bool,
     default_max_tokens: Option<u32>,
     diff_target: Option<&DiffTarget>,
+    write_baseline: Option<&Path>,
+    baseline_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     let resolved = resolve_paths(paths);
     let path_bufs: Vec<PathBuf> = resolved.iter().map(PathBuf::from).collect();
@@ -297,6 +353,23 @@ fn run_inspect(
     let diff_scope = diff_target
         .map(|target| GitDiffScope::collect(&path_bufs, target))
         .transpose()?;
+
+    if let Some(write_path) = write_baseline {
+        let findings = scan_paths_scoped(&path_bufs, diff_scope.as_ref());
+        let root = baseline::resolve_baseline_root(&path_bufs);
+        let snapshot = baseline::build_baseline(&findings, &root);
+        baseline::write_baseline(write_path, &snapshot)?;
+        eprintln!(
+            "wrote baseline with {} finding(s) ({} unique entries) to {}",
+            findings.len(),
+            snapshot.entries.len(),
+            write_path.display()
+        );
+        return Ok(());
+    }
+
+    // Fail-closed: load and validate baseline before scanning or autofixing.
+    let loaded_baseline = baseline_path.map(baseline::load_baseline).transpose()?;
 
     if fix_dry_run {
         let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::DryRun, fix_opts)?;
@@ -320,12 +393,26 @@ fn run_inspect(
 
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
-    let findings = if fix {
+    let scanned_findings = if fix {
         let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::Apply, fix_opts)?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
         scan_paths_scoped(&path_bufs, diff_scope.as_ref())
+    };
+
+    let findings = if let Some(ref base) = loaded_baseline {
+        let root = baseline::resolve_baseline_root(&path_bufs);
+        let filtered = baseline::apply_baseline(scanned_findings, base, &root);
+        if filtered.suppressed_count > 0 || filtered.resolved_count > 0 {
+            eprintln!(
+                "baseline: {} suppressed · {} resolved (run --write-baseline to ratchet)",
+                filtered.suppressed_count, filtered.resolved_count
+            );
+        }
+        filtered.remaining
+    } else {
+        scanned_findings
     };
     let formatted = match out_format {
         OutputFormat::Json => tt_inspect_core::output::format_json(&findings),
@@ -374,14 +461,18 @@ fn run_inspect(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_cost_diff(
     paths: &[String],
     base: &str,
     output: Option<&str>,
+    format: Option<&str>,
     fail_on_cost_increase: bool,
     budget_file: Option<&Path>,
+    profile_overrides: CostProfileOverrides,
 ) -> anyhow::Result<()> {
     let resolved = resolve_paths(paths);
+    let out_format = inspect_output_format(format, output)?;
     let mut git_args = vec!["diff".to_string(), base.to_string(), "--".to_string()];
     git_args.extend(resolved.iter().cloned());
 
@@ -405,7 +496,8 @@ fn run_cost_diff(
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
         .unwrap_or_else(|| PathBuf::from(&resolved[0]));
-    let profile = tt_inspect_cli::cost_diff::CostProfile::load_from_repo(&repo_root);
+    let profile = tt_inspect_cli::cost_diff::CostProfile::load_from_repo(&repo_root)
+        .with_overrides(profile_overrides);
     let report = tt_inspect_cli::cost_diff::analyze_with_profile(&diff_text, &profile);
 
     let (budget_violations, budget_warn_only) = match budget_file {
@@ -417,7 +509,7 @@ fn run_cost_diff(
         None => (Vec::new(), false),
     };
 
-    let formatted = match output_format_for(output) {
+    let formatted = match out_format {
         OutputFormat::Json => serde_json::to_string_pretty(&report)
             .unwrap_or_else(|e| format!("{{\"error\":\"serialize: {e}\"}}")),
         OutputFormat::Markdown
@@ -453,6 +545,21 @@ fn run_cost_diff(
     } else {
         eprintln!("No net per-call cost change projected.");
     }
+    if profile.is_session_mode() {
+        let turns = profile.normalized_turns();
+        let pct = (profile.normalized_cache_hit_rate() * 100.0).round() as u32;
+        let cached = report.net_projected_cached_usd;
+        if cached > 0.0 {
+            eprintln!("Session ({turns} turns, {pct}% cached): +${cached:.6} projected");
+        } else if cached < 0.0 {
+            eprintln!(
+                "Session ({turns} turns, {pct}% cached): -${:.6} projected",
+                cached.abs()
+            );
+        } else {
+            eprintln!("Session ({turns} turns, {pct}% cached): no net cost change projected.");
+        }
+    }
 
     if fail_on_cost_increase && report.is_increase() {
         anyhow::bail!(
@@ -476,6 +583,10 @@ fn run_init(args: &InitArgs) -> anyhow::Result<()> {
 
     println!("TokenTrimmer Inspect init");
     println!("  Provider: {}", outcome.provider.label());
+    let sdk_labels = outcome.stack.sdk_labels();
+    if !sdk_labels.is_empty() {
+        println!("  Stack: {}", sdk_labels.join(", "));
+    }
     for file in &outcome.files {
         println!(
             "  [{}] {}",
@@ -492,6 +603,18 @@ fn run_init(args: &InitArgs) -> anyhow::Result<()> {
                 file.content
             );
         }
+    }
+
+    if args.vscode {
+        println!("\n{}", format_lsp_guidance());
+    } else if outcome.stack.has_vscode_dir {
+        println!(
+            "\nTip: .vscode/ detected — run `tt-inspect init --vscode` to scaffold .vscode/tasks.json, or wire `tt-inspect lsp` in your editor."
+        );
+    }
+
+    if outcome.stack.has_gitlab_ci {
+        println!("\n{}", format_gitlab_ci_tip());
     }
 
     println!("\nNext: run `tt-inspect .` to check prompt-cache and spend patterns locally.");
@@ -566,12 +689,20 @@ fn main() -> anyhow::Result<()> {
 
     let args = Args::parse_from(normalize_inspect_argv(raw));
     if args.cost_diff {
+        let profile_overrides = CostProfileOverrides {
+            input_tokens: args.input_tokens,
+            output_tokens: args.output_tokens,
+            turns: args.turns,
+            cache_hit_rate: args.cache_hit_rate,
+        };
         run_cost_diff(
             &args.paths,
             &args.base,
             args.output.as_deref(),
+            args.format.as_deref(),
             args.fail_on_cost_increase,
             args.budget_file.as_deref(),
+            profile_overrides,
         )
     } else {
         let diff_target = resolve_diff_target(
@@ -588,6 +719,8 @@ fn main() -> anyhow::Result<()> {
             args.fix_dry_run,
             args.default_max_tokens,
             diff_target.as_ref(),
+            args.write_baseline.as_deref(),
+            args.baseline.as_deref(),
         )
     }
 }
@@ -870,6 +1003,8 @@ resp = client.chat.completions.create(
             false,
             None,
             None,
+            None,
+            None,
         )
         .unwrap();
         let html = std::fs::read_to_string(&html_out).unwrap();
@@ -884,6 +1019,8 @@ resp = client.chat.completions.create(
             Some("badge"),
             false,
             false,
+            None,
+            None,
             None,
             None,
         )
@@ -904,6 +1041,8 @@ resp = client.chat.completions.create(
             false,
             None,
             None,
+            None,
+            None,
         )
         .unwrap();
         let svg = std::fs::read_to_string(&svg_out).unwrap();
@@ -918,6 +1057,8 @@ resp = client.chat.completions.create(
             Some("sarif"),
             false,
             true,
+            None,
+            None,
             None,
             None,
         )
@@ -989,5 +1130,95 @@ resp = client.chat.completions.create(
             .map(String::from)
             .collect();
         assert!(Args::try_parse_from(normalize_inspect_argv(conflict)).is_err());
+    }
+
+    #[test]
+    fn cli_parses_baseline_cost_profile_and_vscode_flags() {
+        // Default --write-baseline path.
+        let wb_default: Vec<String> = ["tt-inspect", ".", "--write-baseline"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_wb = Args::try_parse_from(normalize_inspect_argv(wb_default)).unwrap();
+        assert_eq!(
+            parsed_wb.write_baseline,
+            Some(PathBuf::from(".tokentrimmer/baseline.json"))
+        );
+
+        // Explicit --write-baseline custom path.
+        let wb_custom: Vec<String> = ["tt-inspect", ".", "--write-baseline", "custom-base.json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_wb_custom = Args::try_parse_from(normalize_inspect_argv(wb_custom)).unwrap();
+        assert_eq!(
+            parsed_wb_custom.write_baseline,
+            Some(PathBuf::from("custom-base.json"))
+        );
+
+        // --baseline path.
+        let base_raw: Vec<String> = ["tt-inspect", ".", "--baseline", ".tokentrimmer/baseline.json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_base = Args::try_parse_from(normalize_inspect_argv(base_raw)).unwrap();
+        assert_eq!(
+            parsed_base.baseline,
+            Some(PathBuf::from(".tokentrimmer/baseline.json"))
+        );
+
+        // --write-baseline conflicts with --baseline and --cost-diff.
+        let wb_conflict: Vec<String> = ["tt-inspect", ".", "--write-baseline", "--baseline", "a.json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(Args::try_parse_from(normalize_inspect_argv(wb_conflict)).is_err());
+
+        // Multi-turn cache-aware cost-diff flags.
+        let cd_raw: Vec<String> = [
+            "tt-inspect",
+            ".",
+            "--cost-diff",
+            "--input-tokens",
+            "8000",
+            "--output-tokens",
+            "1200",
+            "--turns",
+            "10",
+            "--cache-hit-rate",
+            "0.85",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed_cd = Args::try_parse_from(normalize_inspect_argv(cd_raw)).unwrap();
+        assert!(parsed_cd.cost_diff);
+        assert_eq!(parsed_cd.input_tokens, Some(8000));
+        assert_eq!(parsed_cd.output_tokens, Some(1200));
+        assert_eq!(parsed_cd.turns, Some(10));
+        assert_eq!(parsed_cd.cache_hit_rate, Some(0.85));
+
+        // Out-of-range --cache-hit-rate and zero --turns are rejected.
+        let bad_rate: Vec<String> = ["tt-inspect", ".", "--cost-diff", "--cache-hit-rate", "1.5"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(Args::try_parse_from(normalize_inspect_argv(bad_rate)).is_err());
+
+        let bad_turns: Vec<String> = ["tt-inspect", ".", "--cost-diff", "--turns", "0"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(Args::try_parse_from(normalize_inspect_argv(bad_turns)).is_err());
+
+        // `tt-inspect init --vscode`.
+        let init_vscode: Vec<String> = ["tt-inspect", "init", "--vscode"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let init_argv = init_argv_if_requested(&init_vscode).unwrap();
+        let parsed_init = InitArgs::try_parse_from(init_argv).unwrap();
+        assert!(parsed_init.vscode);
+        assert!(InitOptions::from(&parsed_init).vscode);
     }
 }

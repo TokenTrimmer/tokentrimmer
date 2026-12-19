@@ -1,8 +1,16 @@
 //! Axum server with SIGTERM/SIGINT graceful shutdown.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::{routing::get, Router};
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, State},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
 use thiserror::Error;
 use tokio::signal;
 
@@ -40,7 +48,38 @@ pub fn build_router(state: anthropic::AppState) -> Router {
         )
         .route("/v1/models", get(models::get_models))
         .route("/health", get(|| async { "ok" }))
+        .route("/__tt/status", get(get_status))
         .with_state(state)
+}
+
+/// Loopback-only live telemetry endpoint (`GET /__tt/status`).
+///
+/// Serves a strictly value-free [`crate::proxy::session::ProxyStatusSnapshot`]
+/// with `Cache-Control: no-store`, refusing both non-loopback bind addresses
+/// and non-loopback peer `ConnectInfo` addresses with `403 Forbidden`.
+async fn get_status(State(state): State<anthropic::AppState>, req: Request<Body>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    let bind_is_loopback = state.config.bind.ip().is_loopback();
+    let peer_is_loopback = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_none_or(|ConnectInfo(addr)| addr.ip().is_loopback());
+
+    if !bind_is_loopback || !peer_is_loopback {
+        return (
+            StatusCode::FORBIDDEN,
+            headers,
+            Json(serde_json::json!({
+                "error": "status endpoint is loopback-only"
+            })),
+        )
+            .into_response();
+    }
+
+    let snapshot = state.log.status_snapshot(&state.config);
+    (StatusCode::OK, headers, Json(snapshot)).into_response()
 }
 
 pub async fn run(config: Config) -> Result<(), ListenerError> {
@@ -63,13 +102,16 @@ pub async fn run(config: Config) -> Result<(), ListenerError> {
         let hud = crate::proxy::tui::HudConfig::from_config(&config);
         crate::proxy::tui::print_startup_banner(listen_addr, &config, log.path(), hud);
     }
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_then_banner(
-            log,
-            config.no_tui,
-            config.session_budget_usd,
-        ))
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_then_banner(
+        log,
+        config.no_tui,
+        config.session_budget_usd,
+    ))
+    .await?;
     Ok(())
 }
 
@@ -145,5 +187,183 @@ mod tests {
         assert_eq!(response.status, 307);
         redirect.assert_calls(1);
         target_request.assert_calls(0);
+    }
+
+    fn make_status_state(bind_ip: std::net::IpAddr) -> (anthropic::AppState, tempfile::TempDir) {
+        use crate::proxy::config::Mode;
+        use crate::proxy::session::{LogLine, RequestDeltaEstimate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+        log.append(&LogLine {
+            timestamp: "2026-12-19T00:00:00Z".into(),
+            mode: "bypass",
+            route: "POST /v1/messages",
+            model: Some("claude-sonnet-4-6"),
+            input_tokens: Some(10_000),
+            output_tokens: Some(250),
+            cost_usd: Some(0.42),
+            preview_cost_usd: None,
+            cache_layer: None,
+            suggested_route: None,
+            suggested_savings_usd: None,
+            realized_savings_usd: None,
+            request_delta_estimate: RequestDeltaEstimate::Unmeasured,
+            trace_id: None,
+            provider_cache_read_tokens: Some(9_100),
+            provider_cache_write_tokens: Some(900),
+            provider_cache_status: Some("hit-and-write"),
+            provider_cache_saved_usd: Some(0.18),
+            cache_write_surcharge_usd: None,
+            cache_miss_cause: Some("system_volatile_line".into()),
+            first_divergent_section: Some("system".into()),
+        })
+        .unwrap();
+        log.record_prefix_diff(
+            "system_volatile_line · block[0] @ byte 142".into(),
+            Some("- PRIVATE_PROMPT_SECRET\n+ PRIVATE_PROMPT_SECRET_2".into()),
+        );
+
+        let cfg = Config::build(
+            31415,
+            bind_ip,
+            Mode::Bypass,
+            Some("tt_live_secret_must_never_leak".into()),
+            true,
+            true,
+            Some(dir.path().to_path_buf()),
+        )
+        .with_session_budget_usd(Some(5.0));
+
+        (
+            anthropic::AppState {
+                config: Arc::new(cfg),
+                http: reqwest::Client::new(),
+                log,
+                prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
+            },
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_returns_value_free_snapshot_on_loopback() {
+        use crate::proxy::session::ProxyStatusSnapshot;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (state, _dir) = make_status_state(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/__tt/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let body_text = resp.text().await.unwrap();
+        assert!(!body_text.contains("PRIVATE_PROMPT_SECRET"));
+        assert!(!body_text.contains("tt_live_secret_must_never_leak"));
+        assert!(!body_text.contains("last_prefix_diff_snippet"));
+
+        let snap: ProxyStatusSnapshot = serde_json::from_str(&body_text).unwrap();
+        assert!(snap.running);
+        assert_eq!(snap.mode, "bypass");
+        assert_eq!(snap.requests, 1);
+        assert!((snap.total_cost_usd - 0.42).abs() < 1e-12);
+        assert_eq!(snap.session_budget_usd, Some(5.0));
+        assert_eq!(snap.top_miss_cause.as_deref(), Some("system_volatile_line"));
+        assert_eq!(
+            snap.last_prefix_diff_summary.as_deref(),
+            Some("system_volatile_line · block[0] @ byte 142")
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_rejects_non_loopback_bind_and_non_loopback_peer_with_403() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        // 1. Non-loopback bind (0.0.0.0) fails closed with 403 even without ConnectInfo.
+        let (non_loopback_bind, _dir1) = make_status_state(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let req = Request::builder()
+            .uri("/__tt/status")
+            .body(Body::empty())
+            .unwrap();
+        let resp = get_status(State(non_loopback_bind), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "status endpoint is loopback-only");
+
+        // 2. Loopback bind + non-loopback peer ConnectInfo fails closed with 403.
+        let (loopback_bind, _dir2) = make_status_state(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let mut remote_peer_req = Request::builder()
+            .uri("/__tt/status")
+            .body(Body::empty())
+            .unwrap();
+        remote_peer_req.extensions_mut().insert(ConnectInfo(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 54321),
+        ));
+        let resp2 = get_status(State(loopback_bind.clone()), remote_peer_req).await;
+        assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp2
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(json2["error"], "status endpoint is loopback-only");
+
+        // 3. Loopback bind + IPv6 loopback peer ConnectInfo succeeds with 200.
+        let mut v6_peer_req = Request::builder()
+            .uri("/__tt/status")
+            .body(Body::empty())
+            .unwrap();
+        v6_peer_req.extensions_mut().insert(ConnectInfo(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 54321),
+        ));
+        let resp3 = get_status(State(loopback_bind.clone()), v6_peer_req).await;
+        assert_eq!(resp3.status(), StatusCode::OK);
+
+        // 4. Loopback bind + missing ConnectInfo (oneshot tests) succeeds with 200.
+        let no_ci_req = Request::builder()
+            .uri("/__tt/status")
+            .body(Body::empty())
+            .unwrap();
+        let resp4 = get_status(State(loopback_bind), no_ci_req).await;
+        assert_eq!(resp4.status(), StatusCode::OK);
     }
 }

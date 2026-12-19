@@ -1,23 +1,25 @@
-//! One-command CI workflow, cost-budget, and pre-commit scaffolder (`tt-inspect init`).
+//! One-command CI workflow, cost-budget, pre-commit, and editor scaffolder (`tt-inspect init`).
 //!
 //! Generates:
 //! - `.tokentrimmer/budgets.toml` (validated against [`crate::budgets::BudgetFile`])
 //! - `.github/workflows/tokentrimmer-inspect.yml` (least-privilege permissions,
-//!   pinned `actions/checkout`, and prebuilt `inspect-v0.8.0` release guidance)
+//!   pinned `actions/checkout`, and prebuilt `inspect-v0.9.0` release guidance)
 //! - `.pre-commit-config.yaml` (when `--pre-commit` is passed; creates or
 //!   cleanly appends the pinned `tt-inspect` hook)
+//! - `.vscode/tasks.json` (when `--vscode` is passed; creates safely without
+//!   clobbering existing tasks unless `--force` is set)
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Release tag advertised in the scaffolded GitHub Actions workflow and
 /// pre-commit hook config.
-pub const DEFAULT_RELEASE_TAG: &str = "inspect-v0.8.0";
+pub const DEFAULT_RELEASE_TAG: &str = "inspect-v0.9.0";
 
 /// Verified SHA-256 digest for `tt-inspect-linux-x86_64.tar.gz` on
 /// [`DEFAULT_RELEASE_TAG`] (for `ubuntu-latest` GitHub Actions runners).
 pub const DEFAULT_LINUX_RELEASE_SHA256: &str =
-    "5f9af9175ba95fa34b6aad679ed6f1406a8950962fa34ab6f36d9eec12bf012b";
+    "1615c4a35608da616977d302e2cfab90ad9cbe44bd6858806a02bcdc4f27b8ad";
 
 /// Pinned `actions/checkout` commit SHA used in scaffolded workflows.
 pub const PINNED_CHECKOUT_ACTION: &str =
@@ -32,7 +34,9 @@ pub const PINNED_INSPECT_ACTION: &str =
 
 const SKIP_DIRS: &[&str] = &["node_modules", "target", ".git", "dist", "build", ".venv"];
 
-const SOURCE_EXTENSIONS: &[&str] = &["py", "ts", "tsx", "js", "jsx"];
+const SOURCE_EXTENSIONS: &[&str] = &["py", "ts", "tsx", "js", "jsx", "mjs", "cjs"];
+
+const MANIFEST_FILES: &[&str] = &["package.json", "pyproject.toml", "requirements.txt"];
 
 /// Maximum single source file size inspected during provider auto-detection (2 MiB).
 const MAX_DETECT_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -69,6 +73,58 @@ impl DetectedProvider {
     }
 }
 
+/// Expanded LLM SDK, framework, CI, and editor footprint detected in a repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetectedStack {
+    pub anthropic: bool,
+    pub openai: bool,
+    pub gemini: bool,
+    pub vercel_ai: bool,
+    pub langgraph: bool,
+    pub has_gitlab_ci: bool,
+    pub has_vscode_dir: bool,
+}
+
+impl DetectedStack {
+    /// Collapse the Anthropic/OpenAI flags into the legacy [`DetectedProvider`] enum.
+    #[must_use]
+    pub fn provider(&self) -> DetectedProvider {
+        match (self.anthropic, self.openai) {
+            (true, true) => DetectedProvider::Both,
+            (true, false) => DetectedProvider::Anthropic,
+            (false, true) => DetectedProvider::Openai,
+            (false, false) => DetectedProvider::None,
+        }
+    }
+
+    /// Return all detected LLM SDK / framework tags in deterministic order.
+    #[must_use]
+    pub fn sdk_labels(&self) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.anthropic {
+            labels.push("anthropic");
+        }
+        if self.openai {
+            labels.push("openai");
+        }
+        if self.gemini {
+            labels.push("gemini");
+        }
+        if self.vercel_ai {
+            labels.push("vercel-ai");
+        }
+        if self.langgraph {
+            labels.push("langgraph");
+        }
+        labels
+    }
+
+    /// True if all five SDK/framework flags have already been discovered.
+    fn all_sdks_detected(&self) -> bool {
+        self.anthropic && self.openai && self.gemini && self.vercel_ai && self.langgraph
+    }
+}
+
 /// Repository visibility mode for `--visibility`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoVisibility {
@@ -90,6 +146,7 @@ pub struct InitOptions {
     pub max_pr_delta_usd: f64,
     pub max_call_usd: f64,
     pub pre_commit: bool,
+    pub vscode: bool,
     pub force: bool,
     pub dry_run: bool,
 }
@@ -104,6 +161,7 @@ impl Default for InitOptions {
             max_pr_delta_usd: 5.0,
             max_call_usd: 0.25,
             pre_commit: false,
+            vscode: false,
             force: false,
             dry_run: false,
         }
@@ -150,7 +208,22 @@ pub struct PlannedFile {
 #[derive(Debug, Clone)]
 pub struct InitOutcome {
     pub provider: DetectedProvider,
+    pub stack: DetectedStack,
     pub files: Vec<PlannedFile>,
+}
+
+/// Scan `root` recursively (skipping `node_modules`, `target`, `.git`, `dist`,
+/// `build`, and `.venv`) to detect LLM SDKs (Anthropic, OpenAI, Gemini,
+/// Vercel AI SDK, LangGraph / LangChain), `.gitlab-ci.yml`, and `.vscode/`.
+#[must_use]
+pub fn detect_stack(root: &Path) -> DetectedStack {
+    let mut stack = DetectedStack {
+        has_gitlab_ci: root.join(".gitlab-ci.yml").is_file(),
+        has_vscode_dir: root.join(".vscode").is_dir(),
+        ..Default::default()
+    };
+    scan_dir_for_stack(root, &mut stack);
+    stack
 }
 
 /// Scan `root` recursively (skipping `node_modules`, `target`, `.git`, `dist`,
@@ -158,20 +231,11 @@ pub struct InitOutcome {
 /// `.py`/`.ts`/`.tsx`/`.js`/`.jsx` files.
 #[must_use]
 pub fn detect_providers(root: &Path) -> DetectedProvider {
-    let mut found_anthropic = false;
-    let mut found_openai = false;
-    scan_dir_for_providers(root, &mut found_anthropic, &mut found_openai);
-
-    match (found_anthropic, found_openai) {
-        (true, true) => DetectedProvider::Both,
-        (true, false) => DetectedProvider::Anthropic,
-        (false, true) => DetectedProvider::Openai,
-        (false, false) => DetectedProvider::None,
-    }
+    detect_stack(root).provider()
 }
 
-fn scan_dir_for_providers(dir: &Path, found_anthropic: &mut bool, found_openai: &mut bool) {
-    if *found_anthropic && *found_openai {
+fn scan_dir_for_stack(dir: &Path, stack: &mut DetectedStack) {
+    if stack.all_sdks_detected() {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -181,7 +245,7 @@ fn scan_dir_for_providers(dir: &Path, found_anthropic: &mut bool, found_openai: 
     paths.sort();
 
     for path in paths {
-        if *found_anthropic && *found_openai {
+        if stack.all_sdks_detected() {
             return;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -196,28 +260,54 @@ fn scan_dir_for_providers(dir: &Path, found_anthropic: &mut bool, found_openai: 
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| SKIP_DIRS.contains(&name));
             if !skip {
-                scan_dir_for_providers(&path, found_anthropic, found_openai);
+                scan_dir_for_stack(&path, stack);
             }
             continue;
         }
         if !meta.is_file() || meta.len() > MAX_DETECT_FILE_BYTES {
             continue;
         }
-        let is_supported = path
+
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_manifest = MANIFEST_FILES.contains(&file_name);
+        let is_source = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext));
-        if !is_supported {
+
+        if !is_source && !is_manifest {
             continue;
         }
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if !*found_anthropic && looks_like_anthropic(&content) {
-            *found_anthropic = true;
-        }
-        if !*found_openai && looks_like_openai(&content) {
-            *found_openai = true;
+
+        if is_source {
+            if !stack.anthropic && looks_like_anthropic(&content) {
+                stack.anthropic = true;
+            }
+            if !stack.openai && looks_like_openai(&content) {
+                stack.openai = true;
+            }
+            if !stack.gemini && looks_like_gemini(&content) {
+                stack.gemini = true;
+            }
+            if !stack.vercel_ai && looks_like_vercel_ai_source(&content) {
+                stack.vercel_ai = true;
+            }
+            if !stack.langgraph && looks_like_langgraph(&content) {
+                stack.langgraph = true;
+            }
+        } else if is_manifest {
+            if !stack.gemini && looks_like_gemini(&content) {
+                stack.gemini = true;
+            }
+            if !stack.vercel_ai && looks_like_vercel_ai_manifest(&content, file_name) {
+                stack.vercel_ai = true;
+            }
+            if !stack.langgraph && looks_like_langgraph(&content) {
+                stack.langgraph = true;
+            }
         }
     }
 }
@@ -241,9 +331,41 @@ fn looks_like_openai(source: &str) -> bool {
         || source.contains("AsyncOpenAI")
 }
 
-fn resolve_provider(opts: &InitOptions) -> DetectedProvider {
+fn looks_like_gemini(source: &str) -> bool {
+    source.contains("@google/genai")
+        || source.contains("@google/generative-ai")
+        || source.contains("google-genai")
+        || source.contains("google.generativeai")
+        || source.contains("from google import genai")
+}
+
+fn looks_like_vercel_ai_source(source: &str) -> bool {
+    source.contains("@ai-sdk/")
+        || source.contains("from \"ai\"")
+        || source.contains("from 'ai'")
+        || source.contains("require(\"ai\")")
+        || source.contains("require('ai')")
+        || source.contains("import(\"ai\")")
+        || source.contains("import('ai')")
+}
+
+fn looks_like_vercel_ai_manifest(content: &str, file_name: &str) -> bool {
+    if file_name != "package.json" {
+        return false;
+    }
+    content.contains("@ai-sdk/") || content.contains("\"ai\":")
+}
+
+fn looks_like_langgraph(source: &str) -> bool {
+    source.contains("langgraph")
+        || source.contains("@langchain/")
+        || source.contains("from langchain")
+        || source.contains("import langchain")
+}
+
+fn resolve_provider(opts: &InitOptions, stack: &DetectedStack) -> DetectedProvider {
     match opts.provider {
-        ProviderChoice::Auto => detect_providers(&opts.path),
+        ProviderChoice::Auto => stack.provider(),
         ProviderChoice::Anthropic => DetectedProvider::Anthropic,
         ProviderChoice::Openai => DetectedProvider::Openai,
         ProviderChoice::Both => DetectedProvider::Both,
@@ -262,23 +384,57 @@ fn format_usd_toml(value: f64) -> String {
 /// [`crate::budgets::BudgetFile`].
 #[must_use]
 pub fn render_budgets_toml(opts: &InitOptions, provider: DetectedProvider) -> String {
+    render_budgets_toml_for_stack(opts, provider, &DetectedStack::default())
+}
+
+/// Render a strict-schema `.tokentrimmer/budgets.toml` with tailored comments
+/// for any additionally detected Gemini, Vercel AI SDK, or LangGraph stacks.
+#[must_use]
+pub fn render_budgets_toml_for_stack(
+    opts: &InitOptions,
+    provider: DetectedProvider,
+    stack: &DetectedStack,
+) -> String {
     let max_pr_delta = format_usd_toml(opts.max_pr_delta_usd);
     let max_call = format_usd_toml(opts.max_call_usd);
 
-    let provider_tip = match provider {
-        DetectedProvider::Anthropic => {
-            "# Detected SDK: Anthropic (check cache_control breakpoints & tool ordering with `tt-inspect .`)."
-        }
-        DetectedProvider::Openai => {
-            "# Detected SDK: OpenAI (check prompt_cache_key & long static system prefixes with `tt-inspect .`)."
-        }
-        DetectedProvider::Both => {
-            "# Detected SDKs: Anthropic + OpenAI (check prompt caching & tool stability across both with `tt-inspect .`)."
-        }
+    let mut tip_lines: Vec<&'static str> = Vec::new();
+    match provider {
+        DetectedProvider::Anthropic => tip_lines.push(
+            "# Detected SDK: Anthropic (check cache_control breakpoints & tool ordering with `tt-inspect .`).",
+        ),
+        DetectedProvider::Openai => tip_lines.push(
+            "# Detected SDK: OpenAI (check prompt_cache_key & long static system prefixes with `tt-inspect .`).",
+        ),
+        DetectedProvider::Both => tip_lines.push(
+            "# Detected SDKs: Anthropic + OpenAI (check prompt caching & tool stability across both with `tt-inspect .`).",
+        ),
         DetectedProvider::None => {
-            "# Provider auto-detection found no Anthropic/OpenAI SDK imports yet; using generic defaults."
+            if !stack.gemini && !stack.vercel_ai && !stack.langgraph {
+                tip_lines.push(
+                    "# Provider auto-detection found no LLM SDK imports yet; using generic defaults.",
+                );
+            }
         }
-    };
+    }
+
+    if stack.gemini {
+        tip_lines.push(
+            "# Detected SDK: Gemini (check cached content TTL & implicit prompt caching with `tt-inspect .`).",
+        );
+    }
+    if stack.vercel_ai {
+        tip_lines.push(
+            "# Detected SDK: Vercel AI SDK (check maxSteps / stopWhen tool-step bounds & Anthropic providerOptions caching with `tt-inspect .`).",
+        );
+    }
+    if stack.langgraph {
+        tip_lines.push(
+            "# Detected SDK: LangGraph / LangChain (check recursion_limit bounds & agent loop tripwires with `tt-inspect .`).",
+        );
+    }
+
+    let provider_tips = tip_lines.join("\n");
 
     let warn_only_line = if opts.advisory {
         "warn_only = true\n"
@@ -288,7 +444,7 @@ pub fn render_budgets_toml(opts: &InitOptions, provider: DetectedProvider) -> St
 
     format!(
         "# Generated by `tt-inspect init` (strict schema — unknown keys fail loudly).\n\
-         {provider_tip}\n\
+         {provider_tips}\n\
          \n\
          [global]\n\
          # Ceiling on the whole-PR net projected per-call cost delta (USD).\n\
@@ -299,6 +455,54 @@ pub fn render_budgets_toml(opts: &InitOptions, provider: DetectedProvider) -> St
          [globs.\"src/**\"]\n\
          max_call_usd = {max_call}\n"
     )
+}
+
+/// Render `.vscode/tasks.json` for running `tt-inspect .` from VS Code / Cursor.
+#[must_use]
+pub fn render_vscode_tasks_json() -> String {
+    r#"{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "TokenTrimmer: Inspect workspace",
+      "type": "shell",
+      "command": "tt-inspect",
+      "args": ["."],
+      "group": "test",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "TokenTrimmer: Preview auto-fixes",
+      "type": "shell",
+      "command": "tt-inspect",
+      "args": [".", "--fix-dry-run"],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    }
+  ]
+}
+"#
+    .to_string()
+}
+
+/// Concise editor LSP integration guidance printed when `--vscode` is passed
+/// (or when `.vscode/` is detected).
+#[must_use]
+pub fn format_lsp_guidance() -> &'static str {
+    "Editor LSP tip: point your LSP client (VS Code / Cursor / Neovim / Zed) at `tt-inspect lsp` (stdio JSON-RPC 2.0) for real-time diagnostics, model pricing hovers, AST quick fixes, and inline `tt-inspect-ignore` actions."
+}
+
+/// Concise GitLab CI integration snippet printed when `.gitlab-ci.yml` is detected.
+#[must_use]
+pub fn format_gitlab_ci_tip() -> &'static str {
+    "Detected .gitlab-ci.yml — add a TokenTrimmer Inspect job:\n  tokentrimmer-inspect:\n    script:\n      - tt-inspect . --fail-on high\n      - tt-inspect . --cost-diff --base \"$CI_MERGE_REQUEST_DIFF_BASE_SHA\" --budget-file .tokentrimmer/budgets.toml"
 }
 
 /// Render a least-privilege `.github/workflows/tokentrimmer-inspect.yml`.
@@ -467,20 +671,27 @@ pub fn scaffold(opts: &InitOptions) -> anyhow::Result<InitOutcome> {
         );
     }
 
-    let provider = resolve_provider(opts);
-    let budgets_content = render_budgets_toml(opts, provider);
+    let stack = detect_stack(&opts.path);
+    let provider = resolve_provider(opts, &stack);
+    let budgets_content = render_budgets_toml_for_stack(opts, provider, &stack);
     // Sanity-check that our generated TOML always parses under the strict schema.
     let _: crate::budgets::BudgetFile = toml::from_str(&budgets_content)
         .map_err(|e| anyhow::anyhow!("generated budgets.toml failed schema validation: {e}"))?;
     let workflow_content = render_workflow_yml(opts, provider);
 
-    let candidates = [
+    let mut candidates = vec![
         (PathBuf::from(".tokentrimmer/budgets.toml"), budgets_content),
         (
             PathBuf::from(".github/workflows/tokentrimmer-inspect.yml"),
             workflow_content,
         ),
     ];
+    if opts.vscode {
+        candidates.push((
+            PathBuf::from(".vscode/tasks.json"),
+            render_vscode_tasks_json(),
+        ));
+    }
 
     let mut files = Vec::with_capacity(candidates.len() + usize::from(opts.pre_commit));
     for (relative_path, content) in candidates {
@@ -565,7 +776,11 @@ pub fn scaffold(opts: &InitOptions) -> anyhow::Result<InitOutcome> {
         });
     }
 
-    Ok(InitOutcome { provider, files })
+    Ok(InitOutcome {
+        provider,
+        stack,
+        files,
+    })
 }
 
 #[cfg(test)]
@@ -666,9 +881,9 @@ mod tests {
         assert!(!wf.contains("security-events: write"));
         assert!(wf.contains("fail-on-cost-increase: true"));
         assert!(wf.contains("changed-only: 'true'"));
-        assert!(wf.contains("release-tag: inspect-v0.8.0"));
+        assert!(wf.contains("release-tag: inspect-v0.9.0"));
         assert!(wf.contains(
-            "release-sha256: 5f9af9175ba95fa34b6aad679ed6f1406a8950962fa34ab6f36d9eec12bf012b"
+            "release-sha256: 1615c4a35608da616977d302e2cfab90ad9cbe44bd6858806a02bcdc4f27b8ad"
         ));
         assert!(wf.contains("3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351"));
         assert!(wf.contains("SHA256SUMS.txt"));
@@ -842,5 +1057,124 @@ mod tests {
         let overwritten = fs::read_to_string(&existing_pc).unwrap();
         assert!(!overwritten.contains("ruff-pre-commit"));
         assert!(overwritten.contains("- id: tt-inspect"));
+    }
+
+    #[test]
+    fn stack_detection_identifies_gemini_vercel_langgraph_gitlab_and_vscode() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join(".vscode")).unwrap();
+        fs::write(dir.path().join(".gitlab-ci.yml"), "stages:\n  - test\n").unwrap();
+        fs::write(
+            dir.path().join("src/gemini_agent.ts"),
+            "import { GoogleGenAI } from '@google/genai';\nimport { generateText } from 'ai';\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/graph.py"),
+            "from langgraph.graph import StateGraph\n",
+        )
+        .unwrap();
+
+        let stack = detect_stack(dir.path());
+        assert!(!stack.anthropic);
+        assert!(!stack.openai);
+        assert!(stack.gemini);
+        assert!(stack.vercel_ai);
+        assert!(stack.langgraph);
+        assert!(stack.has_gitlab_ci);
+        assert!(stack.has_vscode_dir);
+        assert_eq!(stack.provider(), DetectedProvider::None);
+        assert_eq!(stack.sdk_labels(), vec!["gemini", "vercel-ai", "langgraph"]);
+
+        let outcome = scaffold(&InitOptions {
+            path: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(outcome.stack, stack);
+
+        let budgets_path = dir.path().join(".tokentrimmer/budgets.toml");
+        let budgets_text = fs::read_to_string(&budgets_path).unwrap();
+        assert!(budgets_text.contains("Detected SDK: Gemini"), "{budgets_text}");
+        assert!(
+            budgets_text.contains("Detected SDK: Vercel AI SDK"),
+            "{budgets_text}"
+        );
+        assert!(
+            budgets_text.contains("Detected SDK: LangGraph / LangChain"),
+            "{budgets_text}"
+        );
+        // Must still validate under strict schema.
+        BudgetFile::load(&budgets_path).expect("strict budgets.toml with stack tips must parse");
+    }
+
+    #[test]
+    fn stack_detection_reads_python_and_js_manifests_for_gemini_vercel_and_langgraph() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("requirements.txt"),
+            "google-genai>=1.0.0\nlanggraph>=0.2.0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies": {"@ai-sdk/anthropic": "^1.0.0", "@langchain/core": "^0.3.0"}}"#,
+        )
+        .unwrap();
+
+        let stack = detect_stack(dir.path());
+        assert!(stack.gemini);
+        assert!(stack.vercel_ai);
+        assert!(stack.langgraph);
+    }
+
+    #[test]
+    fn vscode_flag_scaffolds_valid_tasks_json_respecting_skip_and_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = scaffold(&InitOptions {
+            path: dir.path().to_path_buf(),
+            vscode: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(outcome.files.len(), 3);
+        assert_eq!(
+            outcome.files[2].relative_path,
+            PathBuf::from(".vscode/tasks.json")
+        );
+        assert_eq!(outcome.files[2].status, FileStatus::Created);
+
+        let tasks_path = dir.path().join(".vscode/tasks.json");
+        let tasks_raw = fs::read_to_string(&tasks_path).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&tasks_raw).expect("valid .vscode/tasks.json");
+        assert_eq!(parsed["version"], "2.0.0");
+        assert_eq!(parsed["tasks"][0]["command"], "tt-inspect");
+        assert_eq!(parsed["tasks"][0]["args"][0], ".");
+
+        // Second run without --force skips existing .vscode/tasks.json.
+        fs::write(&tasks_path, "{\"custom\": true}\n").unwrap();
+        let skipped = scaffold(&InitOptions {
+            path: dir.path().to_path_buf(),
+            vscode: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(skipped.files[2].status, FileStatus::SkippedExisting);
+        assert!(fs::read_to_string(&tasks_path).unwrap().contains("custom"));
+
+        // With --force overwrites cleanly.
+        let forced = scaffold(&InitOptions {
+            path: dir.path().to_path_buf(),
+            vscode: true,
+            force: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(forced.files[2].status, FileStatus::Overwritten);
+        assert!(fs::read_to_string(&tasks_path)
+            .unwrap()
+            .contains("tt-inspect"));
     }
 }

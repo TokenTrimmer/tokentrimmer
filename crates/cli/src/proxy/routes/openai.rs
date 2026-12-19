@@ -206,6 +206,7 @@ mod tests {
             provider_cache_write_tokens: None,
             provider_cache_status: None,
             provider_cache_saved_usd: None,
+            cache_write_surcharge_usd: None,
             cache_miss_cause: None,
             first_divergent_section: None,
         })
@@ -281,6 +282,7 @@ mod tests {
             provider_cache_write_tokens: None,
             provider_cache_status: Some("hit"),
             provider_cache_saved_usd: Some(0.0135),
+            cache_write_surcharge_usd: None,
             cache_miss_cause: None,
             first_divergent_section: None,
         })

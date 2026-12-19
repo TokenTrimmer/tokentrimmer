@@ -234,6 +234,7 @@ mod tests {
             models: vec![],
             unknown_models: vec![],
             net_projected_usd: net,
+            net_projected_cached_usd: net,
             added_calls: calls,
         }
     }

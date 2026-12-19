@@ -92,6 +92,36 @@ enum Command {
         /// violation. A missing/malformed file is a hard error (money gate).
         #[arg(long, value_name = "PATH")]
         budget_file: Option<std::path::PathBuf>,
+        /// In `--cost-diff` mode, override representative input tokens per call.
+        #[arg(long, value_name = "N", value_parser = parse_positive_count)]
+        input_tokens: Option<u32>,
+        /// In `--cost-diff` mode, override representative output tokens per call.
+        #[arg(long, value_name = "N", value_parser = parse_positive_count)]
+        output_tokens: Option<u32>,
+        /// In `--cost-diff` mode, override number of turns per projected session (`>= 1`).
+        #[arg(long, value_name = "N", value_parser = parse_positive_count)]
+        turns: Option<u32>,
+        /// In `--cost-diff` mode, override prompt-cache hit fraction (`0.0..=1.0`).
+        #[arg(long, value_name = "RATE", value_parser = parse_unit_rate)]
+        cache_hit_rate: Option<f64>,
+        /// Write a deterministic finding baseline snapshot (defaults to
+        /// `.tokentrimmer/baseline.json`) and exit 0.
+        #[arg(
+            long,
+            value_name = "PATH",
+            num_args = 0..=1,
+            default_missing_value = tt_inspect_cli::baseline::DEFAULT_BASELINE_PATH,
+            conflicts_with_all = ["cost_diff", "suggest_plan", "baseline", "fix", "fix_dry_run"]
+        )]
+        write_baseline: Option<std::path::PathBuf>,
+        /// Suppress findings already present in a baseline snapshot (ratchet mode);
+        /// fails closed if the file is missing, unreadable, or invalid.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = ["cost_diff", "suggest_plan", "write_baseline"]
+        )]
+        baseline: Option<std::path::PathBuf>,
         /// Suggest-plan mode: scan `path` for model strings, generate cheaper-model
         /// route suggestions via the preview engine, and emit a skeleton
         /// `PlanInput` JSON with `proposed_routes` pre-filled.
@@ -713,6 +743,19 @@ enum ProxyAction {
         #[arg(long, value_name = "DIR")]
         session_log: Option<PathBuf>,
     },
+    /// Query a running local `tt proxy` loopback instance (`GET /__tt/status`)
+    /// and print a compact statusline (for Claude Code, tmux, Starship) or JSON.
+    Status {
+        /// Loopback port of the running `tt proxy` instance (default: 31415).
+        #[arg(long, default_value_t = tt_cli::proxy::status::DEFAULT_STATUS_PORT)]
+        port: u16,
+        /// Loopback host of the running `tt proxy` instance (default: 127.0.0.1).
+        #[arg(long, default_value = tt_cli::proxy::status::DEFAULT_STATUS_HOST)]
+        host: String,
+        /// Output format: `statusline` (default) or `json`.
+        #[arg(long, value_enum, default_value_t = tt_cli::proxy::status::StatusFormat::Statusline)]
+        format: tt_cli::proxy::status::StatusFormat,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1120,6 +1163,12 @@ async fn main() -> anyhow::Result<()> {
             base,
             fail_on_cost_increase,
             budget_file,
+            input_tokens,
+            output_tokens,
+            turns,
+            cache_hit_rate,
+            write_baseline,
+            baseline,
             suggest_plan,
             from_db,
             org,
@@ -1136,18 +1185,28 @@ async fn main() -> anyhow::Result<()> {
                 && !suggest_plan
                 && !fix
                 && !fix_dry_run
+                && write_baseline.is_none()
+                && baseline.is_none()
                 && changed_only.is_none()
                 && changed_files_only.is_none()
                 && !staged
             {
                 tt_inspect_cli::lsp::run_stdio()?;
             } else if cost_diff {
+                let overrides = tt_inspect_cli::cost_diff::CostProfileOverrides {
+                    input_tokens,
+                    output_tokens,
+                    turns,
+                    cache_hit_rate,
+                };
                 run_cost_diff(
                     &path,
                     &base,
                     output.as_deref(),
+                    format.as_deref(),
                     fail_on_cost_increase,
                     budget_file.as_deref(),
+                    overrides,
                 )?;
             } else if suggest_plan {
                 run_suggest_plan(
@@ -1177,6 +1236,8 @@ async fn main() -> anyhow::Result<()> {
                     fix_dry_run,
                     default_max_tokens,
                     diff_target.as_ref(),
+                    write_baseline.as_deref(),
+                    baseline.as_deref(),
                 )?;
             }
         }
@@ -1345,8 +1406,9 @@ async fn main() -> anyhow::Result<()> {
                 cost::{CostControlBackend, HttpCostBackend},
                 resources::{cost_ledger, inspect_baseline},
                 tools::{
-                    budget_cache_health, cost_control, find_route_for, fix_prompt_cache_payload,
-                    inspect_diff, inspect_prompt_cache, lookup_semantic_cache, preview_cost,
+                    budget_cache_health, compare_model_pricing, cost_control, find_route_for,
+                    fix_prompt_cache_payload, inspect_diff, inspect_prompt_cache,
+                    lookup_semantic_cache, preview_cost,
                 },
                 Server,
             };
@@ -1369,6 +1431,9 @@ async fn main() -> anyhow::Result<()> {
             server
                 .tools
                 .register(Box::new(find_route_for::FindRouteForTool));
+            server
+                .tools
+                .register(Box::new(compare_model_pricing::CompareModelPricingTool));
             server
                 .tools
                 .register(Box::new(inspect_diff::InspectDiffTool));
@@ -1875,6 +1940,12 @@ async fn main() -> anyhow::Result<()> {
             ..
         } => {
             tt_cli::proxy::report::run_to_output(days, today, format, session_log, output)?;
+        }
+        Command::Proxy {
+            action: Some(ProxyAction::Status { port, host, format }),
+            ..
+        } => {
+            tt_cli::proxy::status::run_status(&host, port, format).await?;
         }
         Command::Proxy {
             port,
@@ -3314,6 +3385,30 @@ fn parse_positive_u32(raw: &str) -> Result<u32, String> {
     Ok(val)
 }
 
+fn parse_positive_count(raw: &str) -> Result<u32, String> {
+    let val: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid integer '{raw}' (expected positive integer >= 1)"))?;
+    if val == 0 {
+        return Err("value must be >= 1".to_string());
+    }
+    Ok(val)
+}
+
+fn parse_unit_rate(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid float '{raw}' (expected number between 0.0 and 1.0)"))?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(format!(
+            "cache-hit-rate must be between 0.0 and 1.0 (got '{raw}')"
+        ));
+    }
+    Ok(val)
+}
+
 /// Output format for `tt inspect` findings (and markdown/JSON for `--cost-diff`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -3469,7 +3564,10 @@ where
         .skip(1)
         .filter(|a| !a.starts_with('-'))
         .collect();
-    matches!(non_flag.as_slice(), [sub, action, ..] if sub.as_str() == "proxy" && action.as_str() == "report")
+    matches!(
+        non_flag.as_slice(),
+        [sub, action, ..] if sub.as_str() == "proxy" && matches!(action.as_str(), "report" | "status")
+    )
 }
 
 /// Decide whether `tt mcp` is running over stdio (the default transport, and
@@ -3552,7 +3650,13 @@ fn run_inspect(
     fix_dry_run: bool,
     default_max_tokens: Option<u32>,
     diff_target: Option<&tt_inspect_cli::git_diff::DiffTarget>,
+    write_baseline: Option<&std::path::Path>,
+    baseline_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    use tt_inspect_cli::baseline::{
+        apply_baseline, build_baseline, load_baseline, resolve_baseline_root,
+        write_baseline as persist_baseline,
+    };
     use tt_inspect_cli::fix::{
         format_dry_run_output, format_fix_summary, sarif_fixes_from_report, FixMode, FixOptions,
     };
@@ -3565,6 +3669,22 @@ fn run_inspect(
     let diff_scope = diff_target
         .map(|target| GitDiffScope::collect(&path_bufs, target))
         .transpose()?;
+
+    if let Some(target_path) = write_baseline {
+        let findings = scan_paths_scoped(&path_bufs, diff_scope.as_ref());
+        let root = resolve_baseline_root(&path_bufs);
+        let snapshot = build_baseline(&findings, &root);
+        persist_baseline(target_path, &snapshot)?;
+        tt_cli::ui::note(&format!(
+            "wrote baseline with {} finding(s) across {} unique fingerprint(s) to {}",
+            findings.len(),
+            snapshot.entries.len(),
+            target_path.display()
+        ));
+        return Ok(());
+    }
+
+    let loaded_baseline = baseline_path.map(load_baseline).transpose()?;
 
     if fix_dry_run {
         let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::DryRun, fix_opts)?;
@@ -3590,12 +3710,26 @@ fn run_inspect(
 
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
-    let findings = if fix {
+    let scanned_findings = if fix {
         let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::Apply, fix_opts)?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
         scan_paths_scoped(&path_bufs, diff_scope.as_ref())
+    };
+
+    let findings = if let Some(ref baseline) = loaded_baseline {
+        let root = resolve_baseline_root(&path_bufs);
+        let filtered = apply_baseline(scanned_findings, baseline, &root);
+        if filtered.suppressed_count > 0 || filtered.resolved_count > 0 {
+            eprintln!(
+                "baseline: {} suppressed · {} resolved (run --write-baseline to ratchet)",
+                filtered.suppressed_count, filtered.resolved_count
+            );
+        }
+        filtered.remaining
+    } else {
+        scanned_findings
     };
 
     let formatted = match out_format {
@@ -3738,8 +3872,10 @@ fn run_cost_diff(
     path: &str,
     base: &str,
     output: Option<&str>,
+    format: Option<&str>,
     fail_on_cost_increase: bool,
     budget_file: Option<&std::path::Path>,
+    overrides: tt_inspect_cli::cost_diff::CostProfileOverrides,
 ) -> anyhow::Result<()> {
     use std::process::Command as ProcCommand;
 
@@ -3770,7 +3906,7 @@ fn run_cost_diff(
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
         .unwrap_or_else(|| PathBuf::from(path));
-    let profile = tt_cli::cost_diff::CostProfile::load_from_repo(&repo_root);
+    let profile = tt_cli::cost_diff::CostProfile::load_from_repo(&repo_root).with_overrides(overrides);
 
     let report = tt_cli::cost_diff::analyze_with_profile(&diff_text, &profile);
 
@@ -3787,7 +3923,12 @@ fn run_cost_diff(
         None => (Vec::new(), false),
     };
 
-    let formatted = match output_format_for(output) {
+    let cost_diff_fmt = if let Some(fmt) = format {
+        inspect_output_format(Some(fmt), output)?
+    } else {
+        output_format_for(output)
+    };
+    let formatted = match cost_diff_fmt {
         OutputFormat::Json => serde_json::to_string_pretty(&report)
             .unwrap_or_else(|e| format!("{{\"error\":\"serialize: {e}\"}}")),
         // Non-JSON findings formats are not cost-diff formats; `output_format_for`
@@ -4777,6 +4918,10 @@ mod mcp_install_cli_flag_tests {
         assert!(proxy_report_emits_to_stdout([
             "tt", "proxy", "report", "--format", "json"
         ]));
+        assert!(proxy_report_emits_to_stdout([
+            "tt", "proxy", "status", "--format", "statusline"
+        ]));
+        assert!(proxy_report_emits_to_stdout(["tt", "proxy", "status"]));
         assert!(!proxy_report_emits_to_stdout([
             "tt", "proxy", "--mode", "bypass"
         ]));
@@ -4785,5 +4930,70 @@ mod mcp_install_cli_flag_tests {
         assert!(!mcp_runs_over_stdio([
             "tt", "mcp", "install", "--client", "cursor"
         ]));
+    }
+
+    #[test]
+    fn proxy_status_and_inspect_v010_flags_parse_cleanly() {
+        let status_cli = Cli::try_parse_from([
+            "tt", "proxy", "status", "--port", "41234", "--host", "localhost", "--format", "json",
+        ])
+        .expect("tt proxy status flags must parse");
+        match status_cli.command {
+            Command::Proxy {
+                action: Some(ProxyAction::Status { port, host, format }),
+                ..
+            } => {
+                assert_eq!(port, 41234);
+                assert_eq!(host, "localhost");
+                assert_eq!(format, tt_cli::proxy::status::StatusFormat::Json);
+            }
+            _ => panic!("expected Command::Proxy Status"),
+        }
+
+        let wb_cli = Cli::try_parse_from(["tt", "inspect", ".", "--write-baseline"])
+            .expect("tt inspect --write-baseline must parse with default path");
+        match wb_cli.command {
+            Command::Inspect { write_baseline, .. } => {
+                assert_eq!(
+                    write_baseline.as_deref(),
+                    Some(std::path::Path::new(
+                        tt_inspect_cli::baseline::DEFAULT_BASELINE_PATH
+                    ))
+                );
+            }
+            _ => panic!("expected Command::Inspect"),
+        }
+
+        let cd_cli = Cli::try_parse_from([
+            "tt",
+            "inspect",
+            "--cost-diff",
+            "--input-tokens",
+            "4000",
+            "--output-tokens",
+            "800",
+            "--turns",
+            "6",
+            "--cache-hit-rate",
+            "0.85",
+        ])
+        .expect("tt inspect --cost-diff multi-turn flags must parse");
+        match cd_cli.command {
+            Command::Inspect {
+                cost_diff,
+                input_tokens,
+                output_tokens,
+                turns,
+                cache_hit_rate,
+                ..
+            } => {
+                assert!(cost_diff);
+                assert_eq!(input_tokens, Some(4000));
+                assert_eq!(output_tokens, Some(800));
+                assert_eq!(turns, Some(6));
+                assert_eq!(cache_hit_rate, Some(0.85));
+            }
+            _ => panic!("expected Command::Inspect"),
+        }
     }
 }

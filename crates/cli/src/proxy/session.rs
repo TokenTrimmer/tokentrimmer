@@ -1,14 +1,20 @@
 //! Per-session cost rollup. Appends one JSONL line per response; aggregates
 //! totals for the Ctrl-C banner.
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use axum::http::HeaderMap;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::proxy::config::Config;
+
+const MAX_CACHE_MISS_CAUSE_KEYS: usize = 32;
+const MAX_CACHE_MISS_CAUSE_LEN: usize = 64;
 
 const BASELINE_COST_HEADER: &str = "x-tokentrimmer-baseline-cost-usd";
 const COST_HEADER: &str = "x-tokentrimmer-cost-usd";
@@ -179,8 +185,23 @@ fn non_empty_string_header(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[derive(Debug, Default, Clone)]
+fn sanitize_miss_cause_key(raw: &str) -> Option<String> {
+    let head = raw
+        .trim()
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    let sanitized: String = head
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(MAX_CACHE_MISS_CAUSE_LEN)
+        .collect();
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+#[derive(Debug, Clone)]
 pub struct Rollup {
+    pub started_at: DateTime<Utc>,
     pub requests: u32,
     pub total_cost_usd: f64,
     /// Compatibility rollup of the legacy positive-only `realized_savings_usd`
@@ -199,11 +220,48 @@ pub struct Rollup {
     pub provider_cache_writes: u32,
     pub provider_cache_thrash_events: u32,
     pub provider_cache_saved_usd: f64,
+    /// Cumulative extra USD paid above uncached baseline due to prompt-cache
+    /// write surcharges when cache reads did not pay back the write premium.
+    pub thrash_write_surcharge_usd: f64,
+    /// Bounded tally (at most 32 distinct sanitized keys) of value-free
+    /// prompt-cache miss/thrash root causes seen in this session.
+    pub cache_miss_cause_counts: BTreeMap<String, u32>,
     pub last_provider_cache_status: Option<String>,
     pub last_model: Option<String>,
     pub budget_rejections: u32,
     pub last_prefix_diff_summary: Option<String>,
     pub last_prefix_diff_snippet: Option<String>,
+}
+
+impl Default for Rollup {
+    fn default() -> Self {
+        Self {
+            started_at: Utc::now(),
+            requests: 0,
+            total_cost_usd: 0.0,
+            total_savings_usd: 0.0,
+            cache_hits: 0,
+            suggested_savings_usd: 0.0,
+            measured_request_deltas: 0,
+            unmeasured_request_deltas: 0,
+            total_signed_request_delta_usd: 0.0,
+            total_positive_request_delta_usd: 0.0,
+            total_regression_request_delta_usd: 0.0,
+            provider_cache_read_tokens: 0,
+            provider_cache_write_tokens: 0,
+            provider_cache_hits: 0,
+            provider_cache_writes: 0,
+            provider_cache_thrash_events: 0,
+            provider_cache_saved_usd: 0.0,
+            thrash_write_surcharge_usd: 0.0,
+            cache_miss_cause_counts: BTreeMap::new(),
+            last_provider_cache_status: None,
+            last_model: None,
+            budget_rejections: 0,
+            last_prefix_diff_summary: None,
+            last_prefix_diff_snippet: None,
+        }
+    }
 }
 
 impl Rollup {
@@ -240,6 +298,92 @@ impl Rollup {
         }
         Some((budget_usd - self.total_cost_usd).max(0.0))
     }
+
+    /// Most frequent prompt-cache miss/thrash cause in this session, with a
+    /// deterministic lexicographical tiebreak by cause key.
+    #[must_use]
+    pub fn top_miss_cause(&self) -> Option<(&str, u32)> {
+        let mut best: Option<(&str, u32)> = None;
+        for (cause, &count) in &self.cache_miss_cause_counts {
+            if count == 0 {
+                continue;
+            }
+            match best {
+                Some((best_cause, best_count))
+                    if count < best_count
+                        || (count == best_count && cause.as_str() >= best_cause) => {}
+                _ => best = Some((cause.as_str(), count)),
+            }
+        }
+        best
+    }
+}
+
+/// Strictly value-free live status snapshot served on loopback `GET /__tt/status`.
+///
+/// Privacy invariant: MUST NEVER contain `last_prefix_diff_snippet`, raw HTTP
+/// headers, API keys, user prompts, or response text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProxyStatusSnapshot {
+    pub running: bool,
+    pub mode: String,
+    pub uptime_secs: u64,
+    pub requests: u64,
+    pub total_cost_usd: f64,
+    pub session_budget_usd: Option<f64>,
+    pub budget_utilization_pct: Option<f64>,
+    pub budget_remaining_usd: Option<f64>,
+    pub budget_rejections: u64,
+    pub provider_cache_read_tokens: u64,
+    pub provider_cache_write_tokens: u64,
+    pub provider_cache_hit_ratio: Option<f64>,
+    pub provider_cache_saved_usd: f64,
+    pub thrash_events: u64,
+    pub thrash_write_surcharge_usd: f64,
+    pub last_provider_cache_status: Option<String>,
+    pub last_model: Option<String>,
+    pub top_miss_cause: Option<String>,
+    pub last_prefix_diff_summary: Option<String>,
+}
+
+/// Build a strictly value-free [`ProxyStatusSnapshot`] from an in-memory
+/// [`Rollup`] and proxy [`Config`].
+#[must_use]
+pub fn build_status_snapshot(rollup: &Rollup, config: &Config) -> ProxyStatusSnapshot {
+    let uptime_secs = Utc::now()
+        .signed_duration_since(rollup.started_at)
+        .num_seconds()
+        .max(0) as u64;
+    let session_budget_usd = config
+        .session_budget_usd
+        .filter(|b| b.is_finite() && *b > 0.0);
+    let budget_utilization_pct = session_budget_usd
+        .and_then(|budget| rollup.budget_utilization(budget))
+        .map(|u| u * 100.0);
+    let budget_remaining_usd =
+        session_budget_usd.and_then(|budget| rollup.budget_remaining(budget));
+
+    ProxyStatusSnapshot {
+        running: true,
+        mode: config.mode.to_string(),
+        uptime_secs,
+        requests: u64::from(rollup.requests),
+        total_cost_usd: rollup.total_cost_usd,
+        session_budget_usd,
+        budget_utilization_pct,
+        budget_remaining_usd,
+        budget_rejections: u64::from(rollup.budget_rejections),
+        provider_cache_read_tokens: rollup.provider_cache_read_tokens,
+        provider_cache_write_tokens: rollup.provider_cache_write_tokens,
+        provider_cache_hit_ratio: rollup.provider_cache_hit_ratio(),
+        provider_cache_saved_usd: rollup.provider_cache_saved_usd,
+        thrash_events: u64::from(rollup.provider_cache_thrash_events),
+        thrash_write_surcharge_usd: rollup.thrash_write_surcharge_usd,
+        last_provider_cache_status: rollup.last_provider_cache_status.clone(),
+        last_model: rollup.last_model.clone(),
+        top_miss_cause: rollup.top_miss_cause().map(|(cause, _)| cause.to_owned()),
+        last_prefix_diff_summary: rollup.last_prefix_diff_summary.clone(),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -271,6 +415,8 @@ pub struct LogLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_cache_saved_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_surcharge_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_miss_cause: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_divergent_section: Option<String>,
@@ -300,6 +446,8 @@ pub struct StoredLogLine {
     pub provider_cache_write_tokens: Option<u64>,
     pub provider_cache_status: Option<String>,
     pub provider_cache_saved_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_surcharge_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_miss_cause: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,6 +523,23 @@ impl SessionLog {
         {
             r.provider_cache_saved_usd += saved;
         }
+        if let Some(surcharge) = line
+            .cache_write_surcharge_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            r.thrash_write_surcharge_usd += surcharge;
+        }
+        if let Some(cause) = line
+            .cache_miss_cause
+            .as_deref()
+            .and_then(sanitize_miss_cause_key)
+        {
+            if let Some(count) = r.cache_miss_cause_counts.get_mut(&cause) {
+                *count = count.saturating_add(1);
+            } else if r.cache_miss_cause_counts.len() < MAX_CACHE_MISS_CAUSE_KEYS {
+                r.cache_miss_cause_counts.insert(cause, 1);
+            }
+        }
         if let Some(model) = line.model.map(str::trim).filter(|m| !m.is_empty()) {
             r.last_model = Some(model.to_owned());
         }
@@ -396,6 +561,11 @@ impl SessionLog {
 
     pub fn snapshot(&self) -> Rollup {
         self.rollup.lock().unwrap().clone()
+    }
+
+    pub fn status_snapshot(&self, config: &Config) -> ProxyStatusSnapshot {
+        let rollup = self.snapshot();
+        build_status_snapshot(&rollup, config)
     }
 
     pub fn path(&self) -> &Path {
@@ -438,6 +608,7 @@ mod tests {
             provider_cache_write_tokens: None,
             provider_cache_status: None,
             provider_cache_saved_usd: None,
+            cache_write_surcharge_usd: None,
             cache_miss_cause: None,
             first_divergent_section: None,
         }
@@ -809,6 +980,168 @@ mod tests {
         let legacy: StoredLogLine = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy.cache_miss_cause, None);
         assert_eq!(legacy.first_divergent_section, None);
+        assert_eq!(legacy.cache_write_surcharge_usd, None);
         assert_eq!(legacy.provider_cache_read_tokens, Some(5000));
+    }
+
+    #[test]
+    fn rollup_tracks_thrash_surcharge_and_bounded_top_miss_cause() {
+        let d = tempfile::tempdir().unwrap();
+        let log = SessionLog::new(d.path()).unwrap();
+
+        for i in 0..40 {
+            let mut line = log_line(RequestDeltaEstimate::Unmeasured);
+            line.provider_cache_read_tokens = Some(100);
+            line.provider_cache_write_tokens = Some(2_000);
+            line.provider_cache_status = Some("thrash");
+            line.cache_write_surcharge_usd = Some(0.01);
+            line.cache_miss_cause = Some(format!("cause_{i:02}\n\x1b[31m"));
+            log.append(&line).unwrap();
+        }
+        // Increment two existing keys so they tie at 3; lexicographically smaller key wins.
+        for cause in [
+            "cause_05",
+            "cause_05",
+            "cause_02",
+            "cause_02",
+            "   ",
+            "!!!",
+        ] {
+            let mut line = log_line(RequestDeltaEstimate::Unmeasured);
+            line.cache_miss_cause = Some(cause.to_owned());
+            line.cache_write_surcharge_usd = Some(-1.0); // invalid negative ignored
+            log.append(&line).unwrap();
+        }
+
+        let r = log.snapshot();
+        assert!((r.thrash_write_surcharge_usd - 0.40).abs() < 1e-12);
+        assert_eq!(
+            r.cache_miss_cause_counts.len(),
+            MAX_CACHE_MISS_CAUSE_KEYS,
+            "miss cause map must be strictly bounded to 32 distinct keys"
+        );
+        // Existing keys `cause_02` and `cause_05` both received +2 (total 3 each);
+        // deterministic lexicographical tiebreak selects `cause_02`.
+        assert_eq!(r.top_miss_cause(), Some(("cause_02", 3)));
+        assert!(
+            r.cache_miss_cause_counts
+                .keys()
+                .all(|k| !k.contains('\n') && !k.contains('\x1b')),
+            "sanitized keys must never contain control or ANSI bytes"
+        );
+
+        // Verify deterministic tiebreak directly on a clean Rollup too.
+        let mut clean = Rollup::default();
+        clean
+            .cache_miss_cause_counts
+            .insert("tools_reordered".into(), 3);
+        clean
+            .cache_miss_cause_counts
+            .insert("system_volatile_line".into(), 3);
+        clean
+            .cache_miss_cause_counts
+            .insert("prefix_rewritten".into(), 1);
+        assert_eq!(clean.top_miss_cause(), Some(("system_volatile_line", 3)));
+    }
+
+    #[test]
+    fn build_status_snapshot_is_value_free_and_excludes_secrets_and_snippets() {
+        use crate::proxy::config::Mode;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let d = tempfile::tempdir().unwrap();
+        let log = SessionLog::new(d.path()).unwrap();
+
+        let mut line = log_line(RequestDeltaEstimate::Unmeasured);
+        line.model = Some("claude-sonnet-4-6");
+        line.cost_usd = Some(1.14);
+        line.provider_cache_read_tokens = Some(1_800);
+        line.provider_cache_write_tokens = Some(8_200);
+        line.provider_cache_status = Some("thrash");
+        line.provider_cache_saved_usd = Some(0.0);
+        line.cache_write_surcharge_usd = Some(0.09);
+        line.cache_miss_cause = Some("system_volatile_line".into());
+        log.append(&line).unwrap();
+        log.record_budget_rejection();
+        log.record_prefix_diff(
+            "system_volatile_line · block[0] @ byte 142".into(),
+            Some("- SECRET_USER_PROMPT_VALUE=hunter2\n+ SECRET_USER_PROMPT_VALUE=hunter3".into()),
+        );
+
+        let cfg = Config::build(
+            31415,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Mode::Bypass,
+            Some("tt_live_super_secret_api_key_999".into()),
+            true,
+            true,
+            Some(d.path().to_path_buf()),
+        )
+        .with_session_budget_usd(Some(5.0));
+
+        let snap = log.status_snapshot(&cfg);
+        assert!(snap.running);
+        assert_eq!(snap.mode, "bypass");
+        assert_eq!(snap.requests, 1);
+        assert!((snap.total_cost_usd - 1.14).abs() < 1e-12);
+        assert_eq!(snap.session_budget_usd, Some(5.0));
+        assert!((snap.budget_utilization_pct.unwrap() - 22.8).abs() < 1e-9);
+        assert!((snap.budget_remaining_usd.unwrap() - 3.86).abs() < 1e-9);
+        assert_eq!(snap.budget_rejections, 1);
+        assert_eq!(snap.provider_cache_read_tokens, 1_800);
+        assert_eq!(snap.provider_cache_write_tokens, 8_200);
+        assert!((snap.provider_cache_hit_ratio.unwrap() - 0.18).abs() < 1e-12);
+        assert_eq!(snap.thrash_events, 1);
+        assert!((snap.thrash_write_surcharge_usd - 0.09).abs() < 1e-12);
+        assert_eq!(snap.last_provider_cache_status.as_deref(), Some("thrash"));
+        assert_eq!(snap.last_model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(
+            snap.top_miss_cause.as_deref(),
+            Some("system_volatile_line")
+        );
+        assert_eq!(
+            snap.last_prefix_diff_summary.as_deref(),
+            Some("system_volatile_line · block[0] @ byte 142")
+        );
+
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains("SECRET_USER_PROMPT_VALUE"));
+        assert!(!serialized.contains("hunter2"));
+        assert!(!serialized.contains("tt_live_super_secret_api_key_999"));
+        assert!(!serialized.contains("last_prefix_diff_snippet"));
+
+        let round_trip: ProxyStatusSnapshot = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.running, snap.running);
+        assert_eq!(round_trip.mode, snap.mode);
+        assert_eq!(round_trip.requests, snap.requests);
+        assert!((round_trip.total_cost_usd - snap.total_cost_usd).abs() < 1e-12);
+        assert_eq!(round_trip.session_budget_usd, snap.session_budget_usd);
+        assert!(
+            (round_trip.budget_utilization_pct.unwrap() - snap.budget_utilization_pct.unwrap())
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (round_trip.budget_remaining_usd.unwrap() - snap.budget_remaining_usd.unwrap()).abs()
+                < 1e-12
+        );
+        assert_eq!(round_trip.budget_rejections, snap.budget_rejections);
+        assert_eq!(
+            round_trip.provider_cache_read_tokens,
+            snap.provider_cache_read_tokens
+        );
+        assert_eq!(
+            round_trip.provider_cache_write_tokens,
+            snap.provider_cache_write_tokens
+        );
+        assert_eq!(round_trip.thrash_events, snap.thrash_events);
+        assert!(
+            (round_trip.thrash_write_surcharge_usd - snap.thrash_write_surcharge_usd).abs() < 1e-12
+        );
+        assert_eq!(round_trip.top_miss_cause, snap.top_miss_cause);
+        assert_eq!(
+            round_trip.last_prefix_diff_summary,
+            snap.last_prefix_diff_summary
+        );
     }
 }

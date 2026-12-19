@@ -44,17 +44,35 @@ use regex::Regex;
 pub const STD_INPUT_TOKENS: u32 = 1_000;
 /// Representative output-token count for the projected per-call cost.
 pub const STD_OUTPUT_TOKENS: u32 = 500;
+/// Default number of conversation/agent turns per projected session.
+pub const DEFAULT_TURNS: u32 = 1;
+/// Default fraction (`0.0..=1.0`) of input tokens served from prompt cache.
+pub const DEFAULT_CACHE_HIT_RATE: f64 = 0.0;
 
-/// Token profile used to project per-call cost. Defaults to the fixed standard
-/// profile ([`STD_INPUT_TOKENS`] / [`STD_OUTPUT_TOKENS`]); a repo may override
-/// it (e.g. to reflect its typical prompt size) via a per-repo config file —
-/// see [`CostProfile::load_from_repo`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Token and multi-turn cache profile used to project per-call and per-session
+/// cost. Defaults to the fixed standard profile ([`STD_INPUT_TOKENS`] /
+/// [`STD_OUTPUT_TOKENS`], 1 turn, 0% cached input); a repo may override it via
+/// `.tokentrimmer/cost-profile.toml` (see [`CostProfile::load_from_repo`]) or
+/// CLI flags (see [`CostProfile::with_overrides`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CostProfile {
     /// Representative input-token count per call.
     pub input_tokens: u32,
     /// Representative output-token count per call.
     pub output_tokens: u32,
+    /// Number of turns per projected session (clamped `>= 1`).
+    pub turns: u32,
+    /// Fraction of input tokens hitting the prompt cache (`0.0..=1.0`).
+    pub cache_hit_rate: f64,
+}
+
+/// Optional CLI overrides applied on top of a loaded [`CostProfile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CostProfileOverrides {
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub turns: Option<u32>,
+    pub cache_hit_rate: Option<f64>,
 }
 
 impl Default for CostProfile {
@@ -62,6 +80,8 @@ impl Default for CostProfile {
         Self {
             input_tokens: STD_INPUT_TOKENS,
             output_tokens: STD_OUTPUT_TOKENS,
+            turns: DEFAULT_TURNS,
+            cache_hit_rate: DEFAULT_CACHE_HIT_RATE,
         }
     }
 }
@@ -73,7 +93,8 @@ impl CostProfile {
     ///
     /// Infallible by design: an absent, unreadable, malformed, or partial file
     /// falls back to the default (a bad config must never break the CI gate).
-    /// Recognised keys (both optional): `input_tokens`, `output_tokens`.
+    /// Recognised keys (all optional): `input_tokens`, `output_tokens`,
+    /// `turns`, `cache_hit_rate`.
     #[must_use]
     pub fn load_from_repo(repo_root: &Path) -> Self {
         let path = repo_root.join(".tokentrimmer").join("cost-profile.toml");
@@ -83,14 +104,58 @@ impl CostProfile {
             .unwrap_or_default()
     }
 
+    /// Apply explicit CLI overrides (`--input-tokens`, `--output-tokens`,
+    /// `--turns`, `--cache-hit-rate`) on top of this profile.
+    #[must_use]
+    pub fn with_overrides(mut self, overrides: CostProfileOverrides) -> Self {
+        if let Some(v) = overrides.input_tokens.filter(|v| *v > 0) {
+            self.input_tokens = v;
+        }
+        if let Some(v) = overrides.output_tokens.filter(|v| *v > 0) {
+            self.output_tokens = v;
+        }
+        if let Some(v) = overrides.turns {
+            self.turns = v.max(1);
+        }
+        if let Some(v) = overrides.cache_hit_rate.filter(|v| v.is_finite()) {
+            self.cache_hit_rate = v.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Normalized turn count (`>= 1`).
+    #[must_use]
+    pub fn normalized_turns(&self) -> u32 {
+        self.turns.max(1)
+    }
+
+    /// Normalized cache hit fraction (`0.0..=1.0`, non-finite coerced to `0.0`).
+    #[must_use]
+    pub fn normalized_cache_hit_rate(&self) -> f64 {
+        if self.cache_hit_rate.is_finite() {
+            self.cache_hit_rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `true` when multi-turn or cache-aware session projection is active
+    /// (`turns > 1 || cache_hit_rate > 0.0`).
+    #[must_use]
+    pub fn is_session_mode(&self) -> bool {
+        self.normalized_turns() > 1 || self.normalized_cache_hit_rate() > 0.0
+    }
+
     /// Parse a profile from TOML text, falling back to the default for any
     /// missing or non-positive field. Returns `None` only when the TOML itself
     /// is malformed.
-    fn from_toml_str(text: &str) -> Option<Self> {
+    pub fn from_toml_str(text: &str) -> Option<Self> {
         #[derive(serde::Deserialize)]
         struct Raw {
             input_tokens: Option<u32>,
             output_tokens: Option<u32>,
+            turns: Option<u32>,
+            cache_hit_rate: Option<f64>,
         }
         let raw: Raw = toml::from_str(text).ok()?;
         let d = Self::default();
@@ -103,6 +168,12 @@ impl CostProfile {
                 .output_tokens
                 .filter(|v| *v > 0)
                 .unwrap_or(d.output_tokens),
+            turns: raw.turns.map(|v| v.max(1)).unwrap_or(d.turns),
+            cache_hit_rate: raw
+                .cache_hit_rate
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0))
+                .unwrap_or(d.cache_hit_rate),
         })
     }
 }
@@ -116,6 +187,11 @@ pub struct ModelDelta {
     pub output_per_million: f64,
     /// Projected cost of one call under the standard token profile.
     pub projected_call_usd: f64,
+    /// Projected uncached cost across all `profile.turns` turns in a session.
+    pub projected_session_uncached_usd: f64,
+    /// Projected cache-aware cost across `profile.turns` turns using
+    /// `profile.cache_hit_rate` and catalog `cached_input_per_m` / `cache_write_per_m`.
+    pub projected_session_cached_usd: f64,
     /// Number of added (`+`) call-sites referencing this model.
     pub added: u32,
     /// Number of removed (`-`) call-sites referencing this model.
@@ -139,8 +215,9 @@ pub struct AddedCall {
 }
 
 /// Result of analysing a diff: per-model deltas, models we couldn't price, and
-/// the net projected per-call cost change across the whole diff.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// the net projected per-call (and cache-aware session) cost change across the
+/// whole diff.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct CostDiffReport {
     /// Priced models, sorted by model id.
     pub models: Vec<ModelDelta>,
@@ -149,6 +226,9 @@ pub struct CostDiffReport {
     /// `Σ (added − removed) × projected_call_usd` over all priced models.
     /// Positive = projected cost increase; negative = projected saving.
     pub net_projected_usd: f64,
+    /// `Σ (added − removed) × projected_session_cached_usd` over all priced models.
+    /// Equals `net_projected_usd` when `turns == 1 && cache_hit_rate == 0.0`.
+    pub net_projected_cached_usd: f64,
     /// Every added priced call-site with its file + projected per-call cost,
     /// in diff order. Empty when no `budgets.toml` gating is needed; populated
     /// regardless (cheap) so per-glob budget checks have what they need.
@@ -210,6 +290,49 @@ pub fn analyze(diff_text: &str) -> CostDiffReport {
     analyze_with_profile(diff_text, &CostProfile::default())
 }
 
+/// Compute multi-turn `(uncached_session_usd, cached_session_usd)` for a model
+/// under `profile`.
+///
+/// - Turn 1 input cost: `cached_frac * write_rate + fresh_frac * input_rate`
+///   where `write_rate = cache_write_per_m.unwrap_or(input_per_m)` when
+///   `cached_input_per_m.is_some()`, else `input_per_m`.
+/// - Turns `2..=turns` input cost per turn:
+///   `cached_frac * cached_rate + fresh_frac * input_rate`
+///   where `cached_rate = cached_input_per_m.unwrap_or(input_per_m)`.
+/// - Output cost across all `turns`: `turns * output_tokens * output_per_m / 1e6`.
+fn session_costs_usd(profile: &CostProfile, hit: &pricing::LookupHit) -> (f64, f64) {
+    let turns = profile.normalized_turns();
+    let single_call = pricing::cost_usd(profile.input_tokens, profile.output_tokens, hit);
+    let uncached = f64::from(turns) * single_call;
+
+    let cached_frac = profile.normalized_cache_hit_rate();
+    if turns == 1 && cached_frac == 0.0 {
+        return (uncached, single_call);
+    }
+    let fresh_frac = 1.0 - cached_frac;
+    let in_m = f64::from(profile.input_tokens) / 1_000_000.0;
+    let out_m = f64::from(profile.output_tokens) / 1_000_000.0;
+
+    let (write_rate, cached_rate) = match hit.cached_input_per_m {
+        Some(cached) => {
+            let write = hit
+                .cache_write_per_m
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(hit.input_per_m);
+            (write, cached)
+        }
+        None => (hit.input_per_m, hit.input_per_m),
+    };
+
+    let turn1_input = in_m * (cached_frac * write_rate + fresh_frac * hit.input_per_m);
+    let later_turns_input = f64::from(turns.saturating_sub(1))
+        * in_m
+        * (cached_frac * cached_rate + fresh_frac * hit.input_per_m);
+    let total_output = f64::from(turns) * out_m * hit.output_per_m;
+
+    (uncached, turn1_input + later_turns_input + total_output)
+}
+
 /// Like [`analyze`] but projects per-call cost against an explicit token
 /// [`CostProfile`] (e.g. one loaded from `.tokentrimmer/cost-profile.toml`).
 pub fn analyze_with_profile(diff_text: &str, profile: &CostProfile) -> CostDiffReport {
@@ -259,19 +382,26 @@ pub fn analyze_with_profile(diff_text: &str, profile: &CostProfile) -> CostDiffR
     let mut models = Vec::new();
     let mut unknown_models = Vec::new();
     let mut net_projected_usd = 0.0;
+    let mut net_projected_cached_usd = 0.0;
 
     for (model, (added, removed)) in counts {
         match pricing::lookup(&model) {
             Ok(hit) => {
                 let projected_call_usd =
                     pricing::cost_usd(profile.input_tokens, profile.output_tokens, &hit);
-                net_projected_usd += (f64::from(added) - f64::from(removed)) * projected_call_usd;
+                let (projected_session_uncached_usd, projected_session_cached_usd) =
+                    session_costs_usd(profile, &hit);
+                let net_calls = f64::from(added) - f64::from(removed);
+                net_projected_usd += net_calls * projected_call_usd;
+                net_projected_cached_usd += net_calls * projected_session_cached_usd;
                 models.push(ModelDelta {
                     model,
                     provider: hit.provider.to_string(),
                     input_per_million: hit.input_per_m,
                     output_per_million: hit.output_per_m,
                     projected_call_usd,
+                    projected_session_uncached_usd,
+                    projected_session_cached_usd,
                     added,
                     removed,
                 });
@@ -301,6 +431,7 @@ pub fn analyze_with_profile(diff_text: &str, profile: &CostProfile) -> CostDiffR
         models,
         unknown_models,
         net_projected_usd,
+        net_projected_cached_usd,
         added_calls,
     }
 }
@@ -322,10 +453,23 @@ pub fn format_markdown(report: &CostDiffReport) -> String {
     format_markdown_with_profile(report, &CostProfile::default())
 }
 
+fn format_signed_usd(value: f64) -> String {
+    if value > 0.0 {
+        format!("+${value:.6}")
+    } else if value < 0.0 {
+        format!("−${:.6}", value.abs())
+    } else {
+        "$0.000000".to_string()
+    }
+}
+
 /// Like [`format_markdown`] but labels the projection with the given token
 /// [`CostProfile`] (must match the profile passed to [`analyze_with_profile`]).
 pub fn format_markdown_with_profile(report: &CostDiffReport, profile: &CostProfile) -> String {
     let (n_in, n_out) = (profile.input_tokens, profile.output_tokens);
+    let session_mode = profile.is_session_mode();
+    let turns = profile.normalized_turns();
+    let cache_pct = (profile.normalized_cache_hit_rate() * 100.0).round() as u32;
     let mut out = String::new();
     out.push_str("## 💸 TokenTrimmer cost-diff\n\n");
 
@@ -355,6 +499,16 @@ pub fn format_markdown_with_profile(report: &CostDiffReport, profile: &CostProfi
     out.push_str(&verdict);
     out.push_str("\n\n");
 
+    if session_mode {
+        let net_uncached_session = report.net_projected_usd * f64::from(turns);
+        let cached_str = format_signed_usd(report.net_projected_cached_usd);
+        let uncached_str = format_signed_usd(net_uncached_session);
+        let turn_noun = if turns == 1 { "turn" } else { "turns" };
+        out.push_str(&format!(
+            "📊 **Session delta ({turns} {turn_noun} · {cache_pct}% cached input):** {cached_str}/session cached vs {uncached_str}/session uncached\n\n"
+        ));
+    }
+
     // Framing notes. The cross-language note (PROD-11) and the fixed-profile
     // caveat (PROD-8) MUST NOT contain the literal "Projected cost increase"
     // (the gate substring above), or a green diff would falsely trip the gate.
@@ -363,13 +517,32 @@ pub fn format_markdown_with_profile(report: &CostDiffReport, profile: &CostProfi
     ));
 
     if !report.models.is_empty() {
-        out.push_str("| Model | Provider | +added | −removed | $/call (std) |\n");
-        out.push_str("|---|---|--:|--:|--:|\n");
-        for m in &report.models {
-            out.push_str(&format!(
-                "| `{}` | {} | {} | {} | ${:.6} |\n",
-                m.model, m.provider, m.added, m.removed, m.projected_call_usd
-            ));
+        if session_mode {
+            out.push_str(
+                "| Model | Provider | +added | −removed | $/call (std) | $/session (uncached) | $/session (cached) |\n",
+            );
+            out.push_str("|---|---|--:|--:|--:|--:|--:|\n");
+            for m in &report.models {
+                out.push_str(&format!(
+                    "| `{}` | {} | {} | {} | ${:.6} | ${:.6} | ${:.6} |\n",
+                    m.model,
+                    m.provider,
+                    m.added,
+                    m.removed,
+                    m.projected_call_usd,
+                    m.projected_session_uncached_usd,
+                    m.projected_session_cached_usd
+                ));
+            }
+        } else {
+            out.push_str("| Model | Provider | +added | −removed | $/call (std) |\n");
+            out.push_str("|---|---|--:|--:|--:|\n");
+            for m in &report.models {
+                out.push_str(&format!(
+                    "| `{}` | {} | {} | {} | ${:.6} |\n",
+                    m.model, m.provider, m.added, m.removed, m.projected_call_usd
+                ));
+            }
         }
         out.push('\n');
     }
@@ -610,6 +783,7 @@ mod tests {
         let doubled = CostProfile {
             input_tokens: STD_INPUT_TOKENS * 2,
             output_tokens: STD_OUTPUT_TOKENS * 2,
+            ..Default::default()
         };
         let doubled_report = analyze_with_profile(diff, &doubled);
         let d0 = default_report.models[0].projected_call_usd;
@@ -675,6 +849,7 @@ mod tests {
         let profile = CostProfile {
             input_tokens: 3000,
             output_tokens: 700,
+            ..Default::default()
         };
         let md = format_markdown_with_profile(&analyze_with_profile(diff, &profile), &profile);
         assert!(
@@ -685,5 +860,86 @@ mod tests {
             md.contains("3000/700-token profile"),
             "caveat should reflect the custom profile; got:\n{md}"
         );
+        // Default 1-turn / 0% cache must NOT emit session column.
+        assert!(!md.contains("$/session (cached)"));
+    }
+
+    #[test]
+    fn multi_turn_cache_aware_profile_computes_anthropic_write_and_read_savings() {
+        // claude-sonnet-4-6: input=$3/M, output=$15/M, cached=$0.30/M, write=$3.75/M.
+        let diff = "+resp = client.messages.create(model=\"claude-sonnet-4-6\")\n";
+        let profile = CostProfile {
+            input_tokens: 10_000,
+            output_tokens: 1_000,
+            turns: 10,
+            cache_hit_rate: 0.8,
+        };
+        let report = analyze_with_profile(diff, &profile);
+        let m = &report.models[0];
+
+        // Per-call uncached: 10k * 3/1e6 + 1k * 15/1e6 = 0.03 + 0.015 = 0.045.
+        assert!((m.projected_call_usd - 0.045).abs() < 1e-12);
+        // 10-turn uncached: 0.45.
+        assert!((m.projected_session_uncached_usd - 0.45).abs() < 1e-12);
+
+        // Turn 1 input: 0.01M * (0.8 * 3.75 + 0.2 * 3.0) = 0.01 * 3.60 = 0.036.
+        // Turns 2..=10 input: 9 * 0.01M * (0.8 * 0.30 + 0.2 * 3.0) = 0.09 * 0.84 = 0.0756.
+        // Output across 10 turns: 10 * 0.001M * 15.0 = 0.15.
+        // Total cached session: 0.036 + 0.0756 + 0.15 = 0.2616.
+        let expected_cached = 0.036 + 0.0756 + 0.15;
+        assert!(
+            (m.projected_session_cached_usd - expected_cached).abs() < 1e-12,
+            "got {}, expected {expected_cached}",
+            m.projected_session_cached_usd
+        );
+        assert!((report.net_projected_cached_usd - expected_cached).abs() < 1e-12);
+
+        let md = format_markdown_with_profile(&report, &profile);
+        assert!(md.contains("Projected cost increase"), "{md}");
+        assert!(md.contains("$/session (cached)"), "{md}");
+        assert!(md.contains("$/session (uncached)"), "{md}");
+        assert!(md.contains("10 turns · 80% cached input"), "{md}");
+        assert!(md.contains("$0.261600"), "{md}");
+        assert!(md.contains("$0.450000"), "{md}");
+    }
+
+    #[test]
+    fn multi_turn_cache_aware_profile_toml_clamping_and_overrides() {
+        let parsed = CostProfile::from_toml_str(
+            "input_tokens = 4000\noutput_tokens = 800\nturns = 6\ncache_hit_rate = 0.75\n",
+        )
+        .expect("valid toml");
+        assert_eq!(parsed.input_tokens, 4000);
+        assert_eq!(parsed.output_tokens, 800);
+        assert_eq!(parsed.turns, 6);
+        assert!((parsed.cache_hit_rate - 0.75).abs() < 1e-12);
+
+        // Out-of-range values clamp cleanly (`turns >= 1`, `cache_hit_rate in 0.0..=1.0`).
+        let clamped =
+            CostProfile::from_toml_str("turns = 0\ncache_hit_rate = 1.8\n").expect("valid toml");
+        assert_eq!(clamped.turns, 1);
+        assert!((clamped.cache_hit_rate - 1.0).abs() < 1e-12);
+
+        let neg = CostProfile::from_toml_str("cache_hit_rate = -0.5\n").expect("valid toml");
+        assert!((neg.cache_hit_rate - 0.0).abs() < 1e-12);
+
+        // CLI overrides take precedence over TOML values.
+        let overridden = parsed.with_overrides(CostProfileOverrides {
+            input_tokens: Some(12_000),
+            output_tokens: None,
+            turns: Some(20),
+            cache_hit_rate: Some(0.9),
+        });
+        assert_eq!(overridden.input_tokens, 12_000);
+        assert_eq!(overridden.output_tokens, 800);
+        assert_eq!(overridden.turns, 20);
+        assert!((overridden.cache_hit_rate - 0.9).abs() < 1e-12);
+
+        // Saving diff in session mode must still NEVER emit the gate substring.
+        let saving = "-client.chat(model=\"gpt-5.5\")\n+client.chat(model=\"gpt-5.4-mini\")\n";
+        let sav_report = analyze_with_profile(saving, &overridden);
+        let sav_md = format_markdown_with_profile(&sav_report, &overridden);
+        assert!(!sav_md.contains("Projected cost increase"), "{sav_md}");
+        assert!(sav_md.contains("$/session (cached)"), "{sav_md}");
     }
 }

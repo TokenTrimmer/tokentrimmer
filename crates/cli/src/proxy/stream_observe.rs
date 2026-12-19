@@ -121,6 +121,9 @@ pub struct ObservedUsage {
 pub struct LocalPriceEstimate {
     pub cost_usd: f64,
     pub provider_cache_saved_usd: f64,
+    /// Extra USD paid above the uncached input baseline due to prompt-cache
+    /// write surcharges when cache reads did not pay back the write premium.
+    pub cache_write_surcharge_usd: f64,
 }
 
 /// Look up `model` in `tt_shared::pricing::catalog()`, trying `provider_hint`
@@ -253,12 +256,21 @@ pub fn estimate_local_cost(
         + (usage.completion_tokens as f64) * pricing.output_per_million)
         / 1_000_000.0;
     let provider_cache_saved_usd = (no_cache_cost_usd - cost_usd).max(0.0);
-    if !cost_usd.is_finite() || !provider_cache_saved_usd.is_finite() {
+    let cache_write_surcharge_usd = if cache_write > 0 {
+        (cost_usd - no_cache_cost_usd).max(0.0)
+    } else {
+        0.0
+    };
+    if !cost_usd.is_finite()
+        || !provider_cache_saved_usd.is_finite()
+        || !cache_write_surcharge_usd.is_finite()
+    {
         return None;
     }
     Some(LocalPriceEstimate {
         cost_usd: normalize_zero(cost_usd),
         provider_cache_saved_usd: normalize_zero(provider_cache_saved_usd),
+        cache_write_surcharge_usd: normalize_zero(cache_write_surcharge_usd),
     })
 }
 
@@ -795,6 +807,9 @@ fn record_observed_response(ctx: ObservationContext, obs: ObservedUsage) {
                     .then_some(e.provider_cache_saved_usd)
             })
         });
+    let cache_write_surcharge_usd = local_estimate
+        .map(|e| e.cache_write_surcharge_usd)
+        .filter(|&v| v > 0.0);
 
     let realized_savings_usd = header.realized_savings_usd.or(obs.gateway_saved_usd);
 
@@ -878,6 +893,7 @@ fn record_observed_response(ctx: ObservationContext, obs: ObservedUsage) {
         provider_cache_write_tokens: cache_write_tokens,
         provider_cache_status: provider_cache_status.as_deref(),
         provider_cache_saved_usd,
+        cache_write_surcharge_usd,
         cache_miss_cause: diagnostic.as_ref().map(|d| d.cause.clone()),
         first_divergent_section: diagnostic
             .as_ref()
@@ -1199,6 +1215,72 @@ mod tests {
         let snap = log.snapshot();
         assert_eq!(snap.provider_cache_thrash_events, 1);
         assert_eq!(snap.last_provider_cache_status.as_deref(), Some("thrash"));
+        // claude-sonnet-4-6 ($3/M input, $0.30/M read, $3.75/M write):
+        // prompt_tokens = 100 + 300 + 5000 = 5400 -> uncached = 0.0162
+        // actual prompt = (100*3.0 + 300*0.30 + 5000*3.75) / 1e6 = 0.01914
+        // net surcharge = 0.01914 - 0.0162 = 0.00294
+        assert!(
+            (snap.thrash_write_surcharge_usd - 0.00294).abs() < 1e-12,
+            "expected thrash_write_surcharge_usd == 0.00294, got {}",
+            snap.thrash_write_surcharge_usd
+        );
+        assert_eq!(snap.provider_cache_saved_usd, 0.0);
+        let body_log = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            body_log.contains("\"cache_write_surcharge_usd\":"),
+            "log = {body_log}"
+        );
+    }
+
+    #[test]
+    fn estimate_local_cost_reports_write_surcharge_only_when_writes_outweigh_reads() {
+        // Thrash / net-surcharge turn: 300 read, 5000 write on claude-sonnet-4-6.
+        let thrash = estimate_local_cost(
+            "anthropic",
+            "claude-sonnet-4-6",
+            100,
+            50,
+            Some(300),
+            Some(5_000),
+            None,
+            None,
+            true,
+        )
+        .expect("claude-sonnet-4-6 must price");
+        assert_eq!(thrash.provider_cache_saved_usd, 0.0);
+        assert!((thrash.cache_write_surcharge_usd - 0.00294).abs() < 1e-12);
+
+        // Net-positive hit-and-write turn: 10000 read, 1000 write -> savings > 0, surcharge == 0.
+        let hit_and_write = estimate_local_cost(
+            "anthropic",
+            "claude-sonnet-4-6",
+            500,
+            200,
+            Some(10_000),
+            Some(1_000),
+            None,
+            None,
+            true,
+        )
+        .expect("claude-sonnet-4-6 must price");
+        assert!(hit_and_write.provider_cache_saved_usd > 0.0);
+        assert_eq!(hit_and_write.cache_write_surcharge_usd, 0.0);
+
+        // Pure non-cache turn: surcharge == 0.
+        let no_cache = estimate_local_cost(
+            "anthropic",
+            "claude-sonnet-4-6",
+            1_000,
+            200,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("claude-sonnet-4-6 must price");
+        assert_eq!(no_cache.provider_cache_saved_usd, 0.0);
+        assert_eq!(no_cache.cache_write_surcharge_usd, 0.0);
     }
 
     #[tokio::test]
