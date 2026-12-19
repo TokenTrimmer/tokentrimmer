@@ -487,6 +487,11 @@ enum Command {
         /// forwarding upstream).
         #[arg(long, requires = "session_budget_usd")]
         enforce_session_budget: bool,
+        /// Show a compact, redacted prefix-diff snippet beneath the live HUD
+        /// when prompt-cache thrashing or an unexpected cache miss occurs.
+        /// Never written to session JSONL logs.
+        #[arg(long)]
+        show_prefix_diff: bool,
         /// Optional proxy subcommand (e.g. `tt proxy report`). With no action,
         /// runs the local proxy listener.
         #[command(subcommand)]
@@ -1816,6 +1821,7 @@ async fn main() -> anyhow::Result<()> {
             session_log,
             session_budget_usd,
             enforce_session_budget,
+            show_prefix_diff,
             action: None,
         } => {
             use tt_cli::proxy::{
@@ -1850,7 +1856,8 @@ async fn main() -> anyhow::Result<()> {
             )
             .with_session_budget_usd(session_budget_usd)
             .with_enforce_session_budget(enforce_session_budget)
-            .with_no_color(no_color);
+            .with_no_color(no_color)
+            .with_show_prefix_diff(show_prefix_diff);
             if let Some(gemini_url) = upstream_gemini {
                 cfg = cfg.with_upstream_gemini(gemini_url);
             }
@@ -4562,15 +4569,18 @@ mod mcp_install_cli_flag_tests {
             "bypass",
             "--upstream-gemini",
             "http://127.0.0.1:4000",
+            "--show-prefix-diff",
         ])
-        .expect("proxy --upstream-gemini must parse");
+        .expect("proxy --upstream-gemini --show-prefix-diff must parse");
         match gem_cli.command {
             Command::Proxy {
                 upstream_gemini,
+                show_prefix_diff,
                 action: None,
                 ..
             } => {
                 assert_eq!(upstream_gemini.as_deref(), Some("http://127.0.0.1:4000"));
+                assert!(show_prefix_diff);
             }
             _ => panic!("expected Command::Proxy listener"),
         }

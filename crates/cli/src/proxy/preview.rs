@@ -150,6 +150,7 @@ mod tests {
             session_budget_usd: None,
             enforce_session_budget: false,
             no_color: false,
+            show_prefix_diff: false,
         }
     }
 

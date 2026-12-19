@@ -1,8 +1,8 @@
 //! Rule: `model-reasoning-effort-default-high`
 //!
 //! AST-backed detection of reasoning-model calls (`o1`, `o3`, `o4-mini`,
-//! `gpt-5*`) that either explicitly configure `"high"` reasoning effort — via
-//! Chat Completions `reasoning_effort="high"` or Responses API
+//! `gpt-5*`, `gpt-6*`) that either explicitly configure `"high"` reasoning
+//! effort — via Chat Completions `reasoning_effort="high"` or Responses API
 //! `reasoning={"effort": "high"}` / `reasoning: { effort: "high" }` — or omit
 //! reasoning effort on models that default high (`o1`, `o3`, `o4-mini`).
 //!
@@ -46,12 +46,15 @@ fn is_default_high_reasoning_model(model: &str) -> bool {
 }
 
 /// Models where an explicit `"high"` reasoning effort setting should be flagged
-/// (`o1`, `o3`, `o4-mini`, and `gpt-5*`).
+/// (`o1`, `o3`, `o4-mini`, `gpt-5*`, and `gpt-6*`).
 fn is_effort_configurable_model(model: &str) -> bool {
     is_default_high_reasoning_model(model)
         || model == "gpt-5"
         || model.starts_with("gpt-5.")
         || model.starts_with("gpt-5-")
+        || model == "gpt-6"
+        || model.starts_with("gpt-6.")
+        || model.starts_with("gpt-6-")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +308,66 @@ await client.responses.create({
 "#;
         assert!(rule
             .check(ts_gpt5_omitted, Language::Typescript, "/src/math.ts")
+            .is_empty());
+    }
+
+    #[test]
+    fn gpt6_explicit_high_fires_and_omitted_or_medium_does_not() {
+        let rule = ModelReasoningEffortDefaultHighRule::new();
+
+        let py_chat_gpt6 = r#"
+from openai import OpenAI
+client = OpenAI()
+client.chat.completions.create(
+    model="gpt-6",
+    reasoning_effort="high",
+    messages=[{"role": "user", "content": "Summarize."}],
+)
+"#;
+        assert_eq!(
+            rule.check(py_chat_gpt6, Language::Python, "/src/agent.py")
+                .len(),
+            1
+        );
+
+        let ts_resp_gpt6 = r#"
+import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-6.1-mini",
+  reasoning: { effort: "high" },
+  input: "Triage ticket.",
+});
+"#;
+        assert_eq!(
+            rule.check(ts_resp_gpt6, Language::Typescript, "/src/agent.ts")
+                .len(),
+            1
+        );
+
+        let ts_gpt6_medium = r#"
+import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-6.1",
+  reasoning: { effort: "medium" },
+  input: "Triage ticket.",
+});
+"#;
+        assert!(rule
+            .check(ts_gpt6_medium, Language::Typescript, "/src/agent.ts")
+            .is_empty());
+
+        let py_gpt6_omitted = r#"
+from openai import OpenAI
+client = OpenAI()
+client.responses.create(
+    model="gpt-6",
+    input="Draft summary.",
+)
+"#;
+        assert!(rule
+            .check(py_gpt6_omitted, Language::Python, "/src/agent.py")
             .is_empty());
     }
 

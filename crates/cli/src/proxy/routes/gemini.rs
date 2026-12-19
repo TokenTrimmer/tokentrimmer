@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 
 use crate::proxy::forward;
+use crate::proxy::prefix_diff::{self, RouteKind};
 use crate::proxy::routes::anthropic::AppState;
 use crate::proxy::routes::{check_session_budget, mode_str, observe_or_log_response};
 
@@ -83,6 +84,8 @@ pub async fn post_models(
         };
 
     let request_model = extract_gemini_model(&rest);
+    let prefix_snapshot =
+        prefix_diff::extract_prefix_snapshot(RouteKind::GeminiGenerateContent, &body);
 
     // Forward client headers directly to `upstream_gemini` (preserving
     // `x-goog-api-key` and never injecting `TT_API_KEY` into Google's API).
@@ -101,6 +104,7 @@ pub async fn post_models(
                 "gemini",
                 request_model,
                 None,
+                prefix_snapshot,
             );
             (resp.status, response_headers, body).into_response()
         }
@@ -123,10 +127,11 @@ mod tests {
     use super::*;
     use crate::proxy::config::{Config, Mode};
     use crate::proxy::listener::build_router;
+    use crate::proxy::prefix_diff::PrefixTracker;
     use crate::proxy::session::{LogLine, RequestDeltaEstimate, SessionLog};
     use httpmock::prelude::*;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn extract_gemini_model_parses_action_and_plain_segments() {
@@ -187,6 +192,7 @@ mod tests {
             config: Arc::new(cfg),
             http: reqwest::Client::new(),
             log,
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
         };
         let app = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -356,6 +362,8 @@ mod tests {
             provider_cache_write_tokens: None,
             provider_cache_status: None,
             provider_cache_saved_usd: None,
+            cache_miss_cause: None,
+            first_divergent_section: None,
         })
         .unwrap();
 

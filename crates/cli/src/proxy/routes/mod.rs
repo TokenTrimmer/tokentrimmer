@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::proxy::config::Mode;
 use crate::proxy::forward;
+use crate::proxy::prefix_diff::{PrefixBucket, PrefixSnapshot};
 use crate::proxy::preview::PreviewHeaders;
 use crate::proxy::routes::anthropic::AppState;
 use crate::proxy::session::{gateway_accounting_from_headers, LogLine};
@@ -75,6 +76,7 @@ pub(crate) fn mode_str(mode: Mode) -> &'static str {
 ///   `--mode bypass`): wraps the stream with zero-mutation observation that
 ///   parses usage/cache telemetry and updates `SessionLog` + the live HUD on
 ///   completion or abort.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn observe_or_log_response(
     state: &AppState,
     resp_headers: &HeaderMap,
@@ -83,6 +85,7 @@ pub(crate) fn observe_or_log_response(
     provider_hint: &'static str,
     request_model: Option<String>,
     preview_headers: Option<PreviewHeaders>,
+    prefix_snapshot: Option<PrefixSnapshot>,
 ) -> Body {
     let accounting = gateway_accounting_from_headers(resp_headers);
     let is_sse = stream_observe::is_event_stream(resp_headers);
@@ -102,6 +105,29 @@ pub(crate) fn observe_or_log_response(
             .model_used
             .as_deref()
             .or(request_model.as_deref());
+        let diagnostic = prefix_snapshot.and_then(|snapshot| {
+            let bucket = PrefixBucket::new(
+                snapshot.route_kind(),
+                model.unwrap_or("(unknown)"),
+                snapshot.prompt_cache_key().map(str::to_owned),
+            );
+            let mut tracker = state
+                .prefix_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.record_and_diagnose_with_status(
+                bucket,
+                snapshot,
+                accounting.provider_cache_read_tokens.unwrap_or(0),
+                accounting.provider_cache_write_tokens.unwrap_or(0),
+                accounting.provider_cache_status.as_deref(),
+            )
+        });
+        if let Some(diag) = diagnostic.as_ref() {
+            state
+                .log
+                .record_prefix_diff(diag.summary.clone(), diag.redacted_snippet.clone());
+        }
         let _ = state.log.append(&LogLine {
             timestamp: chrono::Utc::now().to_rfc3339(),
             mode,
@@ -125,6 +151,10 @@ pub(crate) fn observe_or_log_response(
             provider_cache_write_tokens: accounting.provider_cache_write_tokens,
             provider_cache_status: accounting.provider_cache_status.as_deref(),
             provider_cache_saved_usd: accounting.provider_cache_saved_usd,
+            cache_miss_cause: diagnostic.as_ref().map(|d| d.cause.clone()),
+            first_divergent_section: diagnostic
+                .as_ref()
+                .map(|d| d.first_divergent_section.clone()),
         });
         if !state.config.no_tui {
             tui::print_live_hud(&state.log.snapshot(), hud);
@@ -147,6 +177,8 @@ pub(crate) fn observe_or_log_response(
             trace_id_header: trace_id,
             preview_headers,
             header_accounting: accounting,
+            prefix_tracker: state.prefix_tracker.clone(),
+            prefix_snapshot,
         },
     )
 }

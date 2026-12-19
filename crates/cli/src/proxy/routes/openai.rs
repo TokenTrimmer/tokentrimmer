@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::proxy::config::{Config, ForwardTarget};
 use crate::proxy::forward;
+use crate::proxy::prefix_diff::{self, RouteKind};
 use crate::proxy::preview;
 use crate::proxy::routes::anthropic::AppState;
 use crate::proxy::routes::{check_session_budget, observe_or_log_response};
@@ -41,6 +42,8 @@ pub async fn post_chat_completions(
         }
     };
     let request_model = stream_observe::extract_request_model(&body);
+    let prefix_snapshot =
+        prefix_diff::extract_prefix_snapshot(RouteKind::OpenAiChatCompletions, &body);
     // Best-effort cost preview (bounded by PREVIEW_TIMEOUT_MS). On failure
     // the proxy forwards unannotated — never block the user request.
     let preview_headers = preview::fetch(&state.http, &state.config, &body).await;
@@ -56,6 +59,7 @@ pub async fn post_chat_completions(
                 "openai",
                 request_model,
                 preview_headers,
+                prefix_snapshot,
             );
             (resp.status, response_headers, body).into_response()
         }
@@ -101,6 +105,7 @@ pub async fn post_responses(
         }
     };
     let request_model = stream_observe::extract_request_model(&body);
+    let prefix_snapshot = prefix_diff::extract_prefix_snapshot(RouteKind::OpenAiResponses, &body);
     match forward::forward_post(&state.http, &upstream, h, body).await {
         Ok(resp) => {
             let response_headers = resp.headers.clone();
@@ -112,6 +117,7 @@ pub async fn post_responses(
                 "openai",
                 request_model,
                 None,
+                prefix_snapshot,
             );
             (resp.status, response_headers, body).into_response()
         }
@@ -132,10 +138,11 @@ pub async fn post_responses(
 mod tests {
     use super::*;
     use crate::proxy::config::{Config, Mode};
+    use crate::proxy::prefix_diff::PrefixTracker;
     use crate::proxy::session::{LogLine, RequestDeltaEstimate, SessionLog};
     use axum::http::StatusCode;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn responses_upstream_url_routes_gateway_vs_openai_per_mode() {
@@ -199,6 +206,8 @@ mod tests {
             provider_cache_write_tokens: None,
             provider_cache_status: None,
             provider_cache_saved_usd: None,
+            cache_miss_cause: None,
+            first_divergent_section: None,
         })
         .unwrap();
 
@@ -220,6 +229,7 @@ mod tests {
             config: Arc::new(cfg),
             http: reqwest::Client::new(),
             log: log.clone(),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
         };
 
         let resp = post_chat_completions(
@@ -271,6 +281,8 @@ mod tests {
             provider_cache_write_tokens: None,
             provider_cache_status: Some("hit"),
             provider_cache_saved_usd: Some(0.0135),
+            cache_miss_cause: None,
+            first_divergent_section: None,
         })
         .unwrap();
 
@@ -292,6 +304,7 @@ mod tests {
             config: Arc::new(cfg),
             http: reqwest::Client::new(),
             log: log.clone(),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
         };
 
         let resp = post_responses(
@@ -339,6 +352,7 @@ mod tests {
             config: Arc::new(cfg),
             http: reqwest::Client::new(),
             log,
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
         };
 
         let resp = post_responses(

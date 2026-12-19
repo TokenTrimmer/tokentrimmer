@@ -476,3 +476,155 @@ export async function classify(text: string) {
     assert!(pc.contains("id: tt-inspect"));
     assert!(pc.contains("inspect-v0.7.0"));
 }
+
+#[test]
+fn cli_wave8_autofixers_json_sarif_and_idempotent_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let big = "Evaluate every API endpoint against security, idempotency, latency, and schema invariants carefully. "
+        .repeat(340);
+
+    let py_file = src.join("wave8_openai.py");
+    write_file(
+        &py_file,
+        &format!(
+            r#"from openai import OpenAI
+
+client = OpenAI()
+
+def stream_review(query: str):
+    return client.chat.completions.create(
+        model="gpt-5.4",
+        max_completion_tokens=1024,
+        stream=True,
+        messages=[
+            {{"role": "system", "content": "{big}"}},
+            {{"role": "user", "content": query}},
+        ],
+    )
+"#
+        ),
+    );
+
+    let ts_file = src.join("wave8_thinking.ts");
+    write_file(
+        &ts_file,
+        r#"import Anthropic from "@anthropic-ai/sdk";
+import { GoogleGenAI } from "@google/genai";
+
+const claude = new Anthropic();
+const ai = new GoogleGenAI({});
+
+export async function deepThink(prompt: string) {
+  await claude.messages.create({
+    model: "claude-sonnet-4-6",
+    max_tokens: 32000,
+    thinking: { type: "enabled", budget_tokens: 24000 },
+    messages: [{ role: "user", content: prompt }],
+  });
+  return ai.models.generateContent({
+    model: "gemini-2.5-pro",
+    contents: prompt,
+    config: {
+      thinkingConfig: {
+        thinkingBudget: 20000,
+      },
+    },
+  });
+}
+"#,
+    );
+
+    // 1. `--format json` flags all 3 new autofixers as `autofixable: true`.
+    let (ok_json, stdout_json, stderr_json) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--format",
+        "json",
+        "--fail-on",
+        "critical",
+    ]);
+    assert!(ok_json, "json scan failed: {stderr_json}");
+    let findings_val: serde_json::Value = serde_json::from_str(&stdout_json).unwrap();
+    let findings_arr = findings_val.as_array().unwrap();
+    for rule_id in [
+        "openai-stream-missing-include-usage",
+        "model-thinking-budget-excessive",
+        "cache-openai-prompt-cache-retention-eligible",
+    ] {
+        assert!(
+            findings_arr
+                .iter()
+                .any(|f| f["rule_id"] == rule_id && f["autofixable"] == true),
+            "expected JSON finding with autofixable=true for {rule_id}:\n{stdout_json}"
+        );
+    }
+
+    // 2. `--fix-dry-run --format sarif` emits `result.fixes[].artifactChanges[]` for all 3.
+    let (ok_sarif, stdout_sarif, stderr_sarif) =
+        run_tt_inspect(&[src.to_str().unwrap(), "--fix-dry-run", "--format", "sarif"]);
+    assert!(ok_sarif, "sarif dry-run failed: {stderr_sarif}");
+    let sarif_val: serde_json::Value = serde_json::from_str(&stdout_sarif).unwrap();
+    let results = sarif_val["runs"][0]["results"].as_array().unwrap();
+    for rule_id in [
+        "openai-stream-missing-include-usage",
+        "model-thinking-budget-excessive",
+        "cache-openai-prompt-cache-retention-eligible",
+    ] {
+        assert!(
+            results.iter().any(|r| {
+                r["ruleId"] == rule_id
+                    && r["fixes"]
+                        .as_array()
+                        .is_some_and(|fs| !fs.is_empty() && fs[0]["artifactChanges"].is_array())
+            }),
+            "expected SARIF fixes[].artifactChanges[] for {rule_id}:\n{stdout_sarif}"
+        );
+    }
+
+    // 3. `--fix` applies all fixes cleanly and resolves all 3 new rules.
+    let (ok_fix, stdout_fix, stderr_fix) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--fix",
+        "--format",
+        "json",
+        "--fail-on",
+        "critical",
+    ]);
+    assert!(
+        ok_fix,
+        "fix failed:\nstdout:\n{stdout_fix}\nstderr:\n{stderr_fix}"
+    );
+    let remaining: serde_json::Value = serde_json::from_str(&stdout_fix).unwrap();
+    let remaining_ids: Vec<&str> = remaining
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["rule_id"].as_str())
+        .collect();
+    for rule_id in [
+        "openai-stream-missing-include-usage",
+        "model-thinking-budget-excessive",
+        "cache-openai-prompt-cache-retention-eligible",
+    ] {
+        assert!(
+            !remaining_ids.contains(&rule_id),
+            "expected 0 remaining findings for {rule_id}, got {remaining_ids:?}"
+        );
+    }
+
+    let fixed_py = std::fs::read_to_string(&py_file).unwrap();
+    let fixed_ts = std::fs::read_to_string(&ts_file).unwrap();
+    assert!(fixed_py.contains(r#"stream_options={"include_usage": True}"#));
+    assert!(fixed_py.contains(r#"prompt_cache_retention="24h""#));
+    assert!(fixed_ts.contains("budget_tokens: 8192"));
+    assert!(fixed_ts.contains("thinkingBudget: 8192"));
+
+    // 4. Second `--fix` pass is idempotent (0 edits).
+    let (ok_again, _stdout_again, stderr_again) =
+        run_tt_inspect(&[src.to_str().unwrap(), "--fix", "--fail-on", "critical"]);
+    assert!(ok_again, "second --fix failed: {stderr_again}");
+    assert!(
+        stderr_again.contains("Applied 0 deterministic fix(es)"),
+        "expected 0 edits on second pass; stderr:\n{stderr_again}"
+    );
+}

@@ -99,6 +99,7 @@ pub struct Config {
     pub session_budget_usd: Option<f64>,
     pub enforce_session_budget: bool,
     pub no_color: bool,
+    pub show_prefix_diff: bool,
 }
 
 impl Config {
@@ -128,6 +129,7 @@ impl Config {
             session_budget_usd: None,
             enforce_session_budget: false,
             no_color: false,
+            show_prefix_diff: false,
         }
     }
 
@@ -143,6 +145,11 @@ impl Config {
 
     pub fn with_no_color(mut self, no_color: bool) -> Self {
         self.no_color = no_color;
+        self
+    }
+
+    pub fn with_show_prefix_diff(mut self, show_prefix_diff: bool) -> Self {
+        self.show_prefix_diff = show_prefix_diff;
         self
     }
 

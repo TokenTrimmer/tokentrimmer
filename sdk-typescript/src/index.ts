@@ -103,6 +103,7 @@ export {
   prepareOpenAICache,
   wrapAnthropic,
   wrapOpenAI,
+  wrapGemini,
   type ProviderCacheStatus,
   type ProviderCacheHealth,
   type CacheThrashWarning,
@@ -113,6 +114,7 @@ export {
   type PrepareOpenAICacheOptions,
   type WrapAnthropicOptions,
   type WrapOpenAIOptions,
+  type WrapGeminiOptions,
 } from './cache-health.js';
 
 export {

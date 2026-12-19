@@ -79,6 +79,16 @@ pub struct RouteSummary {
     pub cache_creation_tokens: u64,
 }
 
+/// Aggregated prompt-cache miss / thrash root-cause summary (sorted descending
+/// by occurrence count).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CacheMissCauseSummary {
+    pub cause: String,
+    pub count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_divergent_section: Option<String>,
+}
+
 /// Aggregated local `tt proxy` spend and prompt-cache report.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProxyReport {
@@ -96,6 +106,7 @@ pub struct ProxyReport {
     pub cache_creation_tokens: u64,
     pub cache_hit_ratio: Option<f64>,
     pub thrash_requests: u64,
+    pub cache_miss_causes: Vec<CacheMissCauseSummary>,
     pub estimated_provider_cache_saved_usd: f64,
     pub provider_cache_savings_note: String,
     pub malformed_lines_skipped: u64,
@@ -214,6 +225,23 @@ struct RouteAcc {
     cache_creation_tokens: u64,
 }
 
+#[derive(Default)]
+struct CauseAcc {
+    count: u64,
+    sections: BTreeMap<String, u64>,
+}
+
+fn sanitize_label(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Pure, bounded aggregator reading trailing `days` UTC daily `YYYY-MM-DD.jsonl`
 /// session logs from `session_log_dir`.
 #[must_use]
@@ -239,6 +267,7 @@ pub fn build_report(
     let mut by_day: Vec<DaySummary> = Vec::new();
     let mut model_map: BTreeMap<String, ModelAcc> = BTreeMap::new();
     let mut route_map: BTreeMap<String, RouteAcc> = BTreeMap::new();
+    let mut cause_map: BTreeMap<String, CauseAcc> = BTreeMap::new();
 
     // Iterate chronologically oldest -> newest so `by_day` is naturally sorted.
     for offset in 0..clamped_days {
@@ -336,6 +365,14 @@ pub fn build_report(
             r_acc.cost_usd += cost;
             r_acc.cache_read_tokens = r_acc.cache_read_tokens.saturating_add(read_tok);
             r_acc.cache_creation_tokens = r_acc.cache_creation_tokens.saturating_add(write_tok);
+
+            if let Some(cause) = sanitize_label(rec.cache_miss_cause.as_deref()) {
+                let c_acc = cause_map.entry(cause).or_default();
+                c_acc.count += 1;
+                if let Some(section) = sanitize_label(rec.first_divergent_section.as_deref()) {
+                    *c_acc.sections.entry(section).or_default() += 1;
+                }
+            }
         }
 
         if day.requests > 0 {
@@ -378,6 +415,25 @@ pub fn build_report(
             .then_with(|| a.route.cmp(&b.route))
     });
 
+    let mut cache_miss_causes: Vec<CacheMissCauseSummary> = cause_map
+        .into_iter()
+        .map(|(cause, acc)| {
+            let top_divergent_section = acc
+                .sections
+                .into_iter()
+                .max_by(|(sec_a, cnt_a), (sec_b, cnt_b)| {
+                    cnt_a.cmp(cnt_b).then_with(|| sec_b.cmp(sec_a))
+                })
+                .map(|(sec, _)| sec);
+            CacheMissCauseSummary {
+                cause,
+                count: acc.count,
+                top_divergent_section,
+            }
+        })
+        .collect();
+    cache_miss_causes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.cause.cmp(&b.cause)));
+
     let total_cache_tokens = cache_read_tokens.saturating_add(cache_creation_tokens);
     let cache_hit_ratio = if total_cache_tokens == 0 {
         None
@@ -400,6 +456,7 @@ pub fn build_report(
         cache_creation_tokens,
         cache_hit_ratio,
         thrash_requests,
+        cache_miss_causes,
         estimated_provider_cache_saved_usd,
         provider_cache_savings_note: PROVIDER_CACHE_SAVINGS_NOTE.to_string(),
         malformed_lines_skipped,
@@ -519,6 +576,23 @@ pub fn render_table(report: &ProxyReport) -> String {
         }
     }
 
+    if !report.cache_miss_causes.is_empty() {
+        out.push_str("\nCache Miss Causes\n");
+        out.push_str(&format!(
+            "  {:<28} {:>8} {:<24}\n",
+            "Cause", "Count", "Top Divergent Section"
+        ));
+        out.push_str(&format!("  {}\n", "-".repeat(62)));
+        for c in &report.cache_miss_causes {
+            out.push_str(&format!(
+                "  {:<28} {:>8} {:<24}\n",
+                c.cause,
+                c.count,
+                c.top_divergent_section.as_deref().unwrap_or("(unknown)"),
+            ));
+        }
+    }
+
     out.push_str("\n*Provider-native prompt-cache savings (estimated from embedded catalog; not TokenTrimmer gateway fee savings).\n");
     if report.malformed_lines_skipped > 0 {
         out.push_str(&format!(
@@ -611,6 +685,20 @@ pub fn render_markdown(report: &ProxyReport) -> String {
                 d.cost_usd,
                 format_compact_tokens(d.cache_read_tokens),
                 format_compact_tokens(d.cache_creation_tokens),
+            ));
+        }
+    }
+
+    if !report.cache_miss_causes.is_empty() {
+        out.push_str("\n#### Cache Miss Causes\n\n");
+        out.push_str("| Cause | Count | Top Divergent Section |\n");
+        out.push_str("| :--- | ---: | :--- |\n");
+        for c in &report.cache_miss_causes {
+            out.push_str(&format!(
+                "| `{}` | {} | `{}` |\n",
+                c.cause,
+                c.count,
+                c.top_divergent_section.as_deref().unwrap_or("(unknown)"),
             ));
         }
     }
@@ -849,5 +937,64 @@ mod tests {
             "/v1beta/models"
         );
         assert_eq!(normalize_route(""), "(unknown)");
+    }
+
+    #[test]
+    fn aggregates_and_renders_cache_miss_causes_across_table_markdown_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+        write_day_jsonl(
+            dir.path(),
+            "2026-12-18",
+            &[
+                r#"{"timestamp":"2026-12-18T10:00:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.10,"provider_cache_read_tokens":200,"provider_cache_write_tokens":3000,"cache_miss_cause":"system_volatile_line","first_divergent_section":"system"}"#,
+                r#"{"timestamp":"2026-12-18T10:01:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.10,"provider_cache_read_tokens":200,"provider_cache_write_tokens":3000,"cache_miss_cause":"system_volatile_line","first_divergent_section":"system"}"#,
+                r#"{"timestamp":"2026-12-18T10:02:00Z","mode":"bypass","route":"POST /v1beta/models","model":"gemini-3.5-flash","cost_usd":0.05,"provider_cache_read_tokens":0,"provider_cache_write_tokens":0,"cache_miss_cause":"system_volatile_line","first_divergent_section":"systemInstruction"}"#,
+                r#"{"timestamp":"2026-12-18T10:03:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.12,"provider_cache_read_tokens":0,"provider_cache_write_tokens":4000,"cache_miss_cause":"tools_reordered","first_divergent_section":"tools"}"#,
+                // Legacy entry with no cache_miss_cause must be handled cleanly.
+                r#"{"timestamp":"2026-12-18T10:04:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.03,"provider_cache_read_tokens":8000,"provider_cache_write_tokens":0}"#,
+            ],
+        );
+
+        let report = build_report(dir.path(), today, 1, MAX_LOG_FILE_BYTES);
+        assert_eq!(report.cache_miss_causes.len(), 2);
+        assert_eq!(report.cache_miss_causes[0].cause, "system_volatile_line");
+        assert_eq!(report.cache_miss_causes[0].count, 3);
+        assert_eq!(
+            report.cache_miss_causes[0].top_divergent_section.as_deref(),
+            Some("system")
+        );
+        assert_eq!(report.cache_miss_causes[1].cause, "tools_reordered");
+        assert_eq!(report.cache_miss_causes[1].count, 1);
+        assert_eq!(
+            report.cache_miss_causes[1].top_divergent_section.as_deref(),
+            Some("tools")
+        );
+
+        let table = render_table(&report);
+        assert!(table.contains("Cache Miss Causes"), "{table}");
+        assert!(table.contains("system_volatile_line"), "{table}");
+        assert!(table.contains("tools_reordered"), "{table}");
+        assert!(table.contains("Top Divergent Section"), "{table}");
+
+        let md = render_markdown(&report);
+        assert!(md.contains("#### Cache Miss Causes"), "{md}");
+        assert!(
+            md.contains("| `system_volatile_line` | 3 | `system` |"),
+            "{md}"
+        );
+        assert!(md.contains("| `tools_reordered` | 1 | `tools` |"), "{md}");
+
+        let json_str = render_json(&report).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let causes = val["cache_miss_causes"].as_array().unwrap();
+        assert_eq!(causes.len(), 2);
+        assert_eq!(causes[0]["cause"], "system_volatile_line");
+        assert_eq!(causes[0]["count"], 3);
+        assert_eq!(causes[0]["top_divergent_section"], "system");
+        assert_eq!(causes[1]["cause"], "tools_reordered");
+        assert_eq!(causes[1]["count"], 1);
+        assert_eq!(causes[1]["top_divergent_section"], "tools");
     }
 }

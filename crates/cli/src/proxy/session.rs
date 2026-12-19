@@ -202,6 +202,8 @@ pub struct Rollup {
     pub last_provider_cache_status: Option<String>,
     pub last_model: Option<String>,
     pub budget_rejections: u32,
+    pub last_prefix_diff_summary: Option<String>,
+    pub last_prefix_diff_snippet: Option<String>,
 }
 
 impl Rollup {
@@ -268,12 +270,16 @@ pub struct LogLine<'a> {
     pub provider_cache_status: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_cache_saved_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_miss_cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_divergent_section: Option<String>,
 }
 
 /// Owned, deserializable counterpart to [`LogLine`] matching the exact JSONL
 /// schema written by [`SessionLog`]. Missing fields default cleanly so older
 /// session logs remain readable across CLI upgrades.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoredLogLine {
     pub timestamp: String,
@@ -294,6 +300,10 @@ pub struct StoredLogLine {
     pub provider_cache_write_tokens: Option<u64>,
     pub provider_cache_status: Option<String>,
     pub provider_cache_saved_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_miss_cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_divergent_section: Option<String>,
 }
 
 pub struct SessionLog {
@@ -376,6 +386,14 @@ impl SessionLog {
         r.budget_rejections += 1;
     }
 
+    /// Record the latest in-memory prefix-diff diagnostic for live HUD display.
+    /// Neither the summary nor the redacted diff snippet is written to disk.
+    pub fn record_prefix_diff(&self, summary: String, redacted_snippet: Option<String>) {
+        let mut r = self.rollup.lock().unwrap();
+        r.last_prefix_diff_summary = Some(summary);
+        r.last_prefix_diff_snippet = redacted_snippet;
+    }
+
     pub fn snapshot(&self) -> Rollup {
         self.rollup.lock().unwrap().clone()
     }
@@ -420,6 +438,8 @@ mod tests {
             provider_cache_write_tokens: None,
             provider_cache_status: None,
             provider_cache_saved_usd: None,
+            cache_miss_cause: None,
+            first_divergent_section: None,
         }
     }
 
@@ -738,9 +758,57 @@ mod tests {
         assert_eq!(partial.cost_usd, Some(0.42));
         assert_eq!(partial.route, "");
         assert_eq!(partial.model, None);
+        assert_eq!(partial.cache_miss_cause, None);
+        assert_eq!(partial.first_divergent_section, None);
         assert_eq!(
             partial.request_delta_estimate,
             RequestDeltaEstimate::Unmeasured
         );
+    }
+
+    #[test]
+    fn jsonl_persists_value_free_cache_miss_cause_and_never_writes_snippet() {
+        let d = tempfile::tempdir().unwrap();
+        let log = SessionLog::new(d.path()).unwrap();
+
+        let mut line = log_line(RequestDeltaEstimate::Unmeasured);
+        line.provider_cache_read_tokens = Some(100);
+        line.provider_cache_write_tokens = Some(4_000);
+        line.provider_cache_status = Some("thrash");
+        line.cache_miss_cause = Some("system_volatile_line".into());
+        line.first_divergent_section = Some("system".into());
+        log.record_prefix_diff(
+            "system diverged at byte 42 (volatile line changed)".into(),
+            Some(
+                "- Current time: 2026-12-18T10:00:00Z\n+ Current time: 2026-12-18T10:01:00Z".into(),
+            ),
+        );
+        log.append(&line).unwrap();
+
+        let body = std::fs::read_to_string(log.path()).unwrap();
+        assert!(body.contains("\"cache_miss_cause\":\"system_volatile_line\""));
+        assert!(body.contains("\"first_divergent_section\":\"system\""));
+        assert!(
+            !body.contains("Current time"),
+            "raw/redacted diff snippet must never be persisted to JSONL: {body}"
+        );
+        assert!(
+            !body.contains("redacted_snippet"),
+            "redacted_snippet must never be persisted to JSONL: {body}"
+        );
+
+        let stored: StoredLogLine = serde_json::from_str(body.trim()).unwrap();
+        assert_eq!(
+            stored.cache_miss_cause.as_deref(),
+            Some("system_volatile_line")
+        );
+        assert_eq!(stored.first_divergent_section.as_deref(), Some("system"));
+
+        // Legacy JSONL without the new fields remains 100% readable.
+        let legacy_json = r#"{"timestamp":"2026-12-17T00:00:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.12,"provider_cache_read_tokens":5000,"provider_cache_write_tokens":0,"provider_cache_status":"hit"}"#;
+        let legacy: StoredLogLine = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.cache_miss_cause, None);
+        assert_eq!(legacy.first_divergent_section, None);
+        assert_eq!(legacy.provider_cache_read_tokens, Some(5000));
     }
 }

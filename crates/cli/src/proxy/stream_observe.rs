@@ -12,7 +12,7 @@
 //! stream completion (or mid-stream abort via `Drop`).
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
@@ -21,6 +21,7 @@ use futures::Stream;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::proxy::prefix_diff::{PrefixBucket, PrefixSnapshot, PrefixTracker};
 use crate::proxy::preview::PreviewHeaders;
 use crate::proxy::session::{
     classify_provider_cache_status, normalize_provider_cache_status, GatewayAccounting, LogLine,
@@ -84,6 +85,8 @@ pub struct ObservationContext {
     pub trace_id_header: Option<String>,
     pub preview_headers: Option<PreviewHeaders>,
     pub header_accounting: GatewayAccounting,
+    pub prefix_tracker: Arc<Mutex<PrefixTracker>>,
+    pub prefix_snapshot: Option<PrefixSnapshot>,
 }
 
 /// Passively observed token usage, cache metrics, and optional authoritative
@@ -830,6 +833,26 @@ fn record_observed_response(ctx: ObservationContext, obs: ObservedUsage) {
     let output_tokens: Option<u32> = obs.output_tokens.map(|v| v.min(u64::from(u32::MAX)) as u32);
     let cache_layer = ctx.cache_layer_header.or(obs.gateway_cache_layer);
 
+    let diagnostic = ctx.prefix_snapshot.and_then(|snapshot| {
+        let bucket = PrefixBucket::new(
+            snapshot.route_kind(),
+            model.as_deref().unwrap_or("(unknown)"),
+            snapshot.prompt_cache_key().map(str::to_owned),
+        );
+        let mut tracker = ctx.prefix_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.record_and_diagnose_with_status(
+            bucket,
+            snapshot,
+            cache_read_tokens.unwrap_or(0),
+            cache_write_tokens.unwrap_or(0),
+            provider_cache_status.as_deref(),
+        )
+    });
+    if let Some(diag) = diagnostic.as_ref() {
+        ctx.log
+            .record_prefix_diff(diag.summary.clone(), diag.redacted_snippet.clone());
+    }
+
     let _ = ctx.log.append(&LogLine {
         timestamp: chrono::Utc::now().to_rfc3339(),
         mode: ctx.mode,
@@ -855,6 +878,10 @@ fn record_observed_response(ctx: ObservationContext, obs: ObservedUsage) {
         provider_cache_write_tokens: cache_write_tokens,
         provider_cache_status: provider_cache_status.as_deref(),
         provider_cache_saved_usd,
+        cache_miss_cause: diagnostic.as_ref().map(|d| d.cause.clone()),
+        first_divergent_section: diagnostic
+            .as_ref()
+            .map(|d| d.first_divergent_section.clone()),
     });
 
     if !ctx.no_tui {
@@ -950,6 +977,7 @@ mod tests {
                 session_budget_usd: None,
                 enforce_session_budget: false,
                 mode: Mode::Bypass,
+                show_prefix_diff: false,
             },
             no_tui: true,
             mode: "bypass",
@@ -962,6 +990,8 @@ mod tests {
             header_accounting: crate::proxy::session::gateway_accounting_from_headers(
                 &HeaderMap::new(),
             ),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
+            prefix_snapshot: None,
         }
     }
 

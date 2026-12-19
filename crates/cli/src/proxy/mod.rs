@@ -5,6 +5,7 @@
 pub mod config;
 pub mod forward;
 pub mod listener;
+pub mod prefix_diff;
 pub mod preview;
 pub mod report;
 pub mod routes;
