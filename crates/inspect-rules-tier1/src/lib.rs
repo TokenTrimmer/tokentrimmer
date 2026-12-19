@@ -5,6 +5,7 @@ pub mod rules;
 
 pub use rules::AgentNoTerminationConditionRule;
 pub use rules::AgentRunawayLoopTripwireRule;
+pub use rules::CacheAnthropicBelowMinTokensRule;
 pub use rules::CacheAnthropicBreakpointOverflowRule;
 pub use rules::CacheAnthropicPromptCacheMissingRule;
 pub use rules::CacheAnthropicToolsNotCachedRule;
@@ -13,6 +14,8 @@ pub use rules::CacheGeminiContextCacheMissingRule;
 pub use rules::CacheNonDeterministicToolsRule;
 pub use rules::CacheOpenaiPromptCacheEligibleRule;
 pub use rules::CacheOpenaiPromptCacheKeyMissingRule;
+pub use rules::CacheOpenaiPromptCacheRetentionEligibleRule;
+pub use rules::CacheOpenaiVolatilePromptCacheKeyRule;
 pub use rules::ConfigAgentsMdContainsSecretsRule;
 pub use rules::ConfigAgentsMdTooLongRule;
 pub use rules::ConfigNoAgentsMdRule;
@@ -24,7 +27,9 @@ pub use rules::ModelDeprecatedRule;
 pub use rules::ModelFlagshipForClassificationRule;
 pub use rules::ModelFlagshipForExtractionRule;
 pub use rules::ModelReasoningEffortDefaultHighRule;
+pub use rules::ModelThinkingBudgetExcessiveRule;
 pub use rules::OpenaiResponsesStoreDefaultTrueRule;
+pub use rules::OpenaiStreamMissingIncludeUsageRule;
 pub use rules::OutputNGreaterThanOneRule;
 pub use rules::OutputNoMaxTokensRule;
 pub use rules::PromptBloatedSystemRule;
@@ -80,6 +85,14 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(OpenaiResponsesStoreDefaultTrueRule::new()),
         Box::new(CacheGeminiContextCacheMissingRule::new()),
         Box::new(McpToolSchemaBloatRule::new()),
+        // Wave-8A-2 2026 Tier-1 rules (#31-#35): streaming usage telemetry,
+        // excessive thinking budgets, volatile prompt cache keys, Anthropic
+        // minimum cacheable token floor, and OpenAI 24h cache retention.
+        Box::new(OpenaiStreamMissingIncludeUsageRule::new()),
+        Box::new(ModelThinkingBudgetExcessiveRule::new()),
+        Box::new(CacheOpenaiVolatilePromptCacheKeyRule::new()),
+        Box::new(CacheAnthropicBelowMinTokensRule::new()),
+        Box::new(CacheOpenaiPromptCacheRetentionEligibleRule::new()),
     ]
 }
 

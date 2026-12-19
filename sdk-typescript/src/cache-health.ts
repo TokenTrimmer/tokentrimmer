@@ -437,24 +437,36 @@ export interface PrepareOpenAICacheOptions {
 /** Options controlling {@link wrapAnthropic}. */
 export interface WrapAnthropicOptions extends PrepareAnthropicCacheOptions {
   /**
-   * Emit warnings when provider cache thrashing is detected on non-streaming
-   * responses. Pass `true` (default) for default `console.warn` warnings,
+   * Emit warnings when provider cache thrashing is detected on responses or
+   * streams. Pass `true` (default) for default `console.warn` warnings,
    * `false` to disable, or a {@link WarnOnCacheThrashOptions} object.
    */
   warnOnCacheThrash?: boolean | WarnOnCacheThrashOptions;
-  /** Optional callback invoked with extracted {@link ProviderCacheHealth} on non-streaming responses carrying `.usage`. */
+  /** Optional callback invoked with extracted {@link ProviderCacheHealth} on responses or streams carrying `.usage`. */
   onCacheHealth?: (health: ProviderCacheHealth) => void;
 }
 
 /** Options controlling {@link wrapOpenAI}. */
 export interface WrapOpenAIOptions extends PrepareOpenAICacheOptions {
   /**
-   * Emit warnings when provider cache thrashing is detected on non-streaming
-   * responses. Pass `true` (default) for default `console.warn` warnings,
+   * Emit warnings when provider cache thrashing is detected on responses or
+   * streams. Pass `true` (default) for default `console.warn` warnings,
    * `false` to disable, or a {@link WarnOnCacheThrashOptions} object.
    */
   warnOnCacheThrash?: boolean | WarnOnCacheThrashOptions;
-  /** Optional callback invoked with extracted {@link ProviderCacheHealth} on non-streaming responses carrying `.usage`. */
+  /** Optional callback invoked with extracted {@link ProviderCacheHealth} on responses or streams carrying `.usage`. */
+  onCacheHealth?: (health: ProviderCacheHealth) => void;
+}
+
+/** Options controlling {@link wrapGemini}. */
+export interface WrapGeminiOptions {
+  /**
+   * Emit warnings when provider cache thrashing is detected on responses or
+   * streams. Pass `true` (default) for default `console.warn` warnings,
+   * `false` to disable, or a {@link WarnOnCacheThrashOptions} object.
+   */
+  warnOnCacheThrash?: boolean | WarnOnCacheThrashOptions;
+  /** Optional callback invoked with extracted {@link ProviderCacheHealth} on responses or streams carrying `usageMetadata`. */
   onCacheHealth?: (health: ProviderCacheHealth) => void;
 }
 
@@ -895,22 +907,12 @@ function extractOpenAIStaticSystem(src: Record<string, unknown>): unknown[] {
   return staticPrefix;
 }
 
-/**
- * Pure, non-mutating cache-hygiene preprocessor for OpenAI Chat Completions and
- * Responses API request parameters.
- *
- * - Deterministically canonicalizes `tools` (when present and `canonicalizeTools !== false`).
- * - When `prompt_cache_key` is absent or blank, derives a deterministic stable key
- *   `tt-cache-<prefix>-<sha256_12>` hashed from the static system/developer prompt,
- *   Responses `instructions`, canonicalized tools, model, and optional `namespace`
- *   (byte-for-byte identical to Python's `prepare_openai_cache`).
- * - When `retention` (`'in_memory'` | `'24h'`) is provided and `prompt_cache_retention`
- *   is absent or blank, sets `prompt_cache_retention`.
- * - Never mutates the caller's input object or nested arrays/objects.
- */
-export function prepareOpenAICache<T extends object>(
+type OpenAIStreamOptionsPolicy = 'auto' | 'chat' | 'responses';
+
+function prepareOpenAICacheInternal<T extends object>(
   params: T,
-  options: PrepareOpenAICacheOptions = {},
+  options: PrepareOpenAICacheOptions,
+  streamOptionsPolicy: OpenAIStreamOptionsPolicy,
 ): T {
   const shouldCanonicalizeTools = options.canonicalizeTools !== false;
   const src = params as Record<string, unknown>;
@@ -951,7 +953,46 @@ export function prepareOpenAICache<T extends object>(
     }
   }
 
+  const isResponsesPayload =
+    !Array.isArray(src.messages) && (src.input !== undefined || src.instructions !== undefined);
+  const shouldInjectStreamUsage =
+    src.stream === true &&
+    (streamOptionsPolicy === 'chat' || (streamOptionsPolicy === 'auto' && !isResponsesPayload));
+  if (shouldInjectStreamUsage) {
+    const existingStreamOpts = src.stream_options;
+    if (isPlainRecord(existingStreamOpts)) {
+      if (existingStreamOpts.include_usage !== false) {
+        out.stream_options = { ...existingStreamOpts, include_usage: true };
+      }
+    } else if (existingStreamOpts === undefined || existingStreamOpts === null) {
+      out.stream_options = { include_usage: true };
+    }
+  }
+
   return out as T;
+}
+
+/**
+ * Pure, non-mutating cache-hygiene preprocessor for OpenAI Chat Completions and
+ * Responses API request parameters.
+ *
+ * - Deterministically canonicalizes `tools` (when present and `canonicalizeTools !== false`).
+ * - When `prompt_cache_key` is absent or blank, derives a deterministic stable key
+ *   `tt-cache-<prefix>-<sha256_12>` hashed from the static system/developer prompt,
+ *   Responses `instructions`, canonicalized tools, model, and optional `namespace`
+ *   (byte-for-byte identical to Python's `prepare_openai_cache`).
+ * - When `retention` (`'in_memory'` | `'24h'`) is provided and `prompt_cache_retention`
+ *   is absent or blank, sets `prompt_cache_retention`.
+ * - When `stream: true` on Chat Completions payloads, automatically sets
+ *   `stream_options: { include_usage: true }` (preserving any other `stream_options`
+ *   keys and respecting an explicit `include_usage: false`).
+ * - Never mutates the caller's input object or nested arrays/objects.
+ */
+export function prepareOpenAICache<T extends object>(
+  params: T,
+  options: PrepareOpenAICacheOptions = {},
+): T {
+  return prepareOpenAICacheInternal(params, options, 'auto');
 }
 
 const EMPTY_CACHE_HEALTH: ProviderCacheHealth = {
@@ -965,13 +1006,15 @@ const EMPTY_CACHE_HEALTH: ProviderCacheHealth = {
 
 /**
  * Extract {@link ProviderCacheHealth} directly from a native provider `response.usage`
- * object (zero TokenTrimmer Gateway required).
+ * or `response.usageMetadata` object (zero TokenTrimmer Gateway required).
  *
  * Supports:
  * - Native Anthropic Messages API (`cache_read_input_tokens`, `cache_creation_input_tokens`,
  *   `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`, `input_tokens`)
  * - Native OpenAI Chat Completions (`prompt_tokens_details.cached_tokens`, `prompt_tokens`)
  * - Native OpenAI Responses API (`input_tokens_details.cached_tokens`, `input_tokens`)
+ * - Native Google Gemini (`usageMetadata` / `usage_metadata`, `cachedContentTokenCount` /
+ *   `cached_content_token_count`, `promptTokenCount` / `prompt_token_count`)
  *
  * Returns the exact same {@link ProviderCacheHealth} shape as
  * {@link extractProviderCacheHealth} so {@link warnOnCacheThrash} works out of the box.
@@ -1022,7 +1065,27 @@ export function extractProviderCacheHealthFromUsage(usage: unknown): ProviderCac
     }
   }
 
-  // 4. Flat `cached_tokens` fallback.
+  // 4. Google Gemini (`usageMetadata` / `usage_metadata`, both camelCase and snake_case).
+  const geminiMeta = isPlainRecord(u.usageMetadata)
+    ? u.usageMetadata
+    : isPlainRecord(u.usage_metadata)
+      ? u.usage_metadata
+      : u;
+  const geminiCached =
+    parseNonNegSafeInt(geminiMeta.cachedContentTokenCount) ??
+    parseNonNegSafeInt(geminiMeta.cached_content_token_count);
+  if (geminiCached !== null) {
+    const geminiPrompt =
+      parseNonNegSafeInt(geminiMeta.promptTokenCount) ??
+      parseNonNegSafeInt(geminiMeta.prompt_token_count);
+    const base = buildProviderCacheHealth(geminiCached, 0, null, null);
+    if (geminiPrompt !== null && geminiPrompt > 0) {
+      return { ...base, hitRatio: Math.min(1, geminiCached / geminiPrompt) };
+    }
+    return base;
+  }
+
+  // 5. Flat `cached_tokens` fallback.
   const flatCached = parseNonNegSafeInt(u.cached_tokens);
   if (flatCached !== null) {
     const totalPrompt = parseNonNegSafeInt(u.prompt_tokens) ?? parseNonNegSafeInt(u.input_tokens);
@@ -1041,11 +1104,9 @@ interface UsageInspectConfig {
   onCacheHealth?: (health: ProviderCacheHealth) => void;
 }
 
-function inspectUsageResponse(response: unknown, config: UsageInspectConfig): void {
-  if (response === null || typeof response !== 'object') return;
-  const usage = (response as { usage?: unknown }).usage;
-  if (usage === null || usage === undefined || typeof usage !== 'object') return;
+type ProviderStreamMode = 'openai' | 'anthropic' | 'gemini';
 
+function emitCacheHealthFromUsage(usage: unknown, config: UsageInspectConfig): void {
   const health = extractProviderCacheHealthFromUsage(usage);
   config.onCacheHealth?.(health);
 
@@ -1057,25 +1118,407 @@ function inspectUsageResponse(response: unknown, config: UsageInspectConfig): vo
   }
 }
 
-function wrapCreateResult(result: unknown, config: UsageInspectConfig): unknown {
+function extractUsageObjectFromResponse(
+  response: unknown,
+  mode: ProviderStreamMode,
+): Record<string, unknown> | null {
+  if (!isPlainRecord(response)) return null;
+  if (mode === 'gemini') {
+    if (isPlainRecord(response.usageMetadata)) return response.usageMetadata;
+    if (isPlainRecord(response.usage_metadata)) return response.usage_metadata;
+    if (isPlainRecord(response.usage)) return response.usage;
+    return null;
+  }
+  return isPlainRecord(response.usage) ? response.usage : null;
+}
+
+function inspectUsageResponse(
+  response: unknown,
+  config: UsageInspectConfig,
+  mode: ProviderStreamMode,
+): void {
+  const usage = extractUsageObjectFromResponse(response, mode);
+  if (usage === null) return;
+  emitCacheHealthFromUsage(usage, config);
+}
+
+function mergeNonNegField(
+  target: Record<string, unknown>,
+  key: string,
+  incoming: unknown,
+): void {
+  const parsed = parseNonNegSafeInt(incoming);
+  if (parsed === null) return;
+  const existing = parseNonNegSafeInt(target[key]);
+  if (existing === null || parsed > 0 || existing === 0) {
+    target[key] = parsed;
+  }
+}
+
+class StreamCacheHealthObserver {
+  private emitted = false;
+  private hasUsage = false;
+  private lastUsage: Record<string, unknown> | null = null;
+  private readonly anthropicAcc: Record<string, unknown> = {};
+  private readonly geminiAcc: Record<string, unknown> = {};
+
+  constructor(
+    private readonly mode: ProviderStreamMode,
+    private readonly config: UsageInspectConfig,
+  ) {}
+
+  private mergeAnthropicUsage(usage: Record<string, unknown>): void {
+    this.hasUsage = true;
+    mergeNonNegField(this.anthropicAcc, 'input_tokens', usage.input_tokens);
+    mergeNonNegField(this.anthropicAcc, 'output_tokens', usage.output_tokens);
+    mergeNonNegField(this.anthropicAcc, 'cache_read_input_tokens', usage.cache_read_input_tokens);
+    mergeNonNegField(
+      this.anthropicAcc,
+      'cache_creation_input_tokens',
+      usage.cache_creation_input_tokens,
+    );
+    if (isPlainRecord(usage.cache_creation)) {
+      const existing = isPlainRecord(this.anthropicAcc.cache_creation)
+        ? this.anthropicAcc.cache_creation
+        : {};
+      mergeNonNegField(
+        existing,
+        'ephemeral_5m_input_tokens',
+        usage.cache_creation.ephemeral_5m_input_tokens,
+      );
+      mergeNonNegField(
+        existing,
+        'ephemeral_1h_input_tokens',
+        usage.cache_creation.ephemeral_1h_input_tokens,
+      );
+      if (Object.keys(existing).length > 0) {
+        this.anthropicAcc.cache_creation = existing;
+      }
+    }
+  }
+
+  private mergeGeminiUsage(meta: Record<string, unknown>): void {
+    this.hasUsage = true;
+    mergeNonNegField(
+      this.geminiAcc,
+      'promptTokenCount',
+      meta.promptTokenCount ?? meta.prompt_token_count,
+    );
+    mergeNonNegField(
+      this.geminiAcc,
+      'cachedContentTokenCount',
+      meta.cachedContentTokenCount ?? meta.cached_content_token_count,
+    );
+    mergeNonNegField(
+      this.geminiAcc,
+      'candidatesTokenCount',
+      meta.candidatesTokenCount ?? meta.candidates_token_count,
+    );
+    mergeNonNegField(
+      this.geminiAcc,
+      'totalTokenCount',
+      meta.totalTokenCount ?? meta.total_token_count,
+    );
+  }
+
+  observeChunk(chunk: unknown): void {
+    if (!isPlainRecord(chunk)) return;
+
+    if (this.mode === 'openai') {
+      if (isPlainRecord(chunk.usage)) {
+        this.lastUsage = chunk.usage;
+        this.hasUsage = true;
+        return;
+      }
+      if (isPlainRecord(chunk.response) && isPlainRecord(chunk.response.usage)) {
+        this.lastUsage = chunk.response.usage;
+        this.hasUsage = true;
+      }
+      return;
+    }
+
+    if (this.mode === 'anthropic') {
+      if (chunk.type === 'message_start') {
+        if (isPlainRecord(chunk.message) && isPlainRecord(chunk.message.usage)) {
+          this.mergeAnthropicUsage(chunk.message.usage);
+        }
+        return;
+      }
+      if (chunk.type === 'message_delta') {
+        if (isPlainRecord(chunk.usage)) {
+          this.mergeAnthropicUsage(chunk.usage);
+        }
+        return;
+      }
+      if (isPlainRecord(chunk.message) && isPlainRecord(chunk.message.usage)) {
+        this.mergeAnthropicUsage(chunk.message.usage);
+      } else if (isPlainRecord(chunk.usage)) {
+        this.mergeAnthropicUsage(chunk.usage);
+      }
+      return;
+    }
+
+    // Gemini streaming chunks carry `usageMetadata` or `usage_metadata`.
+    const meta = isPlainRecord(chunk.usageMetadata)
+      ? chunk.usageMetadata
+      : isPlainRecord(chunk.usage_metadata)
+        ? chunk.usage_metadata
+        : null;
+    if (meta !== null) {
+      this.mergeGeminiUsage(meta);
+    }
+  }
+
+  observeFinalMessage(message: unknown): void {
+    if (this.emitted) return;
+    const usage = extractUsageObjectFromResponse(message, this.mode);
+    if (usage === null) return;
+    this.emitted = true;
+    emitCacheHealthFromUsage(usage, this.config);
+  }
+
+  finalize(): void {
+    if (this.emitted || !this.hasUsage) return;
+    this.emitted = true;
+    const usage =
+      this.mode === 'anthropic'
+        ? this.anthropicAcc
+        : this.mode === 'gemini'
+          ? this.geminiAcc
+          : this.lastUsage;
+    if (usage !== null) {
+      emitCacheHealthFromUsage(usage, this.config);
+    }
+  }
+}
+
+function isStreamLike(value: unknown, mode: ProviderStreamMode): value is object {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof Date ||
+    value instanceof RegExp
+  ) {
+    return false;
+  }
+  const obj = value as Record<PropertyKey, unknown>;
+  if (typeof obj[Symbol.asyncIterator] === 'function') return true;
+  if (typeof obj[Symbol.iterator] === 'function') return true;
+  if (mode === 'anthropic' && typeof obj.finalMessage === 'function') return true;
+  return false;
+}
+
+function wrapStreamObject(
+  stream: object,
+  config: UsageInspectConfig,
+  mode: ProviderStreamMode,
+): object {
+  const observer = new StreamCacheHealthObserver(mode, config);
+
+  return new Proxy(stream, {
+    get(target, prop) {
+      if (prop === Symbol.asyncIterator) {
+        const origAsyncIter = Reflect.get(target, Symbol.asyncIterator, target);
+        if (typeof origAsyncIter === 'function') {
+          return function wrappedAsyncIterator(): AsyncIterator<unknown> {
+            const inner = (origAsyncIter as () => AsyncIterator<unknown>).call(target);
+            async function* observe(): AsyncGenerator<unknown, void, unknown> {
+              let errored = false;
+              try {
+                while (true) {
+                  const step = await inner.next();
+                  if (step.done) break;
+                  observer.observeChunk(step.value);
+                  yield step.value;
+                }
+              } catch (err) {
+                errored = true;
+                throw err;
+              } finally {
+                if (!errored) {
+                  observer.finalize();
+                }
+                if (typeof inner.return === 'function') {
+                  try {
+                    await inner.return();
+                  } catch {
+                    // Preserve caller flow if inner iterator has no cleanup.
+                  }
+                }
+              }
+            }
+            return observe();
+          };
+        }
+      }
+
+      if (prop === Symbol.iterator) {
+        const origIter = Reflect.get(target, Symbol.iterator, target);
+        if (typeof origIter === 'function') {
+          return function wrappedIterator(): Iterator<unknown> {
+            const inner = (origIter as () => Iterator<unknown>).call(target);
+            function* observe(): Generator<unknown, void, unknown> {
+              let errored = false;
+              try {
+                while (true) {
+                  const step = inner.next();
+                  if (step.done) break;
+                  observer.observeChunk(step.value);
+                  yield step.value;
+                }
+              } catch (err) {
+                errored = true;
+                throw err;
+              } finally {
+                if (!errored) {
+                  observer.finalize();
+                }
+                if (typeof inner.return === 'function') {
+                  try {
+                    inner.return();
+                  } catch {
+                    // Preserve caller flow if inner iterator has no cleanup.
+                  }
+                }
+              }
+            }
+            return observe();
+          };
+        }
+      }
+
+      if (mode === 'anthropic' && prop === 'finalMessage') {
+        const origFinal = Reflect.get(target, 'finalMessage', target);
+        if (typeof origFinal === 'function') {
+          return function wrappedFinalMessage(...args: unknown[]) {
+            const res = (origFinal as (...a: unknown[]) => unknown).apply(target, args);
+            if (
+              res !== null &&
+              (typeof res === 'object' || typeof res === 'function') &&
+              typeof (res as { then?: unknown }).then === 'function'
+            ) {
+              return Promise.resolve(res as PromiseLike<unknown>).then((msg) => {
+                observer.observeFinalMessage(msg);
+                return msg;
+              });
+            }
+            observer.observeFinalMessage(res);
+            return res;
+          };
+        }
+      }
+
+      if (mode === 'anthropic' && prop === 'done') {
+        const origDone = Reflect.get(target, 'done', target);
+        if (typeof origDone === 'function') {
+          return function wrappedDone(...args: unknown[]) {
+            const res = (origDone as (...a: unknown[]) => unknown).apply(target, args);
+            if (
+              res !== null &&
+              (typeof res === 'object' || typeof res === 'function') &&
+              typeof (res as { then?: unknown }).then === 'function'
+            ) {
+              return Promise.resolve(res as PromiseLike<unknown>).then((val) => {
+                observer.observeFinalMessage(Reflect.get(target, 'currentMessage', target));
+                return val;
+              });
+            }
+            observer.observeFinalMessage(Reflect.get(target, 'currentMessage', target));
+            return res;
+          };
+        }
+      }
+
+      if (mode === 'anthropic' && prop === 'textStream') {
+        const rawTextStream = Reflect.get(target, 'textStream', target);
+        if (
+          rawTextStream !== null &&
+          typeof rawTextStream === 'object' &&
+          typeof (rawTextStream as Record<PropertyKey, unknown>)[Symbol.asyncIterator] ===
+            'function'
+        ) {
+          return new Proxy(rawTextStream as object, {
+            get(tsTarget, tsProp) {
+              if (tsProp === Symbol.asyncIterator) {
+                const origIter = Reflect.get(tsTarget, Symbol.asyncIterator, tsTarget);
+                if (typeof origIter === 'function') {
+                  return function wrappedTextIter(): AsyncIterator<unknown> {
+                    const inner = (origIter as () => AsyncIterator<unknown>).call(tsTarget);
+                    async function* observeText(): AsyncGenerator<unknown, void, unknown> {
+                      let errored = false;
+                      try {
+                        while (true) {
+                          const step = await inner.next();
+                          if (step.done) break;
+                          yield step.value;
+                        }
+                      } catch (err) {
+                        errored = true;
+                        throw err;
+                      } finally {
+                        if (!errored) {
+                          observer.observeFinalMessage(
+                            Reflect.get(target, 'currentMessage', target),
+                          );
+                        }
+                      }
+                    }
+                    return observeText();
+                  };
+                }
+              }
+              return forwardProperty(tsTarget, tsProp);
+            },
+          });
+        }
+        return rawTextStream;
+      }
+
+      return forwardProperty(target, prop);
+    },
+  });
+}
+
+function inspectOrWrapResponse(
+  resolved: unknown,
+  config: UsageInspectConfig,
+  mode: ProviderStreamMode,
+): unknown {
+  if (isStreamLike(resolved, mode)) {
+    return wrapStreamObject(resolved, config, mode);
+  }
+  inspectUsageResponse(resolved, config, mode);
+  return resolved;
+}
+
+function wrapCreateResult(
+  result: unknown,
+  config: UsageInspectConfig,
+  mode: ProviderStreamMode,
+): unknown {
   if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
     const maybeThen = (result as { then?: unknown }).then;
     if (typeof maybeThen === 'function') {
-      const hasWithResponse = typeof (result as { withResponse?: unknown }).withResponse === 'function';
+      const hasWithResponse =
+        typeof (result as { withResponse?: unknown }).withResponse === 'function';
       const hasAsResponse = typeof (result as { asResponse?: unknown }).asResponse === 'function';
       if (!hasWithResponse && !hasAsResponse) {
-        return Promise.resolve(result as PromiseLike<unknown>).then((resolved) => {
-          inspectUsageResponse(resolved, config);
-          return resolved;
-        });
+        return Promise.resolve(result as PromiseLike<unknown>).then((resolved) =>
+          inspectOrWrapResponse(resolved, config, mode),
+        );
       }
       // Preserve lazy SDK APIPromise semantics (`.withResponse()`, `.asResponse()`)
       // without eagerly calling `.then()` or triggering double-inspection.
-      let inspected = false;
-      const inspectOnce = (resolved: unknown): void => {
-        if (inspected) return;
-        inspected = true;
-        inspectUsageResponse(resolved, config);
+      let processed = false;
+      let cachedOutput: unknown = undefined;
+      const processOnce = (resolved: unknown): unknown => {
+        if (processed) return cachedOutput;
+        processed = true;
+        cachedOutput = inspectOrWrapResponse(resolved, config, mode);
+        return cachedOutput;
       };
       return new Proxy(result as object, {
         get(target, prop) {
@@ -1087,8 +1530,8 @@ function wrapCreateResult(result: unknown, config: UsageInspectConfig): unknown 
               (Reflect.get(target, 'then', target) as PromiseLike<unknown>['then']).call(
                 target,
                 (resolved) => {
-                  inspectOnce(resolved);
-                  return onFulfilled ? onFulfilled(resolved) : resolved;
+                  const out = processOnce(resolved);
+                  return onFulfilled ? onFulfilled(out) : out;
                 },
                 onRejected ?? undefined,
               );
@@ -1099,7 +1542,11 @@ function wrapCreateResult(result: unknown, config: UsageInspectConfig): unknown 
               return () =>
                 Promise.resolve((orig as () => PromiseLike<unknown>).call(target)).then((res) => {
                   if (res !== null && typeof res === 'object' && 'data' in res) {
-                    inspectOnce((res as { data?: unknown }).data);
+                    const data = (res as { data?: unknown }).data;
+                    const out = processOnce(data);
+                    if (out !== data) {
+                      return { ...(res as Record<string, unknown>), data: out };
+                    }
                   }
                   return res;
                 });
@@ -1110,8 +1557,7 @@ function wrapCreateResult(result: unknown, config: UsageInspectConfig): unknown 
       });
     }
   }
-  inspectUsageResponse(result, config);
-  return result;
+  return inspectOrWrapResponse(result, config, mode);
 }
 
 function forwardProperty(target: object, prop: string | symbol): unknown {
@@ -1128,19 +1574,21 @@ function wrapCreateMethod(
   resource: object,
   prepare: (params: Record<string, unknown>) => Record<string, unknown>,
   inspectConfig: UsageInspectConfig,
+  mode: ProviderStreamMode,
+  interceptStreamMethod = false,
 ): object {
   return new Proxy(resource, {
     get(target, prop) {
-      if (prop === 'create') {
-        const origCreate = Reflect.get(target, 'create', target);
-        if (typeof origCreate === 'function') {
-          return function wrappedCreate(params: unknown, ...rest: unknown[]) {
+      if (prop === 'create' || (interceptStreamMethod && prop === 'stream')) {
+        const origMethod = Reflect.get(target, prop, target);
+        if (typeof origMethod === 'function') {
+          return function wrappedMethod(params: unknown, ...rest: unknown[]) {
             const prepared = isPlainRecord(params) ? prepare(params) : params;
-            const raw = (origCreate as (...args: unknown[]) => unknown).apply(target, [
+            const raw = (origMethod as (...args: unknown[]) => unknown).apply(target, [
               prepared,
               ...rest,
             ]);
-            return wrapCreateResult(raw, inspectConfig);
+            return wrapCreateResult(raw, inspectConfig, mode);
           };
         }
       }
@@ -1153,12 +1601,13 @@ function wrapCreateMethod(
  * Lightweight, zero-dependency duck-typed wrapper around any official Anthropic
  * SDK client.
  *
- * Intercepts `client.messages.create(params, ...)` to apply
- * {@link prepareAnthropicCache} on outbound params and inspect `response.usage`
+ * Intercepts `client.messages.create(params, ...)` and `client.messages.stream(params, ...)`
+ * (when present) to apply {@link prepareAnthropicCache} on outbound params and
+ * inspect `response.usage` — on both non-streaming responses and streaming
+ * iterators (`message_start.message.usage`, `message_delta.usage`, `finalMessage()`) —
  * via {@link extractProviderCacheHealthFromUsage} (invoking
- * {@link warnOnCacheThrash} and/or `onCacheHealth`, while safely no-oping on
- * streaming responses without `.usage`). All other properties and methods on
- * `client` are preserved transparently.
+ * {@link warnOnCacheThrash} and/or `onCacheHealth` without mutating yielded events).
+ * All other properties and methods on `client` are preserved transparently.
  */
 export function wrapAnthropic<T extends object>(
   client: T,
@@ -1190,6 +1639,8 @@ export function wrapAnthropic<T extends object>(
               rawMessages as object,
               (p) => prepareAnthropicCache(p, prepareOpts),
               inspectConfig,
+              'anthropic',
+              true,
             );
           }
           return cachedWrappedMessages;
@@ -1207,11 +1658,13 @@ export function wrapAnthropic<T extends object>(
  *
  * Intercepts both `client.chat.completions.create(params, ...)` and
  * `client.responses.create(params, ...)` to apply {@link prepareOpenAICache} on
- * outbound params and inspect `response.usage` via
+ * outbound params (including automatic `stream_options: { include_usage: true }`
+ * for streaming Chat Completions unless explicitly disabled) and passively
+ * inspect usage on both non-streaming responses and streaming iterators
+ * (`chunk.usage` / Responses `response.completed` `event.response.usage`) via
  * {@link extractProviderCacheHealthFromUsage} (invoking {@link warnOnCacheThrash}
- * and/or `onCacheHealth`, while safely no-oping on streaming responses without
- * `.usage`). All other properties and methods on `client` are preserved
- * transparently.
+ * and/or `onCacheHealth` while yielding every chunk unmodified). All other
+ * properties and methods on `client` are preserved transparently.
  */
 export function wrapOpenAI<T extends object>(
   client: T,
@@ -1250,8 +1703,9 @@ export function wrapOpenAI<T extends object>(
                       cachedRawCompletions = rawCompletions;
                       cachedWrappedCompletions = wrapCreateMethod(
                         rawCompletions as object,
-                        (p) => prepareOpenAICache(p, prepareOpts),
+                        (p) => prepareOpenAICacheInternal(p, prepareOpts, 'chat'),
                         inspectConfig,
+                        'openai',
                       );
                     }
                     return cachedWrappedCompletions;
@@ -1274,8 +1728,9 @@ export function wrapOpenAI<T extends object>(
             cachedRawResponses = rawResponses;
             cachedWrappedResponses = wrapCreateMethod(
               rawResponses as object,
-              (p) => prepareOpenAICache(p, prepareOpts),
+              (p) => prepareOpenAICacheInternal(p, prepareOpts, 'responses'),
               inspectConfig,
+              'openai',
             );
           }
           return cachedWrappedResponses;
@@ -1283,6 +1738,67 @@ export function wrapOpenAI<T extends object>(
         return rawResponses;
       }
 
+      return forwardProperty(target, prop);
+    },
+  });
+}
+
+/**
+ * Lightweight, zero-dependency duck-typed wrapper around any official Google
+ * Gemini `@google/genai` SDK client.
+ *
+ * Passively intercepts `client.models.generateContent(...)` and
+ * `client.models.generateContentStream(...)` to extract prompt-cache health
+ * from `response.usageMetadata` / streaming `chunk.usageMetadata` via
+ * {@link extractProviderCacheHealthFromUsage} and feed `onCacheHealth` /
+ * {@link warnOnCacheThrash} while returning responses and stream chunks
+ * completely unmodified. All other properties and methods on `client` are
+ * preserved transparently.
+ */
+export function wrapGemini<T extends object>(
+  client: T,
+  options: WrapGeminiOptions = {},
+): T {
+  const inspectConfig: UsageInspectConfig = {
+    warnOnCacheThrash: options.warnOnCacheThrash,
+    onCacheHealth: options.onCacheHealth,
+  };
+
+  let cachedRawModels: unknown = undefined;
+  let cachedWrappedModels: object | undefined = undefined;
+
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop === 'models') {
+        const rawModels = Reflect.get(target, 'models', target);
+        if (rawModels !== null && typeof rawModels === 'object') {
+          if (rawModels !== cachedRawModels) {
+            cachedRawModels = rawModels;
+            cachedWrappedModels = new Proxy(rawModels as object, {
+              get(modelsTarget, modelsProp) {
+                if (
+                  modelsProp === 'generateContent' ||
+                  modelsProp === 'generateContentStream'
+                ) {
+                  const orig = Reflect.get(modelsTarget, modelsProp, modelsTarget);
+                  if (typeof orig === 'function') {
+                    return function wrappedGeminiMethod(...args: unknown[]) {
+                      const raw = (orig as (...a: unknown[]) => unknown).apply(
+                        modelsTarget,
+                        args,
+                      );
+                      return wrapCreateResult(raw, inspectConfig, 'gemini');
+                    };
+                  }
+                }
+                return forwardProperty(modelsTarget, modelsProp);
+              },
+            });
+          }
+          return cachedWrappedModels;
+        }
+        return rawModels;
+      }
       return forwardProperty(target, prop);
     },
   });

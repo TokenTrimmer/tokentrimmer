@@ -8,7 +8,7 @@
 //! actually get caching + routing + failover, not logging-only. Only Bypass mode
 //! (no gateway) forwards direct to the Anthropic upstream.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::proxy::config::{Config, ForwardTarget};
 use crate::proxy::forward;
+use crate::proxy::prefix_diff::{self, PrefixTracker, RouteKind};
 use crate::proxy::preview;
 use crate::proxy::routes::{check_session_budget, mode_str, observe_or_log_response};
 use crate::proxy::session::SessionLog;
@@ -27,6 +28,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub http: reqwest::Client,
     pub log: Arc<SessionLog>,
+    pub prefix_tracker: Arc<Mutex<PrefixTracker>>,
 }
 
 pub async fn post_messages(
@@ -50,6 +52,7 @@ pub async fn post_messages(
         }
     };
     let request_model = stream_observe::extract_request_model(&body);
+    let prefix_snapshot = prefix_diff::extract_prefix_snapshot(RouteKind::AnthropicMessages, &body);
     // Best-effort cost preview. Bounded by PREVIEW_TIMEOUT_MS (500 ms) so we
     // never delay the user request by more than that even when the gateway
     // is slow. Failure → None → no header injection.
@@ -70,6 +73,7 @@ pub async fn post_messages(
                 "anthropic",
                 request_model,
                 preview_headers,
+                prefix_snapshot,
             );
             (resp.status, response_headers, body).into_response()
         }
@@ -120,6 +124,7 @@ mod tests {
             session_budget_usd: None,
             enforce_session_budget: false,
             no_color: false,
+            show_prefix_diff: false,
         }
     }
 
@@ -198,9 +203,11 @@ mod tests {
                 session_budget_usd: None,
                 enforce_session_budget: false,
                 no_color: false,
+                show_prefix_diff: false,
             }),
             http: reqwest::Client::new(),
             log: log.clone(),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
         };
 
         // Gateway + Hybrid → gateway ingress.
@@ -265,6 +272,8 @@ mod tests {
             provider_cache_write_tokens: None,
             provider_cache_status: None,
             provider_cache_saved_usd: None,
+            cache_miss_cause: None,
+            first_divergent_section: None,
         })
         .unwrap();
 
@@ -287,6 +296,7 @@ mod tests {
             config: Arc::new(cfg.clone()),
             http: reqwest::Client::new(),
             log: log.clone(),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
         };
 
         // Warn-only mode does NOT reject even when over budget.
@@ -294,6 +304,7 @@ mod tests {
             config: Arc::new(cfg.with_enforce_session_budget(false)),
             http: reqwest::Client::new(),
             log: log.clone(),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
         };
         assert!(check_session_budget(&warn_state).is_none());
 

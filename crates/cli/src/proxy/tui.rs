@@ -24,6 +24,7 @@ pub struct HudConfig {
     pub session_budget_usd: Option<f64>,
     pub enforce_session_budget: bool,
     pub mode: Mode,
+    pub show_prefix_diff: bool,
 }
 
 impl HudConfig {
@@ -37,6 +38,7 @@ impl HudConfig {
             session_budget_usd: cfg.session_budget_usd,
             enforce_session_budget: cfg.enforce_session_budget,
             mode: cfg.mode,
+            show_prefix_diff: cfg.show_prefix_diff,
         }
     }
 }
@@ -202,17 +204,62 @@ pub fn format_hud_line(r: &Rollup, hud: HudConfig) -> String {
     )
 }
 
+/// Format the optional value-free prefix-diff diagnostic line (and optional
+/// redacted diff snippet when `--show-prefix-diff` is enabled) rendered beneath
+/// the main live HUD line.
+///
+/// Emits ZERO ANSI escape sequences when `!hud.is_tty || !hud.color`.
+#[must_use]
+pub fn format_prefix_diff_block(r: &Rollup, hud: HudConfig) -> Option<String> {
+    let summary = r.last_prefix_diff_summary.as_deref()?;
+    let use_color = hud.is_tty && hud.color;
+    let label = paint(use_color, ANSI_YELLOW, "prefix diff:");
+    let mut lines = vec![format!("  ↳ {label} {summary}")];
+    if hud.show_prefix_diff {
+        if let Some(snippet) = r.last_prefix_diff_snippet.as_deref() {
+            for snippet_line in snippet.lines() {
+                let painted = if snippet_line.starts_with('-') {
+                    paint(use_color, ANSI_BOLD_RED, snippet_line)
+                } else if snippet_line.starts_with('+') {
+                    paint(use_color, ANSI_GREEN, snippet_line)
+                } else {
+                    snippet_line.to_owned()
+                };
+                lines.push(format!("    {painted}"));
+            }
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 /// Format the exact wire string written to stderr for one live HUD refresh.
 ///
-/// - TTY: `\r\x1b[2K{line}` (in-place overwrite, no scroll spam)
-/// - Non-TTY: `{line}\n` (plain newline-terminated log line, zero `\r` or ANSI)
+/// - TTY: `\r\x1b[2K{line}` (in-place overwrite, no scroll spam; appends a
+///   newline-delimited prefix-diff diagnostic block beneath the HUD line when a
+///   recent cache miss / thrash diagnostic is present)
+/// - Non-TTY: `{line}\n` (plain newline-terminated log lines, zero `\r` or ANSI)
 #[must_use]
 pub fn format_live_hud_output(r: &Rollup, hud: HudConfig) -> String {
     let line = format_hud_line(r, hud);
-    if hud.is_tty {
-        format!("\r\x1b[2K{line}")
-    } else {
-        format!("{line}\n")
+    match format_prefix_diff_block(r, hud) {
+        Some(diff_block) => {
+            if hud.is_tty {
+                let mut out = format!("\r\x1b[2K{line}\n");
+                for diff_line in diff_block.lines() {
+                    out.push_str(&format!("\x1b[2K{diff_line}\n"));
+                }
+                out
+            } else {
+                format!("{line}\n{diff_block}\n")
+            }
+        }
+        None => {
+            if hud.is_tty {
+                format!("\r\x1b[2K{line}")
+            } else {
+                format!("{line}\n")
+            }
+        }
     }
 }
 
@@ -444,6 +491,7 @@ mod tests {
             session_budget_usd: budget,
             enforce_session_budget: enforce,
             mode: Mode::Gateway,
+            show_prefix_diff: false,
         }
     }
 
@@ -695,5 +743,62 @@ mod tests {
             summary.contains("Cache thrash events:"),
             "summary =\n{summary}"
         );
+    }
+
+    #[test]
+    fn hud_displays_prefix_diff_summary_and_gates_redacted_snippet_on_flag() {
+        let r = Rollup {
+            requests: 4,
+            total_cost_usd: 0.42,
+            provider_cache_read_tokens: 200,
+            provider_cache_write_tokens: 4_000,
+            provider_cache_thrash_events: 1,
+            last_provider_cache_status: Some("thrash".into()),
+            last_prefix_diff_summary: Some(
+                "system diverged at byte 42 (volatile line changed)".into(),
+            ),
+            last_prefix_diff_snippet: Some(
+                "- Current time: 2026-12-18T10:00:00Z\n+ Current time: 2026-12-18T10:01:00Z".into(),
+            ),
+            ..Default::default()
+        };
+
+        // Default (show_prefix_diff = false): shows value-free summary beneath thrash indicator, hides snippet.
+        let mut cfg = hud(false, false, None, false);
+        let default_out = format_live_hud_output(&r, cfg);
+        assert!(default_out.contains("THRASH ×1"), "out = {default_out}");
+        assert!(
+            default_out.contains("prefix diff: system diverged at byte 42 (volatile line changed)"),
+            "out = {default_out}"
+        );
+        assert!(
+            !default_out.contains("Current time:"),
+            "snippet must stay hidden without --show-prefix-diff: {default_out}"
+        );
+        assert!(
+            !default_out.contains("\x1b["),
+            "non-TTY must emit zero ANSI"
+        );
+
+        // Opt-in (--show-prefix-diff): renders compact redacted diff snippet beneath summary.
+        cfg.show_prefix_diff = true;
+        let diff_out = format_live_hud_output(&r, cfg);
+        assert!(
+            diff_out.contains("- Current time: 2026-12-18T10:00:00Z"),
+            "out = {diff_out}"
+        );
+        assert!(
+            diff_out.contains("+ Current time: 2026-12-18T10:01:00Z"),
+            "out = {diff_out}"
+        );
+        assert!(!diff_out.contains("\x1b["), "non-TTY must emit zero ANSI");
+
+        // TTY with color enabled emits ANSI codes cleanly.
+        let mut tty_cfg = hud(true, true, None, false);
+        tty_cfg.show_prefix_diff = true;
+        let tty_out = format_live_hud_output(&r, tty_cfg);
+        assert!(tty_out.starts_with("\r\x1b[2K"));
+        assert!(tty_out.contains("prefix diff:"));
+        assert!(tty_out.contains("- Current time: 2026-12-18T10:00:00Z"));
     }
 }

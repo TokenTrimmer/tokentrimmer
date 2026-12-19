@@ -1,12 +1,13 @@
 //! Axum server with SIGTERM/SIGINT graceful shutdown.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::{routing::get, Router};
 use thiserror::Error;
 use tokio::signal;
 
 use crate::proxy::config::Config;
+use crate::proxy::prefix_diff::PrefixTracker;
 use crate::proxy::routes::{anthropic, gemini, models, openai};
 use crate::proxy::session::SessionLog;
 
@@ -50,6 +51,7 @@ pub async fn run(config: Config) -> Result<(), ListenerError> {
         config: Arc::new(config.clone()),
         http: build_http_client()?,
         log: log.clone(),
+        prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
     };
 
     let app = build_router(state);

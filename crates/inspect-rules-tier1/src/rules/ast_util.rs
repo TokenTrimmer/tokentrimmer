@@ -158,6 +158,174 @@ pub(crate) fn is_nullish_literal(node: Node<'_>, source: &str, language: Languag
     }
 }
 
+/// Return `true` when `node` is a literal boolean `True` (Python) or `true` (TS/JS).
+pub(crate) fn is_boolean_true(node: Node<'_>, source: &str, language: Language) -> bool {
+    let node = unwrap_wrappers(node);
+    let raw = node.utf8_text(source.as_bytes()).unwrap_or("").trim();
+    match language {
+        Language::Python => node.kind() == "true" || raw == "True",
+        Language::Typescript | Language::Javascript => node.kind() == "true" || raw == "true",
+        Language::Markdown => false,
+    }
+}
+
+/// Return `true` when `node` is a literal boolean `False` (Python) or `false` (TS/JS).
+pub(crate) fn is_boolean_false(node: Node<'_>, source: &str, language: Language) -> bool {
+    let node = unwrap_wrappers(node);
+    let raw = node.utf8_text(source.as_bytes()).unwrap_or("").trim();
+    match language {
+        Language::Python => node.kind() == "false" || raw == "False",
+        Language::Typescript | Language::Javascript => node.kind() == "false" || raw == "false",
+        Language::Markdown => false,
+    }
+}
+
+/// Parse a non-negative base-10 integer literal AST node (supporting Python and
+/// JS/TS numeric separators like `16_000` and `24_576`).
+pub(crate) fn parse_unsigned_int_literal(
+    node: Node<'_>,
+    source: &str,
+    language: Language,
+) -> Option<u64> {
+    let node = unwrap_wrappers(node);
+    let expected_kind = match language {
+        Language::Python => "integer",
+        Language::Typescript | Language::Javascript => "number",
+        Language::Markdown => return None,
+    };
+    if node.kind() != expected_kind {
+        return None;
+    }
+    let raw = node.utf8_text(source.as_bytes()).ok()?.trim();
+    if raw.is_empty() || raw.starts_with('_') || raw.ends_with('_') {
+        return None;
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+        return None;
+    }
+    if !raw.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits: String = raw.chars().filter(|&c| c != '_').collect();
+    digits.parse::<u64>().ok()
+}
+
+/// Extract the full static string text from either a plain non-interpolated
+/// string literal OR a Python implicit `concatenated_string` whose every piece
+/// is a plain non-interpolated string literal.
+///
+/// Deliberately returns `None` for variables, function calls, binary `+` / `*`
+/// expressions, f-strings with interpolations, and JS/TS template literals with
+/// `${...}` substitutions to prevent false positives on dynamic prompts.
+pub(crate) fn static_plain_string_text(
+    node: Node<'_>,
+    source: &str,
+    language: Language,
+) -> Option<String> {
+    let node = unwrap_wrappers(node);
+    if let Some(s) = plain_string_literal_value(node, source, language) {
+        return Some(s.to_string());
+    }
+    if language == Language::Python && node.kind() == "concatenated_string" {
+        let pieces = non_comment_named_children(node);
+        if pieces.is_empty() {
+            return None;
+        }
+        let mut combined = String::new();
+        for piece in pieces {
+            let s = plain_string_literal_value(piece, source, language)?;
+            combined.push_str(s);
+        }
+        return Some(combined);
+    }
+    None
+}
+
+/// Return `true` if `call` contains an opaque splat/spread (`**kwargs`, `*args`,
+/// or `...opts`) that could supply hidden parameters at runtime.
+pub(crate) fn has_opaque_spread_or_splat(call: Node<'_>, language: Language) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let children = non_comment_named_children(args);
+    match language {
+        Language::Python => {
+            for child in children {
+                match child.kind() {
+                    "list_splat" => return true,
+                    "dictionary_splat" => {
+                        let inner = non_comment_named_children(child);
+                        match inner.first().copied() {
+                            Some(dict) if dict.kind() == "dictionary" => {
+                                if non_comment_named_children(dict)
+                                    .iter()
+                                    .any(|c| c.kind() == "dictionary_splat")
+                                {
+                                    return true;
+                                }
+                            }
+                            _ => return true,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        Language::Typescript | Language::Javascript => {
+            let Some(first_arg) = children.first().copied() else {
+                return false;
+            };
+            let first_arg = unwrap_wrappers(first_arg);
+            if first_arg.kind() != "object" {
+                return true;
+            }
+            non_comment_named_children(first_arg)
+                .iter()
+                .any(|p| p.kind() == "spread_element")
+        }
+        Language::Markdown => false,
+    }
+}
+
+/// Heuristic quick check for files importing or instantiating the OpenAI SDK.
+pub(crate) fn looks_like_openai_sdk(source: &str) -> bool {
+    source.contains("from openai")
+        || source.contains("import openai")
+        || source.contains("\"openai\"")
+        || source.contains("'openai'")
+        || source.contains("OpenAI(")
+        || source.contains("new OpenAI")
+        || source.contains("AsyncOpenAI")
+        || source.contains("AzureOpenAI")
+}
+
+/// Heuristic quick check for files importing or instantiating the Anthropic SDK.
+pub(crate) fn looks_like_anthropic_sdk(source: &str) -> bool {
+    source.contains("import anthropic")
+        || source.contains("from anthropic")
+        || source.contains("@anthropic-ai/sdk")
+        || source.contains("Anthropic(")
+        || source.contains("new Anthropic")
+        || source.contains("AsyncAnthropic")
+        || source.contains("/v1/messages")
+}
+
+/// Heuristic quick check for files importing or instantiating a Google Gemini SDK.
+pub(crate) fn looks_like_gemini_sdk(source: &str) -> bool {
+    source.contains("google.generativeai")
+        || source.contains("google.genai")
+        || source.contains("from google import genai")
+        || source.contains("@google/genai")
+        || source.contains("@google/generative-ai")
+        || source.contains("@google-cloud/vertexai")
+        || source.contains("vertexai.generative_models")
+        || source.contains("GenerativeModel")
+        || source.contains("GoogleGenAI")
+        || source.contains("GoogleGenerativeAI")
+        || source.contains("gemini-")
+}
+
 /// Matched argument value inside a call or dict/object literal.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ArgMatch<'a> {

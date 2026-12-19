@@ -14,6 +14,7 @@ import {
   warnOnCacheThrash,
   wrapAnthropic,
   wrapOpenAI,
+  wrapGemini,
   type CacheThrashWarning,
   type ProviderCacheHealth,
 } from '../src/index.js';
@@ -23,6 +24,7 @@ import {
   prepareOpenAICache as standalonePrepareOpenAICache,
   wrapAnthropic as standaloneWrapAnthropic,
   wrapOpenAI as standaloneWrapOpenAI,
+  wrapGemini as standaloneWrapGemini,
 } from '../src/cache-health.js';
 
 const COMPLETION_BODY = {
@@ -795,6 +797,7 @@ describe('standalone subpath exports', () => {
     expect(extractProviderCacheHealthFromUsage).toBe(standaloneExtractFromUsage);
     expect(wrapAnthropic).toBe(standaloneWrapAnthropic);
     expect(wrapOpenAI).toBe(standaloneWrapOpenAI);
+    expect(wrapGemini).toBe(standaloneWrapGemini);
   });
 });
 
@@ -1122,6 +1125,48 @@ describe('prepareOpenAICache', () => {
       (c as Record<string, unknown>).prompt_cache_key,
     );
   });
+
+  it('auto-enables stream_options.include_usage for streaming Chat Completions without mutating input or affecting Responses', () => {
+    const chatStream = deepFreeze({
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+    });
+    const outChat = prepareOpenAICache(chatStream) as Record<string, unknown>;
+    expect(outChat.stream_options).toEqual({ include_usage: true });
+
+    const withOtherOpt = deepFreeze({
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+      stream_options: { extra_flag: true },
+    });
+    const outMerged = prepareOpenAICache(withOtherOpt) as Record<string, unknown>;
+    expect(outMerged.stream_options).toEqual({ extra_flag: true, include_usage: true });
+
+    const optedOut = deepFreeze({
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+      stream_options: { include_usage: false },
+    });
+    const outOptedOut = prepareOpenAICache(optedOut) as Record<string, unknown>;
+    expect(outOptedOut.stream_options).toEqual({ include_usage: false });
+
+    const nonStream = prepareOpenAICache({
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: false,
+    }) as Record<string, unknown>;
+    expect(nonStream.stream_options).toBeUndefined();
+
+    const responsesStream = prepareOpenAICache({
+      model: 'gpt-5.4',
+      input: 'hi',
+      stream: true,
+    }) as Record<string, unknown>;
+    expect(responsesStream.stream_options).toBeUndefined();
+  });
 });
 
 describe('extractProviderCacheHealthFromUsage', () => {
@@ -1221,6 +1266,61 @@ describe('extractProviderCacheHealthFromUsage', () => {
     expect(extractProviderCacheHealthFromUsage({ input_tokens: 500, output_tokens: 50 })).toEqual(
       empty,
     );
+  });
+
+  it('parses Google Gemini usageMetadata in both camelCase and snake_case', () => {
+    const camel = extractProviderCacheHealthFromUsage({
+      promptTokenCount: 10000,
+      cachedContentTokenCount: 8000,
+      candidatesTokenCount: 150,
+    });
+    expect(camel).toEqual({
+      readTokens: 8000,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: null,
+      hitRatio: 0.8,
+      isThrashing: false,
+    });
+
+    const snake = extractProviderCacheHealthFromUsage({
+      prompt_token_count: 10000,
+      cached_content_token_count: 6000,
+      candidates_token_count: 100,
+    });
+    expect(snake).toEqual({
+      readTokens: 6000,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: null,
+      hitRatio: 0.6,
+      isThrashing: false,
+    });
+
+    const wrappedCamel = extractProviderCacheHealthFromUsage({
+      usageMetadata: { promptTokenCount: 4000, cachedContentTokenCount: 1000 },
+    });
+    expect(wrappedCamel.readTokens).toBe(1000);
+    expect(wrappedCamel.hitRatio).toBeCloseTo(0.25, 10);
+
+    const wrappedSnake = extractProviderCacheHealthFromUsage({
+      usage_metadata: { prompt_token_count: 4000, cached_content_token_count: 0 },
+    });
+    expect(wrappedSnake).toEqual({
+      readTokens: 0,
+      writeTokens: 0,
+      status: null,
+      savedUsd: null,
+      hitRatio: 0,
+      isThrashing: false,
+    });
+
+    const unmeasured = extractProviderCacheHealthFromUsage({
+      promptTokenCount: 5000,
+      candidatesTokenCount: 80,
+    });
+    expect(unmeasured.readTokens).toBeNull();
+    expect(unmeasured.status).toBeNull();
   });
 });
 
@@ -1433,5 +1533,394 @@ describe('wrapOpenAI', () => {
     expect(wrapped.chat).toBe(wrapped.chat);
     expect(wrapped.chat.completions).toBe(wrapped.chat.completions);
     expect(wrapped.responses).toBe(wrapped.responses);
+  });
+
+  it('passively inspects streaming chat.completions and responses without mutating chunks and sets stream_options.include_usage', async () => {
+    const seenChat: Array<Record<string, unknown>> = [];
+    const seenResponses: Array<Record<string, unknown>> = [];
+
+    const chatChunk1 = {
+      id: 'chatcmpl-s1',
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta: { content: 'Hello' }, finish_reason: null }],
+    };
+    const chatChunk2 = {
+      id: 'chatcmpl-s1',
+      object: 'chat.completion.chunk',
+      choices: [],
+      usage: {
+        prompt_tokens: 10000,
+        completion_tokens: 40,
+        prompt_tokens_details: { cached_tokens: 7500 },
+      },
+    };
+    const respEv1 = { type: 'response.created', response: { id: 'resp_s1', status: 'in_progress' } };
+    const respEv2 = { type: 'response.output_text.delta', delta: 'Hi' };
+    const respEv3 = {
+      type: 'response.completed',
+      response: {
+        id: 'resp_s1',
+        status: 'completed',
+        usage: {
+          input_tokens: 8000,
+          output_tokens: 30,
+          input_tokens_details: { cached_tokens: 6000 },
+        },
+      },
+    };
+
+    const fakeOpenAI = {
+      chat: {
+        completions: {
+          create: (params: Record<string, unknown>) => {
+            seenChat.push(params);
+            const stream = {
+              controller: { abort: vi.fn() },
+              async *[Symbol.asyncIterator]() {
+                yield chatChunk1;
+                yield chatChunk2;
+              },
+            };
+            const p = Promise.resolve(stream);
+            return Object.assign(p, {
+              withResponse: async () => ({ data: stream, response: new Response('') }),
+              asResponse: async () => new Response(''),
+            });
+          },
+        },
+      },
+      responses: {
+        create: async (params: Record<string, unknown>) => {
+          seenResponses.push(params);
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield respEv1;
+              yield respEv2;
+              yield respEv3;
+            },
+          };
+        },
+      },
+    };
+
+    const healthEvents: ProviderCacheHealth[] = [];
+    const wrapped = wrapOpenAI(fakeOpenAI, {
+      namespace: 'stream-test',
+      onCacheHealth: (h) => healthEvents.push(h),
+    });
+
+    // 1. Chat completions stream sets stream_options.include_usage = true automatically.
+    const chatStream = await wrapped.chat.completions.create(
+      deepFreeze({
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: 'hi' }],
+        stream: true,
+      }),
+    );
+    expect(seenChat[0]!.stream_options).toEqual({ include_usage: true });
+    // Must not eagerly consume before iteration.
+    expect(healthEvents).toHaveLength(0);
+
+    const receivedChat: unknown[] = [];
+    for await (const c of chatStream as AsyncIterable<unknown>) receivedChat.push(c);
+    expect(receivedChat).toHaveLength(2);
+    expect(receivedChat[0]).toBe(chatChunk1);
+    expect(receivedChat[1]).toBe(chatChunk2);
+    expect(healthEvents).toHaveLength(1);
+    expect(healthEvents[0]!.readTokens).toBe(7500);
+    expect(healthEvents[0]!.hitRatio).toBeCloseTo(0.75, 10);
+
+    // 2. Explicit stream_options.include_usage: false is preserved; withResponse() also wraps stream.
+    const { data: chatStream2 } = await wrapped.chat.completions
+      .create({
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: 'hi' }],
+        stream: true,
+        stream_options: { include_usage: false },
+      })
+      .withResponse();
+    expect(seenChat[1]!.stream_options).toEqual({ include_usage: false });
+    for await (const _ of chatStream2 as AsyncIterable<unknown>) {
+      // drain
+    }
+    expect(healthEvents).toHaveLength(2);
+
+    // 3. Responses API stream inspects response.completed without injecting stream_options.
+    const respStream = await wrapped.responses.create({
+      model: 'gpt-5.4',
+      input: 'hello',
+      stream: true,
+    });
+    expect(seenResponses[0]!.stream_options).toBeUndefined();
+    const receivedResp: unknown[] = [];
+    for await (const ev of respStream as AsyncIterable<unknown>) receivedResp.push(ev);
+    expect(receivedResp).toEqual([respEv1, respEv2, respEv3]);
+    expect(receivedResp[2]).toBe(respEv3);
+    expect(healthEvents).toHaveLength(3);
+    expect(healthEvents[2]!.readTokens).toBe(6000);
+    expect(healthEvents[2]!.hitRatio).toBeCloseTo(0.75, 10);
+  });
+});
+
+describe('wrapAnthropic streaming', () => {
+  it('observes messages.create({ stream: true }) and messages.stream(...) via events and finalMessage() without double-emitting', async () => {
+    const seenStreamParams: Array<Record<string, unknown>> = [];
+
+    const startEv = {
+      type: 'message_start',
+      message: {
+        id: 'msg_s1',
+        usage: {
+          input_tokens: 120,
+          cache_read_input_tokens: 400,
+          cache_creation_input_tokens: 9000,
+          output_tokens: 1,
+        },
+      },
+    };
+    const deltaEv = {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn' },
+      usage: { output_tokens: 45, cache_read_input_tokens: null },
+    };
+    const stopEv = { type: 'message_stop' };
+
+    const gwStartEv = {
+      type: 'message_start',
+      message: { id: 'msg_gw', usage: { input_tokens: 0, output_tokens: 0 } },
+    };
+    const gwDeltaEv = {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn' },
+      usage: {
+        input_tokens: 100,
+        output_tokens: 25,
+        cache_read_input_tokens: 8000,
+        cache_creation_input_tokens: 0,
+      },
+    };
+
+    const abortSpy = vi.fn();
+    const makeFakeMessageStream = () => {
+      const finalMsg = {
+        id: 'msg_helper',
+        usage: {
+          input_tokens: 50,
+          cache_read_input_tokens: 300,
+          cache_creation_input_tokens: 7000,
+          output_tokens: 30,
+        },
+      };
+      return {
+        abort: abortSpy,
+        async *[Symbol.asyncIterator]() {
+          yield startEv;
+          yield deltaEv;
+          yield stopEv;
+        },
+        async finalMessage() {
+          return finalMsg;
+        },
+      };
+    };
+
+    let createCall = 0;
+    const fakeAnthropic = {
+      messages: {
+        create: async (_params: Record<string, unknown>) => {
+          createCall += 1;
+          const events = createCall === 1 ? [startEv, deltaEv, stopEv] : [gwStartEv, gwDeltaEv, stopEv];
+          return {
+            async *[Symbol.asyncIterator]() {
+              for (const e of events) yield e;
+            },
+          };
+        },
+        stream: (params: Record<string, unknown>) => {
+          seenStreamParams.push(params);
+          return makeFakeMessageStream();
+        },
+      },
+    };
+
+    const healthEvents: ProviderCacheHealth[] = [];
+    const warnings: CacheThrashWarning[] = [];
+    const wrapped = wrapAnthropic(fakeAnthropic, {
+      onCacheHealth: (h) => healthEvents.push(h),
+      warnOnCacheThrash: { context: 'anth-stream', onWarning: (w) => warnings.push(w) },
+    });
+
+    // 1. messages.create({ stream: true }) native Anthropic usage (thrash in message_start, null in message_delta).
+    const s1 = await wrapped.messages.create({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 128,
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+    });
+    const out1: unknown[] = [];
+    for await (const ev of s1 as AsyncIterable<unknown>) out1.push(ev);
+    expect(out1).toEqual([startEv, deltaEv, stopEv]);
+    expect(out1[0]).toBe(startEv);
+    expect(healthEvents).toHaveLength(1);
+    expect(healthEvents[0]!.readTokens).toBe(400);
+    expect(healthEvents[0]!.writeTokens).toBe(9000);
+    expect(healthEvents[0]!.status).toBe('thrash');
+    expect(warnings).toHaveLength(1);
+
+    // 2. messages.create({ stream: true }) Gateway /v1/messages style usage (counts on message_delta).
+    const s2 = await wrapped.messages.create({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 128,
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true,
+    });
+    for await (const _ of s2 as AsyncIterable<unknown>) {
+      // drain
+    }
+    expect(healthEvents).toHaveLength(2);
+    expect(healthEvents[1]!.readTokens).toBe(8000);
+    expect(healthEvents[1]!.status).toBe('hit');
+    expect(warnings).toHaveLength(1);
+
+    // 3. messages.stream(...) iterated AND followed by finalMessage() -> emits exactly ONCE!
+    const ms1 = wrapped.messages.stream(
+      deepFreeze({
+        model: 'claude-sonnet-4-6',
+        max_tokens: 128,
+        system: 'Static sys',
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    );
+    expect((seenStreamParams[0]!.system as Array<Record<string, unknown>>)[0]!.cache_control).toEqual({
+      type: 'ephemeral',
+    });
+    const msEvents: unknown[] = [];
+    for await (const ev of ms1 as AsyncIterable<unknown>) msEvents.push(ev);
+    expect(msEvents).toEqual([startEv, deltaEv, stopEv]);
+    const final1 = await ms1.finalMessage();
+    expect(final1.id).toBe('msg_helper');
+    expect(healthEvents).toHaveLength(3);
+    expect(warnings).toHaveLength(2);
+
+    // 4. messages.stream(...) consumed ONLY via finalMessage() (no iteration).
+    const ms2 = wrapped.messages.stream({
+      model: 'claude-sonnet-4-6',
+      max_tokens: 128,
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    const final2 = await ms2.finalMessage();
+    expect(final2.id).toBe('msg_helper');
+    expect(healthEvents).toHaveLength(4);
+    expect(healthEvents[3]!.readTokens).toBe(300);
+    expect(healthEvents[3]!.writeTokens).toBe(7000);
+    expect(warnings).toHaveLength(3);
+    ms2.abort();
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('wrapGemini', () => {
+  it('passively inspects models.generateContent and models.generateContentStream while preserving client API', async () => {
+    const chunk1 = {
+      text: 'Hello ',
+      usageMetadata: {
+        promptTokenCount: 10000,
+        cachedContentTokenCount: 8000,
+        candidatesTokenCount: 10,
+      },
+    };
+    const chunk2 = {
+      text: 'Gemini',
+      usageMetadata: {
+        promptTokenCount: 10000,
+        cachedContentTokenCount: 8000,
+        candidatesTokenCount: 25,
+      },
+    };
+    const syncResponse = {
+      text: 'Done',
+      usageMetadata: {
+        promptTokenCount: 5000,
+        cachedContentTokenCount: 4000,
+        candidatesTokenCount: 50,
+      },
+    };
+
+    const fakeGemini = {
+      apiKey: 'AIza-fake',
+      models: {
+        countTokens: async () => ({ totalTokens: 123 }),
+        generateContent: async (params: { model: string; contents: string }) => {
+          if (params.contents === 'no-meta') {
+            return { text: 'plain' };
+          }
+          return syncResponse;
+        },
+        generateContentStream: async (_params: { model: string; contents: string }) => ({
+          async *[Symbol.asyncIterator]() {
+            yield chunk1;
+            yield chunk2;
+          },
+        }),
+      },
+    };
+
+    const healthEvents: ProviderCacheHealth[] = [];
+    const warnings: CacheThrashWarning[] = [];
+    const wrapped = wrapGemini(fakeGemini, {
+      onCacheHealth: (h) => healthEvents.push(h),
+      warnOnCacheThrash: { context: 'gemini-test', onWarning: (w) => warnings.push(w) },
+    });
+
+    // 1. Non-streaming generateContent
+    const res = await wrapped.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: 'hello',
+    });
+    expect(res).toBe(syncResponse);
+    expect(healthEvents).toHaveLength(1);
+    expect(healthEvents[0]).toEqual({
+      readTokens: 4000,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: null,
+      hitRatio: 0.8,
+      isThrashing: false,
+    });
+    expect(warnings).toHaveLength(0);
+
+    // 2. Non-streaming without usageMetadata safely no-ops
+    const plain = await wrapped.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: 'no-meta',
+    });
+    expect(plain).toEqual({ text: 'plain' });
+    expect(healthEvents).toHaveLength(1);
+
+    // 3. Streaming generateContentStream emits health ONCE on completion and yields unmodified chunks
+    const stream = await wrapped.models.generateContentStream({
+      model: 'gemini-2.5-flash',
+      contents: 'stream me',
+    });
+    expect(healthEvents).toHaveLength(1);
+    const received: unknown[] = [];
+    for await (const c of stream as AsyncIterable<unknown>) received.push(c);
+    expect(received).toHaveLength(2);
+    expect(received[0]).toBe(chunk1);
+    expect(received[1]).toBe(chunk2);
+    expect(healthEvents).toHaveLength(2);
+    expect(healthEvents[1]).toEqual({
+      readTokens: 8000,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: null,
+      hitRatio: 0.8,
+      isThrashing: false,
+    });
+
+    // 4. Unrelated client/models members preserved transparently
+    expect(wrapped.apiKey).toBe('AIza-fake');
+    expect(await wrapped.models.countTokens()).toEqual({ totalTokens: 123 });
+    expect(wrapped.models).toBe(wrapped.models);
   });
 });

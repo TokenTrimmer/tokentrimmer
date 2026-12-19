@@ -17,7 +17,7 @@ const SARIF_SCHEMA: &str =
 
 /// Total number of shipped Tier-1 static-analysis rules advertised in clean
 /// badge / report summaries.
-const SHIPPED_TIER1_RULE_COUNT: usize = 30;
+const SHIPPED_TIER1_RULE_COUNT: usize = 35;
 
 /// Canonical list of rule IDs with default deterministic AST-verified autofix
 /// support in `tt-inspect --fix`.
@@ -37,6 +37,9 @@ pub const AUTOFIXABLE_RULE_IDS: &[&str] = &[
     "model-deprecated",
     "lib-anthropic-sdk-no-cache-control",
     "prompt-volatile-in-system-prompt",
+    "openai-stream-missing-include-usage",
+    "model-thinking-budget-excessive",
+    "cache-openai-prompt-cache-retention-eligible",
 ];
 
 /// Returns `true` when `rule_id` has a default deterministic autofixer in
@@ -1179,7 +1182,7 @@ mod tests {
         let clean: Value = serde_json::from_str(&format_badge(&[])).expect("valid JSON");
         assert_eq!(clean["schemaVersion"], 1);
         assert_eq!(clean["label"], "tt-inspect");
-        assert_eq!(clean["message"], "passing (30 rules)");
+        assert_eq!(clean["message"], "passing (35 rules)");
         assert_eq!(clean["color"], "brightgreen");
 
         let yellow_findings = vec![
@@ -1230,14 +1233,19 @@ mod tests {
     }
 
     #[test]
-    fn autofixable_rule_ids_has_twelve_unique_entries() {
-        assert_eq!(AUTOFIXABLE_RULE_IDS.len(), 12);
+    fn autofixable_rule_ids_has_fifteen_unique_entries() {
+        assert_eq!(AUTOFIXABLE_RULE_IDS.len(), 15);
         let unique: std::collections::BTreeSet<&str> =
             AUTOFIXABLE_RULE_IDS.iter().copied().collect();
-        assert_eq!(unique.len(), 12);
+        assert_eq!(unique.len(), 15);
         assert!(is_rule_autofixable("model-deprecated"));
         assert!(is_rule_autofixable("lib-anthropic-sdk-no-cache-control"));
         assert!(is_rule_autofixable("prompt-volatile-in-system-prompt"));
+        assert!(is_rule_autofixable("openai-stream-missing-include-usage"));
+        assert!(is_rule_autofixable("model-thinking-budget-excessive"));
+        assert!(is_rule_autofixable(
+            "cache-openai-prompt-cache-retention-eligible"
+        ));
         assert!(!is_rule_autofixable("output-no-max-tokens"));
     }
 }

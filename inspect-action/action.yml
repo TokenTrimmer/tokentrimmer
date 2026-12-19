@@ -50,11 +50,11 @@ inputs:
       build the Inspect CLI when `release-tag` is not set. Mutable branch and
       tag names are deliberately rejected.
     required: false
-    # Keep this source pin in step with the action release (inspect-v0.7.0). It
+    # Keep this source pin in step with the action release (inspect-v0.8.0). It
     # is mirrored in source-build-contract.json and the shipped examples; CI
     # rejects drift. A full commit SHA is immutable even if a branch or
     # lightweight tag is later force-pushed.
-    default: dcc9b8b42cf610f0c7cf64a33de6f127ff3d4846
+    default: f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
   cli-package:
     description: >-
       Cargo package built in source-build mode (`tt-inspect-cli` for the fast,
@@ -108,6 +108,18 @@ inputs:
       detected. Bounded to 150 diff lines so PR comments stay crisp; never fails
       the cost-diff gate, and skips gracefully if an older pinned CLI does not
       support `--fix-dry-run`.
+    required: false
+    default: 'true'
+  emit-annotations:
+    description: >-
+      When `true`, run Inspect static-analysis rules over `path` with
+      `--format json --no-color` and emit native GitHub Actions workflow
+      commands (`::error file=...,line=...,title=...::` for critical/high
+      findings and `::warning file=...,line=...,title=...::` for medium/low
+      findings, capped at 50 annotations). Gives private repositories native
+      inline PR diff annotations with zero GitHub Advanced Security (GHAS)
+      license required. Never fails the cost-diff gate, and skips gracefully if
+      an older pinned CLI does not support `--format json`.
     required: false
     default: 'true'
 
@@ -394,6 +406,152 @@ runs:
 
         if [ "$posted" -ne 0 ]; then
           echo "::warning::TokenTrimmer cost gate could not post the PR comment (the token is likely read-only, e.g. a fork-contributor PR). The cost report is still in the job step summary and the gate verdict is unaffected."
+        fi
+
+    - name: Emit inline PR diff annotations
+      if: ${{ inputs.emit-annotations == 'true' }}
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+
+        findings_json="$(mktemp -t tt-annotations.XXXXXX.json)"
+        findings_err="$(mktemp -t tt-annotations-err.XXXXXX.log)"
+        trap 'rm -f "$findings_json" "$findings_err"' EXIT
+
+        # Run static-analysis rules in JSON mode without gating the job so
+        # private repos receive native inline PR diff annotations (zero GHAS
+        # license required) while the cost-diff gate verdict stays independent.
+        set +e
+        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color > "$findings_json" 2> "$findings_err"
+        ann_rc=$?
+        set -e
+
+        if [ ! -s "$findings_json" ] || grep -qiE "unexpected argument|unknown --format|unrecognized" "$findings_err"; then
+          echo "::notice::Skipping inline PR annotations: installed CLI exited ${ann_rc} without JSON findings output."
+          exit 0
+        fi
+
+        if command -v python3 >/dev/null 2>&1; then
+          python3 - "$findings_json" <<'PY'
+        import json
+        import os
+        import sys
+
+        MAX_ANNOTATIONS = 50
+        SEVERITY_RANK = {
+            "critical": 4,
+            "high": 3,
+            "error": 3,
+            "medium": 2,
+            "warning": 2,
+            "low": 1,
+            "note": 1,
+        }
+
+        def escape_data(value: str) -> str:
+            return (
+                value.replace("%", "%25")
+                .replace("\r", "%0D")
+                .replace("\n", "%0A")
+            )
+
+        def escape_property(value: str) -> str:
+            return (
+                escape_data(value)
+                .replace(":", "%3A")
+                .replace(",", "%2C")
+            )
+
+        def normalize_path(path: str, workspace: str) -> str:
+            p = path.replace("\\", "/")
+            ws = workspace.replace("\\", "/").rstrip("/")
+            if ws and p.startswith(ws + "/"):
+                p = p[len(ws) + 1 :]
+            while p.startswith("./"):
+                p = p[2:]
+            return p
+
+        try:
+            with open(sys.argv[1], "r", encoding="utf-8") as fh:
+                findings = json.load(fh)
+        except Exception as exc:
+            print(f"::notice::Skipping inline PR annotations: failed to parse JSON findings ({escape_data(str(exc))}).")
+            sys.exit(0)
+
+        if not isinstance(findings, list) or not findings:
+            sys.exit(0)
+
+        workspace = os.environ.get("GITHUB_WORKSPACE", "")
+
+        def sort_key(item):
+            sev = str(item.get("severity", "warning")).strip().lower()
+            line = item.get("line", 1)
+            try:
+                line_num = max(1, int(line))
+            except (TypeError, ValueError):
+                line_num = 1
+            return (
+                -SEVERITY_RANK.get(sev, 0),
+                str(item.get("file", "")),
+                line_num,
+                str(item.get("rule_id", "")),
+            )
+
+        ordered = sorted((f for f in findings if isinstance(f, dict)), key=sort_key)
+
+        for item in ordered[:MAX_ANNOTATIONS]:
+            sev = str(item.get("severity", "warning")).strip().lower()
+            level = "error" if sev in ("critical", "high", "error") else "warning"
+            file_path = normalize_path(str(item.get("file", "")), workspace)
+            try:
+                line_num = max(1, int(item.get("line", 1)))
+            except (TypeError, ValueError):
+                line_num = 1
+            rule_id = str(item.get("rule_id", "tokentrimmer-inspect")).strip() or "tokentrimmer-inspect"
+            title = f"TokenTrimmer Inspect ({rule_id})"
+            msg = str(item.get("message", "")).strip()
+            fix_hint = item.get("fix_hint")
+            if isinstance(fix_hint, str) and fix_hint.strip():
+                msg = f"{msg} Fix: {fix_hint.strip()}" if msg else f"Fix: {fix_hint.strip()}"
+
+            props = []
+            if file_path:
+                props.append(f"file={escape_property(file_path)}")
+                props.append(f"line={line_num}")
+            props.append(f"title={escape_property(title)}")
+            print(f"::{level} {','.join(props)}::{escape_data(msg)}")
+
+        omitted = len(ordered) - MAX_ANNOTATIONS
+        if omitted > 0:
+            print(
+                f"::notice::TokenTrimmer Inspect: emitted {MAX_ANNOTATIONS} inline annotations "
+                f"({omitted} additional finding(s) omitted; see the PR comment or job summary for details)."
+            )
+        PY
+        elif command -v jq >/dev/null 2>&1; then
+          jq -r '
+            def rank:
+              if . == "critical" then 4
+              elif . == "high" or . == "error" then 3
+              elif . == "medium" or . == "warning" then 2
+              else 1 end;
+            def esc_data:
+              tostring | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+            def esc_prop:
+              esc_data | gsub(":"; "%3A") | gsub(","; "%2C");
+            (sort_by([-(.severity // "warning" | ascii_downcase | rank), (.file // ""), (.line // 1), (.rule_id // "")]))[:50][] |
+            ((.severity // "warning" | ascii_downcase) as $s |
+              (if $s == "critical" or $s == "high" or $s == "error" then "error" else "warning" end) as $lvl |
+              ((.file // "") | sub("^\\./"; "")) as $file |
+              ((.line // 1) | if . < 1 then 1 else . end) as $line |
+              ("TokenTrimmer Inspect (" + (.rule_id // "tokentrimmer-inspect") + ")") as $title |
+              ((.message // "") + (if (.fix_hint // "") != "" then " Fix: " + .fix_hint else "" end)) as $msg |
+              "::" + $lvl + " file=" + ($file | esc_prop) + ",line=" + ($line | tostring) + ",title=" + ($title | esc_prop) + "::" + ($msg | esc_data))
+          ' "$findings_json" || true
+        else
+          echo "::notice::Skipping inline PR annotations: neither python3 nor jq is available on this runner."
         fi
 
     - name: Fail the check on cost increase or budget violation

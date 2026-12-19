@@ -51,6 +51,7 @@ from tokentrimmer.cache_health import (
     provider_cache_health_from_stream,
     warn_on_cache_thrash,
     wrap_anthropic,
+    wrap_gemini,
     wrap_openai,
 )
 from tokentrimmer.client import StreamCost, TokenTrimmer, TokenTrimmerMeta
@@ -104,6 +105,7 @@ __all__ = [
     "prepare_openai_cache",
     "wrap_anthropic",
     "wrap_openai",
+    "wrap_gemini",
     "Agent",
     "AgentOutcome",
     "Run",

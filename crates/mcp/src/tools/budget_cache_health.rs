@@ -14,7 +14,7 @@
 //! keys, or `org_id` values — only safe bounded numeric/boolean options
 //! (`days`, `session_budget_usd`, `include_gateway`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -316,12 +316,25 @@ pub struct LocalSessionHealth {
     pub truncated: bool,
 }
 
+/// Aggregated prompt-cache miss / thrash cause read from local `tt proxy`
+/// session JSONL logs, paired with a targeted remediation hint so coding agents
+/// can self-diagnose why their prefix is thrashing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CacheMissCauseCount {
+    pub cause: String,
+    pub count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_divergent_section: Option<String>,
+    pub remediation_hint: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BudgetAndCacheHealthOutput {
     pub overall_status: &'static str,
     pub cache_status: &'static str,
     pub gateway: GatewayBudgetHealth,
     pub local_session: LocalSessionHealth,
+    pub recent_cache_miss_causes: Vec<CacheMissCauseCount>,
     pub recommendations: Vec<String>,
 }
 
@@ -341,6 +354,77 @@ struct SessionLogRecord {
     provider_cache_status: Option<String>,
     #[serde(default)]
     provider_cache_saved_usd: Option<f64>,
+    #[serde(default)]
+    cache_miss_cause: Option<String>,
+    #[serde(default)]
+    first_divergent_section: Option<String>,
+}
+
+#[derive(Default)]
+struct CauseAcc {
+    count: u64,
+    sections: BTreeMap<String, u64>,
+}
+
+fn sanitize_cause(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_section(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '[' | ']' | '.'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Targeted remediation hint for each canonical `tt proxy` prefix-diff cause.
+fn remediation_hint_for_cause(cause: &str) -> &'static str {
+    match cause {
+        "tools_reordered" => {
+            "Sort tool definitions canonically by name before every request (or call `fix_prompt_cache_payload`) so tool array order never invalidates the cached prefix."
+        }
+        "tools_mutated" => {
+            "Keep tool schemas and descriptions static across turns; avoid dynamically adding, removing, or rewriting tool definitions mid-session."
+        }
+        "system_volatile_line" => {
+            "Move volatile values (timestamps, UUIDs, turn counters, request/session IDs) out of the static system prompt and into the final user message (or run `inspect_prompt_cache` / `tt-inspect --fix`)."
+        }
+        "cache_control_moved" => {
+            "Keep Anthropic `cache_control` breakpoint positions and TTLs pinned on stable prefix boundaries (tools/system/static turns) rather than shifting or changing TTLs between turns."
+        }
+        "prompt_cache_key_changed" => {
+            "Reuse a stable OpenAI `prompt_cache_key` per conversation/session instead of rotating or regenerating the key on each turn."
+        }
+        "history_head_evicted" => {
+            "Avoid sliding-window head eviction of leading conversation turns; preserve early turns intact or compact into a stable prefix boundary."
+        }
+        "prefix_rewritten" => {
+            "Keep leading prompt sections (`cachedContent`, system instructions, and early turns) byte-identical across turns and append new context at the tail."
+        }
+        "unknown_cold_start" => {
+            "Prefix appeared unchanged across turns — the miss likely reflects provider cache TTL expiration (e.g. 5m Anthropic TTL) or cache eviction; consider a 1h TTL or tighter turn cadence."
+        }
+        _ => {
+            "Run `inspect_prompt_cache` or `tt-inspect --fix` to stabilize leading prompt sections and restore prompt-cache hits."
+        }
+    }
 }
 
 /// Canonical provider-cache status vocabulary matching `tt proxy` (`session.rs`).
@@ -371,7 +455,7 @@ fn read_local_session_logs(
     days: u32,
     session_budget_usd: Option<f64>,
     max_file_bytes: u64,
-) -> LocalSessionHealth {
+) -> (LocalSessionHealth, Vec<CacheMissCauseCount>) {
     let mut dates_checked = Vec::with_capacity(days as usize);
     let mut log_files_found: usize = 0;
     let mut requests: u64 = 0;
@@ -384,6 +468,7 @@ fn read_local_session_logs(
     let mut provider_cache_write_events: u64 = 0;
     let mut provider_cache_thrash_events: u64 = 0;
     let mut models_seen: BTreeSet<String> = BTreeSet::new();
+    let mut cause_map: BTreeMap<String, CauseAcc> = BTreeMap::new();
     let mut malformed_lines_skipped: u64 = 0;
     let mut truncated = false;
 
@@ -478,8 +563,38 @@ fn read_local_session_logs(
             {
                 models_seen.insert(model.to_string());
             }
+
+            if let Some(cause) = sanitize_cause(rec.cache_miss_cause.as_deref()) {
+                let acc = cause_map.entry(cause).or_default();
+                acc.count += 1;
+                if let Some(section) = sanitize_section(rec.first_divergent_section.as_deref()) {
+                    *acc.sections.entry(section).or_default() += 1;
+                }
+            }
         }
     }
+
+    let mut recent_cache_miss_causes: Vec<CacheMissCauseCount> = cause_map
+        .into_iter()
+        .map(|(cause, acc)| {
+            let top_divergent_section = acc
+                .sections
+                .into_iter()
+                .max_by(|(sec_a, cnt_a), (sec_b, cnt_b)| {
+                    cnt_a.cmp(cnt_b).then_with(|| sec_b.cmp(sec_a))
+                })
+                .map(|(sec, _)| sec);
+            let remediation_hint = remediation_hint_for_cause(&cause).to_owned();
+            CacheMissCauseCount {
+                cause,
+                count: acc.count,
+                top_divergent_section,
+                remediation_hint,
+            }
+        })
+        .collect();
+    recent_cache_miss_causes
+        .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.cause.cmp(&b.cause)));
 
     let total_cache_tokens = provider_cache_read_tokens.saturating_add(provider_cache_write_tokens);
     let provider_cache_hit_ratio = if total_cache_tokens == 0 {
@@ -496,7 +611,7 @@ fn read_local_session_logs(
         None => (None, None),
     };
 
-    LocalSessionHealth {
+    let health = LocalSessionHealth {
         days,
         dates_checked,
         log_files_found,
@@ -516,7 +631,9 @@ fn read_local_session_logs(
         models_seen: models_seen.into_iter().collect(),
         malformed_lines_skipped,
         truncated,
-    }
+    };
+
+    (health, recent_cache_miss_causes)
 }
 
 fn gateway_health_from_outcome(outcome: GatewaySpendOutcome) -> GatewayBudgetHealth {
@@ -562,6 +679,7 @@ fn gateway_health_from_outcome(outcome: GatewaySpendOutcome) -> GatewayBudgetHea
 fn synthesize_status_and_recommendations(
     gateway: &GatewayBudgetHealth,
     local: &LocalSessionHealth,
+    recent_cache_miss_causes: &[CacheMissCauseCount],
     include_gateway: bool,
 ) -> (&'static str, &'static str, Vec<String>) {
     let total_cache_tokens = local
@@ -596,6 +714,18 @@ fn synthesize_status_and_recommendations(
     };
 
     let mut recommendations = Vec::new();
+
+    if let Some(top) = recent_cache_miss_causes.first() {
+        let section_suffix = top
+            .top_divergent_section
+            .as_deref()
+            .map(|s| format!(", top divergent section: `{s}`"))
+            .unwrap_or_default();
+        recommendations.push(format!(
+            "Top recent prompt-cache miss cause is `{}` ({}×{section_suffix}): {}",
+            top.cause, top.count, top.remediation_hint
+        ));
+    }
 
     if local.provider_cache_thrash_events > 0 {
         recommendations.push(format!(
@@ -661,7 +791,8 @@ impl Tool for GetBudgetAndCacheHealthTool {
             name: "get_budget_and_cache_health",
             description: "Return a unified read-only diagnostic combining gateway spend & monthly \
                 budget headroom (from the server-configured operator key) with local `tt proxy` \
-                session spend and prompt-cache hit/write/thrash telemetry. Synthesizes \
+                session spend, prompt-cache hit/write/thrash telemetry, and recent live \
+                prefix-diff cache-miss root causes (`recent_cache_miss_causes`). Synthesizes \
                 `overall_status`, `cache_status`, and concrete self-regulation recommendations so \
                 coding agents can detect cache thrashing or approaching budget ceilings early. \
                 Never fabricates $0 spend when the gateway is unconfigured or unreachable.",
@@ -733,19 +864,24 @@ impl Tool for GetBudgetAndCacheHealthTool {
             }
         };
 
-        let local_session = local_fut
+        let (local_session, recent_cache_miss_causes) = local_fut
             .await
             .map_err(|e| McpError::Internal(format!("read session logs task failed: {e}")))?;
         let gateway = gateway_health_from_outcome(gateway_outcome);
 
-        let (overall_status, cache_status, recommendations) =
-            synthesize_status_and_recommendations(&gateway, &local_session, include_gateway);
+        let (overall_status, cache_status, recommendations) = synthesize_status_and_recommendations(
+            &gateway,
+            &local_session,
+            &recent_cache_miss_causes,
+            include_gateway,
+        );
 
         let out = BudgetAndCacheHealthOutput {
             overall_status,
             cache_status,
             gateway,
             local_session,
+            recent_cache_miss_causes,
             recommendations,
         };
 
@@ -1217,5 +1353,62 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .any(|r| r.contains("still warming")));
+    }
+
+    #[tokio::test]
+    async fn surfaces_recent_cache_miss_causes_and_targeted_remediation_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+        write_jsonl(
+            dir.path(),
+            "2026-12-18",
+            &[
+                r#"{"model":"claude-sonnet-4-6","cost_usd":0.20,"provider_cache_read_tokens":200,"provider_cache_write_tokens":4000,"provider_cache_status":"thrash","cache_miss_cause":"tools_reordered","first_divergent_section":"tools"}"#,
+                r#"{"model":"claude-sonnet-4-6","cost_usd":0.20,"provider_cache_read_tokens":200,"provider_cache_write_tokens":4000,"provider_cache_status":"thrash","cache_miss_cause":"tools_reordered","first_divergent_section":"tools"}"#,
+                r#"{"model":"gpt-5.4","cost_usd":0.15,"provider_cache_read_tokens":0,"provider_cache_write_tokens":0,"cache_miss_cause":"prompt_cache_key_changed","first_divergent_section":"prompt_cache_key"}"#,
+                // Legacy log line without cache_miss_cause remains cleanly supported.
+                r#"{"model":"claude-sonnet-4-6","cost_usd":0.05,"provider_cache_read_tokens":8000,"provider_cache_write_tokens":0,"provider_cache_status":"hit"}"#,
+            ],
+        );
+
+        let tool =
+            GetBudgetAndCacheHealthTool::local_only(dir.path().to_path_buf()).with_today_utc(today);
+        let out = tool
+            .call(json!({ "include_gateway": false }))
+            .await
+            .unwrap();
+
+        assert_eq!(out["cache_status"], "thrashing");
+        let causes = out["recent_cache_miss_causes"].as_array().unwrap();
+        assert_eq!(causes.len(), 2);
+
+        assert_eq!(causes[0]["cause"], "tools_reordered");
+        assert_eq!(causes[0]["count"], 2);
+        assert_eq!(causes[0]["top_divergent_section"], "tools");
+        assert!(causes[0]["remediation_hint"]
+            .as_str()
+            .unwrap()
+            .contains("Sort tool definitions canonically"));
+
+        assert_eq!(causes[1]["cause"], "prompt_cache_key_changed");
+        assert_eq!(causes[1]["count"], 1);
+        assert_eq!(causes[1]["top_divergent_section"], "prompt_cache_key");
+        assert!(causes[1]["remediation_hint"]
+            .as_str()
+            .unwrap()
+            .contains("prompt_cache_key"));
+
+        let recs: Vec<&str> = out["recommendations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            recs.iter()
+                .any(|r| r.contains("tools_reordered") && r.contains("fix_prompt_cache_payload")),
+            "expected targeted tools_reordered remediation in recommendations, got {recs:?}"
+        );
     }
 }

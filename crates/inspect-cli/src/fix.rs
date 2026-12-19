@@ -44,6 +44,18 @@
 //!     string / f-string / template literal with a volatile token strictly on a
 //!     single leading or trailing line, splits into a 2-block `system` array
 //!     (`[{static, cache_control: ephemeral}, {volatile}]`).
+//! 13. `openai-stream-missing-include-usage`: inserts
+//!     `stream_options={"include_usage": True}` (Python) or
+//!     `stream_options: { include_usage: true }` (TS/JS) on streaming OpenAI
+//!     `chat.completions.create` calls (or adds/flips `include_usage` inside an
+//!     inline `stream_options` dict/object).
+//! 14. `model-thinking-budget-excessive`: clamps excessive inline integer
+//!     literal `budget_tokens` / `thinking_budget` / `thinkingBudget` (`>= 16000`)
+//!     down to `8192` while preserving surrounding formatting.
+//! 15. `cache-openai-prompt-cache-retention-eligible`: inserts
+//!     `prompt_cache_retention="24h"` (Python) or
+//!     `prompt_cache_retention: "24h"` (TS/JS) into eligible OpenAI calls with
+//!     large static system/instructions prompts (`>= 4,096` tokens).
 //!
 //! Opt-in autofixer (only active when `--default-max-tokens <N>` is passed):
 //! - `output-no-max-tokens`: inserts `max_tokens` (Anthropic),
@@ -72,7 +84,7 @@ use tt_inspect_core::parse::parse_cached;
 use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Engine, Finding, Language};
 
-/// Rule IDs with default deterministic autofix support (12 rules).
+/// Rule IDs with default deterministic autofix support (15 rules).
 pub const SUPPORTED_AUTOFIX_RULES: &[&str] = AUTOFIXABLE_RULE_IDS;
 
 const RULE_OPENAI_CACHE_KEY: &str = "cache-openai-prompt-cache-key-missing";
@@ -87,7 +99,14 @@ const RULE_MODEL_REASONING_EFFORT_HIGH: &str = "model-reasoning-effort-default-h
 const RULE_MODEL_DEPRECATED: &str = "model-deprecated";
 const RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL: &str = "lib-anthropic-sdk-no-cache-control";
 const RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT: &str = "prompt-volatile-in-system-prompt";
+const RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE: &str = "openai-stream-missing-include-usage";
+const RULE_MODEL_THINKING_BUDGET_EXCESSIVE: &str = "model-thinking-budget-excessive";
+const RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE: &str =
+    "cache-openai-prompt-cache-retention-eligible";
 const RULE_OUTPUT_NO_MAX_TOKENS: &str = "output-no-max-tokens";
+
+const EXCESSIVE_THINKING_BUDGET_THRESHOLD: u64 = 16_000;
+const CLAMPED_THINKING_BUDGET_LITERAL: &str = "8192";
 
 const MAX_ANTHROPIC_BREAKPOINTS: usize = 4;
 const DIFF_CONTEXT_LINES: usize = 3;
@@ -388,8 +407,9 @@ fn rescan_in_memory(
 fn rule_fix_priority(rule_id: &str) -> u8 {
     match rule_id {
         RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT => 0,
-        RULE_OUTPUT_NO_MAX_TOKENS => 2,
-        RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL => 3,
+        RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE | RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE => 2,
+        RULE_OUTPUT_NO_MAX_TOKENS => 3,
+        RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL => 4,
         _ => 1,
     }
 }
@@ -696,6 +716,59 @@ pub fn fix_source_with_options(
                     finding,
                     &call_nodes,
                     &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE => {
+                match plan_openai_stream_include_usage_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                    &candidate_edits,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_MODEL_THINKING_BUDGET_EXCESSIVE => {
+                match plan_model_thinking_budget_excessive_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edits) => candidate_edits.extend(edits),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE => {
+                match plan_openai_prompt_cache_retention_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                    &candidate_edits,
                 ) {
                     Ok(edit) => candidate_edits.push(edit),
                     Err(reason) => skipped_manual.push(SkippedFinding {
@@ -4145,6 +4218,749 @@ fn plan_output_no_max_tokens_fix<'a>(
 }
 
 // ---------------------------------------------------------------------------
+// Shared helper for non-overlapping container insertions (Autofixers #13, #15)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn choose_non_overlapping_container_insert(
+    source: &str,
+    container: Node<'_>,
+    language: Language,
+    preferred_anchor: Option<Node<'_>>,
+    entry_text: &str,
+    existing_edits: &[TextEdit],
+    rule_id: &str,
+    desc: String,
+) -> Result<TextEdit, String> {
+    let siblings = non_comment_named_children(container);
+
+    if let Some(anchor) = preferred_anchor {
+        if let Some(idx) = siblings.iter().position(|s| {
+            s.start_byte() == anchor.start_byte() && s.end_byte() == anchor.end_byte()
+        }) {
+            if idx + 1 < siblings.len() {
+                if let Ok(candidate) = insert_entry_after_sibling(
+                    source,
+                    anchor,
+                    siblings[idx + 1],
+                    entry_text,
+                    rule_id,
+                    desc.clone(),
+                ) {
+                    if !edits_already_insert_at(existing_edits, candidate.start) {
+                        return Ok(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(candidate) = insert_entry_at_container_end(
+        source,
+        container,
+        language,
+        entry_text,
+        rule_id,
+        desc.clone(),
+    ) {
+        if !edits_already_cover_span(existing_edits, candidate.start, candidate.end) {
+            return Ok(candidate);
+        }
+    }
+
+    for pair in siblings.windows(2) {
+        if let Ok(candidate) =
+            insert_entry_after_sibling(source, pair[0], pair[1], entry_text, rule_id, desc.clone())
+        {
+            if !edits_already_insert_at(existing_edits, candidate.start) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    if let Some(first) = siblings.first().copied() {
+        let candidate = insert_entry_before_sibling(source, first, entry_text, rule_id, desc);
+        if !edits_already_insert_at(existing_edits, candidate.start) {
+            return Ok(candidate);
+        }
+    }
+
+    Err("all insertion positions on call already modified by other edits; skipping".to_string())
+}
+
+fn is_bool_true_literal(node: Node<'_>, source: &str, language: Language) -> bool {
+    let inner = unwrap_ts_wrappers(node);
+    let raw = inner.utf8_text(source.as_bytes()).unwrap_or("").trim();
+    match language {
+        Language::Python => inner.kind() == "true" || raw == "True",
+        Language::Typescript | Language::Javascript => inner.kind() == "true" || raw == "true",
+        Language::Markdown => false,
+    }
+}
+
+fn is_bool_false_literal(node: Node<'_>, source: &str, language: Language) -> bool {
+    let inner = unwrap_ts_wrappers(node);
+    let raw = inner.utf8_text(source.as_bytes()).unwrap_or("").trim();
+    match language {
+        Language::Python => inner.kind() == "false" || raw == "False",
+        Language::Typescript | Language::Javascript => inner.kind() == "false" || raw == "false",
+        Language::Markdown => false,
+    }
+}
+
+fn parse_unsigned_int_literal(node: Node<'_>, source: &str, language: Language) -> Option<u64> {
+    let inner = unwrap_ts_wrappers(node);
+    let expected_kind = match language {
+        Language::Python => "integer",
+        Language::Typescript | Language::Javascript => "number",
+        Language::Markdown => return None,
+    };
+    if inner.kind() != expected_kind {
+        return None;
+    }
+    let raw = inner.utf8_text(source.as_bytes()).ok()?.trim();
+    if raw.is_empty()
+        || raw.starts_with('_')
+        || raw.ends_with('_')
+        || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        || !raw.bytes().any(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits: String = raw.chars().filter(|&c| c != '_').collect();
+    digits.parse::<u64>().ok()
+}
+
+fn detect_python_dict_quote(dict_node: Node<'_>, source: &str) -> char {
+    let bytes = source.as_bytes();
+    for prop in non_comment_named_children(dict_node) {
+        if prop.kind() == "pair" {
+            if let Some(key) = prop.child_by_field_name("key") {
+                if let Ok(raw) = key.utf8_text(bytes) {
+                    let trimmed = raw.trim();
+                    if trimmed.starts_with('\'') {
+                        return '\'';
+                    }
+                    if trimmed.starts_with('"') {
+                        return '"';
+                    }
+                }
+            }
+        }
+    }
+    '"'
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 13: openai-stream-missing-include-usage
+// ---------------------------------------------------------------------------
+
+fn plan_openai_stream_include_usage_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && c.callee.ends_with("chat.completions.create")
+                && !handled.contains(&(
+                    RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && c.callee.ends_with("chat.completions.create")
+                    && !handled.contains(&(
+                        RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate OpenAI chat.completions.create call node in AST".to_string()
+        })?;
+
+    // Guard: only patch calls with literal `stream=True` / `stream: true`.
+    let Some((_, stream_entry, Some(stream_val))) =
+        find_call_named_arg(source, call.node, language, "stream")
+    else {
+        return Err("call does not have literal stream=true; skipping".to_string());
+    };
+    if !is_bool_true_literal(stream_val, source, language) {
+        return Err("`stream` is not literal true; skipping".to_string());
+    }
+
+    let edit = if let Some((_, _, opts_val_opt)) =
+        find_call_named_arg(source, call.node, language, "stream_options")
+    {
+        let Some(opts_val) = opts_val_opt else {
+            return Err("shorthand `stream_options` is dynamic; skipping".to_string());
+        };
+        let inner = unwrap_ts_wrappers(opts_val);
+        if is_nullish_literal(inner, source, language) {
+            let replacement = match language {
+                Language::Python => r#"{"include_usage": True}"#.to_string(),
+                Language::Typescript | Language::Javascript => {
+                    "{ include_usage: true }".to_string()
+                }
+                Language::Markdown => return Err("unsupported language".to_string()),
+            };
+            TextEdit {
+                start: inner.start_byte(),
+                end: inner.end_byte(),
+                replacement,
+                rule_id: RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE.to_string(),
+                description: "replace nullish stream_options with include_usage enabled"
+                    .to_string(),
+            }
+        } else {
+            let is_map = match language {
+                Language::Python => inner.kind() == "dictionary",
+                Language::Typescript | Language::Javascript => inner.kind() == "object",
+                Language::Markdown => false,
+            };
+
+            if is_map {
+                let has_spread = non_comment_named_children(inner)
+                    .iter()
+                    .any(|c| matches!(c.kind(), "dictionary_splat" | "spread_element"));
+
+                match find_map_pair(inner, source, "include_usage") {
+                    Some((_, Some(inc_val))) => {
+                        let inc_inner = unwrap_ts_wrappers(inc_val);
+                        if is_bool_false_literal(inc_inner, source, language)
+                            || is_nullish_literal(inc_inner, source, language)
+                        {
+                            let replacement = if language == Language::Python {
+                                "True".to_string()
+                            } else {
+                                "true".to_string()
+                            };
+                            TextEdit {
+                                start: inc_inner.start_byte(),
+                                end: inc_inner.end_byte(),
+                                replacement,
+                                rule_id: RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE.to_string(),
+                                description: "enable stream_options.include_usage".to_string(),
+                            }
+                        } else {
+                            return Err(
+                                "`stream_options.include_usage` is already true or dynamic; skipping"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Some((_, None)) => {
+                        return Err("shorthand `include_usage` is dynamic; skipping".to_string());
+                    }
+                    None => {
+                        if has_spread {
+                            return Err("inline `stream_options` contains spread/splat; skipping"
+                                .to_string());
+                        }
+                        let entry = match language {
+                            Language::Python => {
+                                let q = detect_python_dict_quote(inner, source);
+                                format!("{q}include_usage{q}: True")
+                            }
+                            Language::Typescript | Language::Javascript => {
+                                "include_usage: true".to_string()
+                            }
+                            Language::Markdown => return Err("unsupported language".to_string()),
+                        };
+                        insert_entry_at_container_end(
+                            source,
+                            inner,
+                            language,
+                            &entry,
+                            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+                            "add include_usage to stream_options".to_string(),
+                        )?
+                    }
+                }
+            } else if language == Language::Python
+                && inner.kind() == "call"
+                && inner
+                    .child_by_field_name("function")
+                    .and_then(|f| f.utf8_text(source.as_bytes()).ok())
+                    .map(str::trim)
+                    == Some("dict")
+            {
+                match find_call_named_arg(source, inner, Language::Python, "include_usage") {
+                    Some((_, _, Some(inc_val))) => {
+                        let inc_inner = unwrap_ts_wrappers(inc_val);
+                        if is_bool_false_literal(inc_inner, source, Language::Python)
+                            || is_nullish_literal(inc_inner, source, Language::Python)
+                        {
+                            TextEdit {
+                                start: inc_inner.start_byte(),
+                                end: inc_inner.end_byte(),
+                                replacement: "True".to_string(),
+                                rule_id: RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE.to_string(),
+                                description: "enable stream_options.include_usage".to_string(),
+                            }
+                        } else {
+                            return Err(
+                                "dict() `include_usage` is already true or dynamic; skipping"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Some((_, _, None)) => {
+                        return Err("dynamic include_usage in dict(); skipping".to_string());
+                    }
+                    None => {
+                        let Some(dict_args) = inner.child_by_field_name("arguments") else {
+                            return Err("dict() missing arguments node".to_string());
+                        };
+                        if non_comment_named_children(dict_args)
+                            .iter()
+                            .any(|c| matches!(c.kind(), "dictionary_splat" | "list_splat"))
+                        {
+                            return Err(
+                                "stream_options=dict(...) contains splat; skipping".to_string()
+                            );
+                        }
+                        insert_entry_at_container_end(
+                            source,
+                            dict_args,
+                            Language::Python,
+                            "include_usage=True",
+                            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+                            "add include_usage=True to stream_options".to_string(),
+                        )?
+                    }
+                }
+            } else {
+                return Err(
+                    "non-literal `stream_options` argument; skipping for safety".to_string()
+                );
+            }
+        }
+    } else {
+        let (container, is_map) = resolve_call_insert_container(call.node, language)?;
+        let (entry_text, desc) = match (language, is_map) {
+            (Language::Python, false) => (
+                r#"stream_options={"include_usage": True}"#,
+                r#"add stream_options={"include_usage": True}"#,
+            ),
+            (Language::Python, true) => (
+                r#""stream_options": {"include_usage": True}"#,
+                r#"add "stream_options": {"include_usage": True}"#,
+            ),
+            (Language::Typescript | Language::Javascript, _) => (
+                r#"stream_options: { include_usage: true }"#,
+                "add stream_options: { include_usage: true }",
+            ),
+            (Language::Markdown, _) => return Err("unsupported language".to_string()),
+        };
+        choose_non_overlapping_container_insert(
+            source,
+            container,
+            language,
+            Some(stream_entry),
+            entry_text,
+            existing_edits,
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+            desc.to_string(),
+        )?
+    };
+
+    handled.insert((
+        RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 14: model-thinking-budget-excessive
+// ---------------------------------------------------------------------------
+
+fn is_thinking_budget_callee(callee: &str) -> bool {
+    callee.ends_with("messages.create")
+        || callee.ends_with("messages.stream")
+        || callee == "generate_content"
+        || callee.ends_with(".generate_content")
+        || callee == "generateContent"
+        || callee.ends_with(".generateContent")
+        || callee == "generate_content_stream"
+        || callee.ends_with(".generate_content_stream")
+        || callee == "generateContentStream"
+        || callee.ends_with(".generateContentStream")
+        || callee.ends_with("chats.create")
+        || callee == "start_chat"
+        || callee.ends_with(".start_chat")
+        || callee == "startChat"
+        || callee.ends_with(".startChat")
+        || callee == "GenerativeModel"
+        || callee.ends_with(".GenerativeModel")
+        || callee == "getGenerativeModel"
+        || callee.ends_with(".getGenerativeModel")
+        || callee == "GenerateContentConfig"
+        || callee.ends_with(".GenerateContentConfig")
+        || callee == "ThinkingConfig"
+        || callee.ends_with(".ThinkingConfig")
+}
+
+fn collect_anthropic_excessive_budget<'a>(
+    call: Node<'a>,
+    source: &'a str,
+    language: Language,
+    out: &mut Vec<(Node<'a>, &'static str, u64)>,
+) {
+    let Some((_, _, Some(thinking_val))) = find_call_named_arg(source, call, language, "thinking")
+    else {
+        return;
+    };
+    let inner = unwrap_ts_wrappers(thinking_val);
+
+    let (type_val, budget_val) = match language {
+        Language::Python => match inner.kind() {
+            "dictionary" => (
+                find_map_pair(inner, source, "type").and_then(|(_, v)| v),
+                find_map_pair(inner, source, "budget_tokens").and_then(|(_, v)| v),
+            ),
+            "call" => (
+                find_call_named_arg(source, inner, language, "type").and_then(|(_, _, v)| v),
+                find_call_named_arg(source, inner, language, "budget_tokens")
+                    .and_then(|(_, _, v)| v),
+            ),
+            _ => return,
+        },
+        Language::Typescript | Language::Javascript => {
+            if inner.kind() != "object" {
+                return;
+            }
+            (
+                find_map_pair(inner, source, "type").and_then(|(_, v)| v),
+                find_map_pair(inner, source, "budget_tokens").and_then(|(_, v)| v),
+            )
+        }
+        Language::Markdown => return,
+    };
+
+    let Some(tv) = type_val else {
+        return;
+    };
+    let Some(type_str) = plain_simple_string_value(tv, source, language) else {
+        return;
+    };
+    if !type_str.eq_ignore_ascii_case("enabled") {
+        return;
+    }
+
+    let Some(bv) = budget_val else {
+        return;
+    };
+    let bv = unwrap_ts_wrappers(bv);
+    if let Some(val) = parse_unsigned_int_literal(bv, source, language) {
+        if val >= EXCESSIVE_THINKING_BUDGET_THRESHOLD {
+            out.push((bv, "budget_tokens", val));
+        }
+    }
+}
+
+fn collect_gemini_thinking_config_budget<'a>(
+    val_node: Node<'a>,
+    source: &'a str,
+    language: Language,
+    out: &mut Vec<(Node<'a>, &'static str, u64)>,
+) {
+    let inner = unwrap_ts_wrappers(val_node);
+    let candidate = match language {
+        Language::Python => match inner.kind() {
+            "dictionary" => find_map_pair(inner, source, "thinking_budget")
+                .and_then(|(_, v)| v.map(|n| ("thinking_budget", n)))
+                .or_else(|| {
+                    find_map_pair(inner, source, "thinkingBudget")
+                        .and_then(|(_, v)| v.map(|n| ("thinkingBudget", n)))
+                }),
+            "call" => find_call_named_arg(source, inner, language, "thinking_budget")
+                .and_then(|(_, _, v)| v.map(|n| ("thinking_budget", n)))
+                .or_else(|| {
+                    find_call_named_arg(source, inner, language, "thinkingBudget")
+                        .and_then(|(_, _, v)| v.map(|n| ("thinkingBudget", n)))
+                }),
+            _ => None,
+        },
+        Language::Typescript | Language::Javascript => {
+            if inner.kind() != "object" {
+                return;
+            }
+            find_map_pair(inner, source, "thinkingBudget")
+                .and_then(|(_, v)| v.map(|n| ("thinkingBudget", n)))
+                .or_else(|| {
+                    find_map_pair(inner, source, "thinking_budget")
+                        .and_then(|(_, v)| v.map(|n| ("thinking_budget", n)))
+                })
+        }
+        Language::Markdown => None,
+    };
+
+    if let Some((param, budget_node)) = candidate {
+        let budget_node = unwrap_ts_wrappers(budget_node);
+        if let Some(val) = parse_unsigned_int_literal(budget_node, source, language) {
+            if val >= EXCESSIVE_THINKING_BUDGET_THRESHOLD {
+                out.push((budget_node, param, val));
+            }
+        }
+    }
+}
+
+fn collect_gemini_excessive_budgets<'a>(
+    args: Node<'a>,
+    source: &'a str,
+    language: Language,
+    out: &mut Vec<(Node<'a>, &'static str, u64)>,
+) {
+    let bytes = source.as_bytes();
+    let mut stack = vec![args];
+
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "keyword_argument" if language == Language::Python => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    .map(str::trim)
+                {
+                    if matches!(name, "thinking_config" | "thinkingConfig") {
+                        if let Some(val) = node.child_by_field_name("value") {
+                            collect_gemini_thinking_config_budget(val, source, language, out);
+                        }
+                        continue;
+                    }
+                }
+            }
+            "pair" => {
+                if let Some(key) = pair_key_name(node, source) {
+                    if matches!(key, "thinking_config" | "thinkingConfig") {
+                        if let Some(val) = node.child_by_field_name("value") {
+                            collect_gemini_thinking_config_budget(val, source, language, out);
+                        }
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let children = non_comment_named_children(node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+}
+
+fn plan_model_thinking_budget_excessive_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<Vec<TextEdit>, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_thinking_budget_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && is_thinking_budget_callee(c.callee)
+                    && !handled.contains(&(
+                        RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate LLM call node for model-thinking-budget-excessive".to_string()
+        })?;
+
+    let mut targets = Vec::new();
+    if call.callee.ends_with("messages.create") || call.callee.ends_with("messages.stream") {
+        collect_anthropic_excessive_budget(call.node, source, language, &mut targets);
+    } else if call.callee == "ThinkingConfig" || call.callee.ends_with(".ThinkingConfig") {
+        collect_gemini_thinking_config_budget(call.node, source, language, &mut targets);
+    } else if let Some(args) = call.node.child_by_field_name("arguments") {
+        collect_gemini_excessive_budgets(args, source, language, &mut targets);
+    }
+
+    if targets.is_empty() {
+        return Err(
+            "no excessive inline integer thinking budget literal (>= 16000) found; skipping"
+                .to_string(),
+        );
+    }
+
+    handled.insert((
+        RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+
+    Ok(targets
+        .into_iter()
+        .map(|(val_node, param, old_val)| TextEdit {
+            start: val_node.start_byte(),
+            end: val_node.end_byte(),
+            replacement: CLAMPED_THINKING_BUDGET_LITERAL.to_string(),
+            rule_id: RULE_MODEL_THINKING_BUDGET_EXCESSIVE.to_string(),
+            description: format!(
+                "clamp {param} from {old_val} to {CLAMPED_THINKING_BUDGET_LITERAL}"
+            ),
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 15: cache-openai-prompt-cache-retention-eligible
+// ---------------------------------------------------------------------------
+
+fn is_openai_retention_callee(callee: &str) -> bool {
+    callee.ends_with("chat.completions.create")
+        || callee.ends_with("responses.create")
+        || callee.ends_with("chat.completions.stream")
+        || callee.ends_with("responses.stream")
+}
+
+fn plan_openai_prompt_cache_retention_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_openai_retention_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && is_openai_retention_callee(c.callee)
+                    && !handled.contains(&(
+                        RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate OpenAI call node for prompt_cache_retention".to_string()
+        })?;
+
+    // If `prompt_cache_retention` is already present: replace nullish literal
+    // with `"24h"`, otherwise skip.
+    if let Some((_, _, val_opt)) =
+        find_call_named_arg(source, call.node, language, "prompt_cache_retention")
+    {
+        let Some(val) = val_opt else {
+            return Err("shorthand `prompt_cache_retention` already present".to_string());
+        };
+        let inner = unwrap_ts_wrappers(val);
+        if is_nullish_literal(inner, source, language) {
+            handled.insert((
+                RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+                call.node.start_byte(),
+                call.node.end_byte(),
+            ));
+            return Ok(TextEdit {
+                start: inner.start_byte(),
+                end: inner.end_byte(),
+                replacement: "\"24h\"".to_string(),
+                rule_id: RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE.to_string(),
+                description: "set prompt_cache_retention to \"24h\"".to_string(),
+            });
+        }
+        return Err("prompt_cache_retention already present".to_string());
+    }
+
+    // Also skip if `extra_body` already sets `prompt_cache_retention`.
+    if let Some((_, _, Some(extra))) =
+        find_call_named_arg(source, call.node, language, "extra_body")
+    {
+        let inner = unwrap_ts_wrappers(extra);
+        let is_map = match language {
+            Language::Python => inner.kind() == "dictionary",
+            Language::Typescript | Language::Javascript => inner.kind() == "object",
+            Language::Markdown => false,
+        };
+        if is_map && find_map_pair(inner, source, "prompt_cache_retention").is_some() {
+            return Err("prompt_cache_retention already configured in extra_body".to_string());
+        }
+    }
+
+    let (container, is_map) = resolve_call_insert_container(call.node, language)?;
+    let (entry_text, desc) = match (language, is_map) {
+        (Language::Python, false) => (
+            r#"prompt_cache_retention="24h""#,
+            r#"add prompt_cache_retention="24h""#,
+        ),
+        (Language::Python, true) => (
+            r#""prompt_cache_retention": "24h""#,
+            r#"add "prompt_cache_retention": "24h""#,
+        ),
+        (Language::Typescript | Language::Javascript, _) => (
+            r#"prompt_cache_retention: "24h""#,
+            r#"add prompt_cache_retention: "24h""#,
+        ),
+        (Language::Markdown, _) => return Err("unsupported language".to_string()),
+    };
+
+    let preferred_anchor =
+        find_call_named_arg(source, call.node, language, "model").map(|(_, entry, _)| entry);
+
+    let edit = choose_non_overlapping_container_insert(
+        source,
+        container,
+        language,
+        preferred_anchor,
+        entry_text,
+        existing_edits,
+        RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+        desc.to_string(),
+    )?;
+
+    handled.insert((
+        RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
 // SARIF 2.1.0 deterministic fix conversion (`--fix-dry-run --format sarif`)
 // ---------------------------------------------------------------------------
 
@@ -5279,8 +6095,8 @@ resp = client.chat.completions.create(
     // -----------------------------------------------------------------------
 
     #[test]
-    fn supported_autofix_rules_has_12_entries_and_matches_core() {
-        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 12);
+    fn supported_autofix_rules_has_15_entries_and_matches_core() {
+        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 15);
         assert_eq!(
             SUPPORTED_AUTOFIX_RULES,
             tt_inspect_core::output::AUTOFIXABLE_RULE_IDS
@@ -6456,7 +7272,363 @@ resp = client.chat.completions.create(
     }
 
     // -----------------------------------------------------------------------
-    // Existing should-detect fixtures round-trip verification (all 12 rules)
+    // 13. openai-stream-missing-include-usage (Python, TS, JS + inline map)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_openai_stream_missing_include_usage_python_ts_and_js() {
+        let py_omitted = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-5.4",
+    messages=[{"role": "user", "content": "hi"}],
+    stream=True,
+)
+"#;
+        let fixed_py = assert_round_trip(
+            py_omitted,
+            Language::Python,
+            "src/stream_chat.py",
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+        );
+        assert!(fixed_py.contains(r#"stream_options={"include_usage": True}"#));
+
+        let py_inline_empty = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-5.4",
+    messages=[{"role": "user", "content": "hi"}],
+    stream=True,
+    stream_options={},
+)
+"#;
+        let fixed_empty = assert_round_trip(
+            py_inline_empty,
+            Language::Python,
+            "src/stream_chat.py",
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+        );
+        assert!(fixed_empty.contains(r#"stream_options={"include_usage": True}"#));
+
+        let py_inline_false = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-5.4",
+    messages=[{"role": "user", "content": "hi"}],
+    stream=True,
+    stream_options={"include_usage": False},
+)
+"#;
+        let fixed_false = assert_round_trip(
+            py_inline_false,
+            Language::Python,
+            "src/stream_chat.py",
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+        );
+        assert!(fixed_false.contains(r#"stream_options={"include_usage": True}"#));
+
+        let ts_omitted = r#"import OpenAI from "openai";
+const client = new OpenAI();
+export async function ask(prompt: string) {
+  return client.chat.completions.create({
+    model: "gpt-5.4",
+    messages: [{ role: "user", content: prompt }],
+    stream: true,
+  });
+}
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_omitted,
+            Language::Typescript,
+            "src/stream_chat.ts",
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+        );
+        assert!(fixed_ts.contains("stream_options: { include_usage: true }"));
+
+        let ts_inline_obj = r#"import OpenAI from "openai";
+const client = new OpenAI();
+await client.chat.completions.create({
+  model: "gpt-5.4",
+  messages: [{ role: "user", content: "hi" }],
+  stream: true,
+  stream_options: { chunk_size: 16 },
+});
+"#;
+        let fixed_ts_obj = assert_round_trip(
+            ts_inline_obj,
+            Language::Typescript,
+            "src/stream_chat.ts",
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+        );
+        assert!(fixed_ts_obj.contains("stream_options: { chunk_size: 16, include_usage: true }"));
+
+        let js_null = r#"const OpenAI = require("openai");
+const client = new OpenAI();
+client.chat.completions.create({
+  model: "gpt-5.4",
+  messages: [{ role: "user", content: "hi" }],
+  stream: true,
+  stream_options: null,
+});
+"#;
+        let fixed_js = assert_round_trip(
+            js_null,
+            Language::Javascript,
+            "src/stream_chat.js",
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+        );
+        assert!(fixed_js.contains("stream_options: { include_usage: true }"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 14. model-thinking-budget-excessive (Anthropic + Gemini Python & TS/JS)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_model_thinking_budget_excessive_clamps_to_8192_preserving_formatting() {
+        let py_anth = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=32000,
+    thinking={"type": "enabled", "budget_tokens": 24_000},  # keep comment
+    messages=[{"role": "user", "content": "Solve."}],
+)
+"#;
+        let fixed_py_anth = assert_round_trip(
+            py_anth,
+            Language::Python,
+            "src/think.py",
+            RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+        );
+        assert!(fixed_py_anth
+            .contains(r#"thinking={"type": "enabled", "budget_tokens": 8192},  # keep comment"#));
+
+        let py_gem = r#"from google import genai
+from google.genai import types
+client = genai.Client()
+resp = client.models.generate_content(
+    model="gemini-2.5-pro",
+    contents="Debug.",
+    config=types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(
+            thinking_budget=24576,  # preserve trailing comment
+        ),
+    ),
+)
+"#;
+        let fixed_py_gem = assert_round_trip(
+            py_gem,
+            Language::Python,
+            "src/gem.py",
+            RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+        );
+        assert!(fixed_py_gem.contains("thinking_budget=8192,  # preserve trailing comment"));
+
+        let ts_anth = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+await client.messages.stream({
+  model: "claude-opus-4-7",
+  max_tokens: 32000,
+  thinking: { type: "enabled", budget_tokens: 32000 },
+  messages: [{ role: "user", content: "Prove." }],
+});
+"#;
+        let fixed_ts_anth = assert_round_trip(
+            ts_anth,
+            Language::Typescript,
+            "src/think.ts",
+            RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+        );
+        assert!(fixed_ts_anth.contains(r#"thinking: { type: "enabled", budget_tokens: 8192 }"#));
+
+        let ts_gem = r#"import { GoogleGenAI } from "@google/genai";
+const ai = new GoogleGenAI({});
+await ai.models.generateContent({
+  model: "gemini-2.5-pro",
+  contents: "Analyze.",
+  config: {
+    thinkingConfig: {
+      thinkingBudget: 20_000,
+    },
+  },
+});
+"#;
+        let fixed_ts_gem = assert_round_trip(
+            ts_gem,
+            Language::Typescript,
+            "src/gem.ts",
+            RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+        );
+        assert!(fixed_ts_gem.contains("thinkingBudget: 8192,"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 15. cache-openai-prompt-cache-retention-eligible (Python, TS, JS + multi-fix)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_openai_prompt_cache_retention_and_multi_fix_coexistence() {
+        let big = "Evaluate every API endpoint against security, idempotency, latency, and schema invariants carefully. "
+            .repeat(340);
+
+        // Single Python streaming call hitting cache key + stream include_usage + 24h retention!
+        let py_combo = format!(
+            r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-5.4",
+    stream=True,
+    messages=[
+        {{"role": "system", "content": "{big}"}},
+        {{"role": "user", "content": "check"}},
+    ],
+)
+"#
+        );
+        let initial = run_all_rules(&py_combo, Language::Python, "src/reviewer.py");
+        for expected_rule in [
+            RULE_OPENAI_CACHE_KEY,
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+            RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+        ] {
+            assert!(
+                initial.iter().any(|f| f.rule_id == expected_rule),
+                "expected {expected_rule} to fire on combo call"
+            );
+        }
+        let outcome = fix_source(&py_combo, Language::Python, "src/reviewer.py", &initial);
+        assert!(!outcome.rolled_back_on_syntax_error);
+        assert!(outcome.fixed.contains(r#"prompt_cache_key="reviewer-v1""#));
+        assert!(outcome.fixed.contains(r#"prompt_cache_retention="24h""#));
+        assert!(outcome
+            .fixed
+            .contains(r#"stream_options={"include_usage": True}"#));
+        assert!(
+            !parse_cached(&outcome.fixed, Language::Python)
+                .unwrap()
+                .root_node()
+                .has_error(),
+            "combined autofix output must parse cleanly"
+        );
+        let after = run_all_rules(&outcome.fixed, Language::Python, "src/reviewer.py");
+        for fixed_rule in [
+            RULE_OPENAI_CACHE_KEY,
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+            RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+        ] {
+            assert!(
+                !after.iter().any(|f| f.rule_id == fixed_rule),
+                "expected {fixed_rule} to be resolved after combo fix"
+            );
+        }
+
+        // TypeScript Responses API on gpt-6.1 -> prompt_cache_retention: "24h"
+        let ts_gpt6 = format!(
+            r#"import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({{
+  model: "gpt-6.1",
+  instructions: "{big}",
+  input: userQuery,
+}});
+"#
+        );
+        let fixed_ts = assert_round_trip(
+            &ts_gpt6,
+            Language::Typescript,
+            "src/reviewer.ts",
+            RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+        );
+        assert!(fixed_ts.contains(r#"prompt_cache_retention: "24h""#));
+
+        // JSON and SARIF fix metadata cover all 3 new autofixers cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let py_path = src_dir.join("wave8.py");
+        let py_all_three = format!(
+            r#"from openai import OpenAI
+import anthropic
+oai = OpenAI()
+anth = anthropic.Anthropic()
+oai.chat.completions.create(
+    model="gpt-5.4",
+    stream=True,
+    messages=[{{"role": "system", "content": "{big}"}}],
+)
+anth.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=32000,
+    thinking={{"type": "enabled", "budget_tokens": 24000}},
+    messages=[{{"role": "user", "content": "hi"}}],
+)
+"#
+        );
+        std::fs::write(&py_path, py_all_three).unwrap();
+
+        let dry = fix_path(&src_dir, FixMode::DryRun).unwrap();
+        let json_str = tt_inspect_core::output::format_json(&dry.initial_findings);
+        let json_val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let arr = json_val.as_array().unwrap();
+        for rule_id in [
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+            RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+            RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+        ] {
+            let entry = arr
+                .iter()
+                .find(|v| v["rule_id"] == rule_id)
+                .unwrap_or_else(|| panic!("expected JSON finding for {rule_id}"));
+            assert_eq!(entry["autofixable"], true);
+        }
+
+        let sarif_fixes = sarif_fixes_from_report(&dry);
+        let sarif_str =
+            tt_inspect_core::output::format_sarif_with_fixes(&dry.initial_findings, &sarif_fixes);
+        let sarif_val: serde_json::Value = serde_json::from_str(&sarif_str).unwrap();
+        let results = sarif_val["runs"][0]["results"].as_array().unwrap();
+        for rule_id in [
+            RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE,
+            RULE_MODEL_THINKING_BUDGET_EXCESSIVE,
+            RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE,
+        ] {
+            let res = results
+                .iter()
+                .find(|r| r["ruleId"] == rule_id)
+                .unwrap_or_else(|| panic!("expected SARIF result for {rule_id}"));
+            assert_eq!(res["properties"]["autofixable"], true);
+            let fixes = res["fixes"].as_array().expect("SARIF fixes present");
+            assert!(!fixes.is_empty());
+            assert!(fixes[0]["artifactChanges"][0]["replacements"].is_array());
+        }
+    }
+
+    #[test]
+    fn ast_syntax_guard_rolls_back_corrupt_edit_on_new_autofixer_rules() {
+        let src = r#"import anthropic
+client = anthropic.Anthropic()
+client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=32000,
+    thinking={"type": "enabled", "budget_tokens": 24000},
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let pos = src.find("24000").unwrap();
+        let corrupt = TextEdit {
+            start: pos,
+            end: pos + 5,
+            replacement: "8192 ]]] ???".to_string(),
+            rule_id: RULE_MODEL_THINKING_BUDGET_EXCESSIVE.to_string(),
+            description: "deliberately broken edit".to_string(),
+        };
+        let err = apply_edits_with_ast_guard(src, Language::Python, vec![corrupt]).unwrap_err();
+        assert!(matches!(err, AstGuardError::SyntaxErrorsIncreased { .. }));
+    }
+
+    // -----------------------------------------------------------------------
+    // Existing should-detect fixtures round-trip verification (all 15 rules)
     // -----------------------------------------------------------------------
 
     #[test]
@@ -6503,6 +7675,9 @@ resp = client.chat.completions.create(
                     "09_py_system_literal_hex_token.py",
                 ],
             ),
+            (RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE, &[]),
+            (RULE_MODEL_THINKING_BUDGET_EXCESSIVE, &[]),
+            (RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE, &[]),
         ];
 
         let mut total_fixed = 0usize;
@@ -6554,8 +7729,8 @@ resp = client.chat.completions.create(
         }
 
         assert!(
-            total_fixed >= 60,
-            "expected at least 60 fixtures fixed cleanly across all 12 autofixers, got {total_fixed}"
+            total_fixed >= 78,
+            "expected at least 78 fixtures fixed cleanly across all 15 autofixers, got {total_fixed}"
         );
         assert_eq!(total_expected_manual, 14);
     }

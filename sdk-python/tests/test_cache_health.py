@@ -29,6 +29,7 @@ from tokentrimmer import (
     provider_cache_health_from_stream,
     warn_on_cache_thrash,
     wrap_anthropic,
+    wrap_gemini,
     wrap_openai,
 )
 
@@ -1060,6 +1061,58 @@ def test_prepare_openai_cache_respects_existing_key_and_replaces_blank():
     assert len(blank["prompt_cache_key"].split("-")[-1]) == 12
 
 
+def test_prepare_openai_cache_stream_options_auto_include_usage():
+    chat_stream = MappingProxyType(
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        }
+    )
+    out_chat = prepare_openai_cache(chat_stream)
+    assert out_chat["stream_options"] == {"include_usage": True}
+
+    existing_opts = MappingProxyType({"extra_flag": True})
+    out_merged = prepare_openai_cache(
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "stream_options": existing_opts,
+        }
+    )
+    assert out_merged["stream_options"] == {"extra_flag": True, "include_usage": True}
+    assert dict(existing_opts) == {"extra_flag": True}
+
+    out_opted_out = prepare_openai_cache(
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "stream_options": {"include_usage": False},
+        }
+    )
+    assert out_opted_out["stream_options"] == {"include_usage": False}
+
+    out_non_stream = prepare_openai_cache(
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+        }
+    )
+    assert "stream_options" not in out_non_stream
+
+    out_responses = prepare_openai_cache(
+        {
+            "model": "gpt-5.4",
+            "input": "hi",
+            "stream": True,
+        }
+    )
+    assert "stream_options" not in out_responses
+
+
 # --- extract_provider_cache_health_from_usage -------------------------------
 
 
@@ -1145,6 +1198,64 @@ def test_extract_provider_cache_health_from_usage_native_shapes():
     )
     assert extract_provider_cache_health_from_usage(None) == empty
     assert extract_provider_cache_health_from_usage({"input_tokens": 500, "output_tokens": 50}) == empty
+
+
+def test_extract_provider_cache_health_from_usage_gemini_shapes():
+    camel = extract_provider_cache_health_from_usage(
+        {
+            "promptTokenCount": 10000,
+            "cachedContentTokenCount": 8000,
+            "candidatesTokenCount": 150,
+        }
+    )
+    assert camel == ProviderCacheHealth(
+        read_tokens=8000,
+        write_tokens=0,
+        status="hit",
+        saved_usd=None,
+        hit_ratio=pytest.approx(0.8),
+        is_thrashing=False,
+    )
+
+    snake_obj = SimpleNamespace(
+        prompt_token_count=10000,
+        cached_content_token_count=6000,
+        candidates_token_count=100,
+    )
+    assert extract_provider_cache_health_from_usage(snake_obj) == ProviderCacheHealth(
+        read_tokens=6000,
+        write_tokens=0,
+        status="hit",
+        saved_usd=None,
+        hit_ratio=pytest.approx(0.6),
+        is_thrashing=False,
+    )
+
+    wrapped_camel = extract_provider_cache_health_from_usage(
+        {"usageMetadata": {"promptTokenCount": 4000, "cachedContentTokenCount": 1000}}
+    )
+    assert wrapped_camel.read_tokens == 1000
+    assert wrapped_camel.hit_ratio == pytest.approx(0.25)
+
+    wrapped_snake = extract_provider_cache_health_from_usage(
+        SimpleNamespace(
+            usage_metadata=SimpleNamespace(prompt_token_count=4000, cached_content_token_count=0)
+        )
+    )
+    assert wrapped_snake == ProviderCacheHealth(
+        read_tokens=0,
+        write_tokens=0,
+        status=None,
+        saved_usd=None,
+        hit_ratio=pytest.approx(0.0),
+        is_thrashing=False,
+    )
+
+    unmeasured = extract_provider_cache_health_from_usage(
+        {"promptTokenCount": 5000, "candidatesTokenCount": 80}
+    )
+    assert unmeasured.read_tokens is None
+    assert unmeasured.status is None
 
 
 # --- wrap_anthropic & wrap_openai (sync + async) ----------------------------
@@ -1425,3 +1536,550 @@ async def test_wrap_openai_async_chat_and_responses():
     assert seen_responses[0]["prompt_cache_key"].startswith("tt-cache-py-async-")
     assert seen_responses[0]["prompt_cache_retention"] == "in_memory"
     assert [h.hit_ratio for h in health_events] == [pytest.approx(0.75), pytest.approx(0.5)]
+
+
+def test_wrap_openai_sync_streaming_chat_and_responses_and_pydantic_like():
+    seen_chat: list[dict] = []
+    seen_responses: list[dict] = []
+
+    chat_chunk_1 = SimpleNamespace(
+        id="chatcmpl-s1",
+        choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello"))],
+        usage=None,
+    )
+    chat_chunk_2 = SimpleNamespace(
+        id="chatcmpl-s1",
+        choices=[],
+        usage=SimpleNamespace(
+            prompt_tokens=10000,
+            completion_tokens=40,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=7500),
+        ),
+    )
+    resp_ev_1 = SimpleNamespace(type="response.created")
+    resp_ev_2 = SimpleNamespace(type="response.output_text.delta", delta="Hi")
+    resp_ev_3 = SimpleNamespace(
+        type="response.completed",
+        response=SimpleNamespace(
+            id="resp-s1",
+            usage=SimpleNamespace(
+                input_tokens=8000,
+                output_tokens=30,
+                input_tokens_details=SimpleNamespace(cached_tokens=6000),
+            ),
+        ),
+    )
+
+    class PydanticLikeCompletion:
+        model_fields = {"id": None, "usage": None}
+
+        def __init__(self):
+            self.id = "chatcmpl-pydantic"
+            self.usage = SimpleNamespace(
+                prompt_tokens=2000,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=1500),
+            )
+
+        def __iter__(self):
+            yield ("id", self.id)
+            yield ("usage", self.usage)
+
+        def model_dump(self):
+            return {"id": self.id}
+
+    class FakeSyncStream:
+        def __init__(self, items):
+            self._items = iter(items)
+            self.closed = False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._items)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.closed = True
+            return False
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            seen_chat.append(kwargs)
+            if kwargs.get("stream"):
+                return FakeSyncStream([chat_chunk_1, chat_chunk_2])
+            return PydanticLikeCompletion()
+
+    class FakeResponses:
+        def create(self, **kwargs):
+            seen_responses.append(kwargs)
+            return FakeSyncStream([resp_ev_1, resp_ev_2, resp_ev_3])
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions()),
+        responses=FakeResponses(),
+    )
+
+    health_events: list[ProviderCacheHealth] = []
+    wrapped = wrap_openai(
+        fake_client,
+        namespace="py-stream",
+        on_cache_health=health_events.append,
+    )
+
+    # 1. Pydantic-like non-streaming model (defines __iter__) must NOT be wrapped as a stream.
+    non_stream = wrapped.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert isinstance(non_stream, PydanticLikeCompletion)
+    assert len(health_events) == 1
+    assert health_events[0].hit_ratio == pytest.approx(0.75)
+
+    # 2. Streaming chat.completions sets stream_options.include_usage=True and supports `with`.
+    with wrapped.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+    ) as stream:
+        assert seen_chat[1]["stream_options"] == {"include_usage": True}
+        assert len(health_events) == 1
+        chunks = list(stream)
+    assert chunks == [chat_chunk_1, chat_chunk_2]
+    assert chunks[0] is chat_chunk_1
+    assert chunks[1] is chat_chunk_2
+    assert len(health_events) == 2
+    assert health_events[1].read_tokens == 7500
+    assert health_events[1].hit_ratio == pytest.approx(0.75)
+
+    # 3. Explicit stream_options.include_usage=False is preserved.
+    s_opt_out = wrapped.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        stream_options={"include_usage": False},
+    )
+    assert seen_chat[2]["stream_options"] == {"include_usage": False}
+    list(s_opt_out)
+    assert len(health_events) == 3
+
+    # 4. Streaming responses.create inspects response.completed without injecting stream_options.
+    resp_stream = wrapped.responses.create(
+        model="gpt-5.4",
+        input="hello",
+        stream=True,
+    )
+    assert "stream_options" not in seen_responses[0]
+    events = list(resp_stream)
+    assert events == [resp_ev_1, resp_ev_2, resp_ev_3]
+    assert events[2] is resp_ev_3
+    assert len(health_events) == 4
+    assert health_events[3].read_tokens == 6000
+    assert health_events[3].hit_ratio == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_wrap_openai_async_streaming():
+    seen_chat: list[dict] = []
+    chat_chunk_1 = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="A"))])
+    chat_chunk_2 = SimpleNamespace(
+        choices=[],
+        usage=SimpleNamespace(
+            prompt_tokens=4000,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=3000),
+        ),
+    )
+
+    class FakeAsyncStream:
+        def __init__(self, items):
+            self._items = list(items)
+            self._idx = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._idx >= len(self._items):
+                raise StopAsyncIteration
+            item = self._items[self._idx]
+            self._idx += 1
+            return item
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    class FakeAsyncCompletions:
+        async def create(self, **kwargs):
+            seen_chat.append(kwargs)
+            return FakeAsyncStream([chat_chunk_1, chat_chunk_2])
+
+    class FakeAsyncResponses:
+        async def create(self, **kwargs):
+            return FakeAsyncStream(
+                [
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "usage": {
+                                "input_tokens": 5000,
+                                "input_tokens_details": {"cached_tokens": 2500},
+                            }
+                        },
+                    }
+                ]
+            )
+
+    fake = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeAsyncCompletions()),
+        responses=FakeAsyncResponses(),
+    )
+    health_events: list[ProviderCacheHealth] = []
+    wrapped = wrap_openai(fake, on_cache_health=health_events.append)
+
+    async with await wrapped.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+    ) as stream:
+        assert seen_chat[0]["stream_options"] == {"include_usage": True}
+        out = [c async for c in stream]
+    assert out == [chat_chunk_1, chat_chunk_2]
+    assert out[0] is chat_chunk_1
+    assert len(health_events) == 1
+    assert health_events[0].hit_ratio == pytest.approx(0.75)
+
+    r_stream = await wrapped.responses.create(model="gpt-5.4", input="hi", stream=True)
+    r_events = [e async for e in r_stream]
+    assert len(r_events) == 1
+    assert len(health_events) == 2
+    assert health_events[1].hit_ratio == pytest.approx(0.5)
+
+
+def test_wrap_anthropic_sync_streaming_create_and_stream_manager():
+    seen_stream_kwargs: list[dict] = []
+
+    start_ev = SimpleNamespace(
+        type="message_start",
+        message=SimpleNamespace(
+            id="msg_s1",
+            usage=SimpleNamespace(
+                input_tokens=120,
+                cache_read_input_tokens=400,
+                cache_creation_input_tokens=9000,
+                output_tokens=1,
+            ),
+        ),
+    )
+    delta_ev = SimpleNamespace(
+        type="message_delta",
+        usage=SimpleNamespace(
+            output_tokens=45,
+            cache_read_input_tokens=None,
+            cache_creation_input_tokens=None,
+        ),
+    )
+    stop_ev = SimpleNamespace(type="message_stop")
+
+    gw_start = {"type": "message_start", "message": {"usage": {"input_tokens": 0, "output_tokens": 0}}}
+    gw_delta = {
+        "type": "message_delta",
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_input_tokens": 8000,
+            "cache_creation_input_tokens": 0,
+        },
+    }
+
+    final_msg = SimpleNamespace(
+        id="msg_final",
+        usage=SimpleNamespace(
+            input_tokens=50,
+            cache_read_input_tokens=300,
+            cache_creation_input_tokens=7000,
+            output_tokens=30,
+        ),
+    )
+
+    class FakeMessageStream:
+        def __iter__(self):
+            return iter([start_ev, delta_ev, stop_ev])
+
+        def get_final_message(self):
+            return final_msg
+
+    class FakeMessageStreamManager:
+        def __enter__(self):
+            return FakeMessageStream()
+
+        def __exit__(self, *_exc):
+            return False
+
+    calls = 0
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return iter([start_ev, delta_ev, stop_ev])
+            return iter([gw_start, gw_delta, {"type": "message_stop"}])
+
+        def stream(self, **kwargs):
+            seen_stream_kwargs.append(kwargs)
+            return FakeMessageStreamManager()
+
+    health_events: list[ProviderCacheHealth] = []
+    warnings: list[CacheThrashWarning] = []
+    wrapped = wrap_anthropic(
+        SimpleNamespace(messages=FakeMessages()),
+        on_cache_health=health_events.append,
+        warn_on_cache_thrash=warnings.append,
+        context="py-anth-stream",
+    )
+
+    # 1. messages.create(stream=True) native Anthropic thrash
+    s1 = wrapped.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=128,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+    )
+    evs1 = list(s1)
+    assert evs1 == [start_ev, delta_ev, stop_ev]
+    assert evs1[0] is start_ev
+    assert len(health_events) == 1
+    assert health_events[0].read_tokens == 400
+    assert health_events[0].write_tokens == 9000
+    assert health_events[0].status == "thrash"
+    assert len(warnings) == 1
+
+    # 2. messages.create(stream=True) Gateway-style message_delta counts
+    s2 = wrapped.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=128,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+    )
+    list(s2)
+    assert len(health_events) == 2
+    assert health_events[1].read_tokens == 8000
+    assert health_events[1].status == "hit"
+    assert len(warnings) == 1
+
+    # 3. messages.stream(...) with iteration + get_final_message() -> emits ONCE
+    with wrapped.messages.stream(
+        model="claude-sonnet-4-6",
+        max_tokens=128,
+        system="Static sys",
+        messages=[{"role": "user", "content": "hi"}],
+    ) as ms:
+        assert seen_stream_kwargs[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert list(ms) == [start_ev, delta_ev, stop_ev]
+        assert ms.get_final_message() is final_msg
+    assert len(health_events) == 3
+    assert len(warnings) == 2
+
+    # 4. messages.stream(...) with ONLY get_final_message() -> emits ONCE
+    with wrapped.messages.stream(
+        model="claude-sonnet-4-6",
+        max_tokens=128,
+        messages=[{"role": "user", "content": "hi"}],
+    ) as ms2:
+        assert ms2.get_final_message() is final_msg
+    assert len(health_events) == 4
+    assert health_events[3].read_tokens == 300
+    assert health_events[3].write_tokens == 7000
+    assert len(warnings) == 3
+
+    # 5. Client without messages.stream preserves hasattr(..., "stream") == False
+    minimal = wrap_anthropic(SimpleNamespace(messages=SimpleNamespace(create=lambda **kw: None)))
+    assert not hasattr(minimal.messages, "stream")
+
+
+@pytest.mark.asyncio
+async def test_wrap_anthropic_async_stream_manager():
+    start_ev = SimpleNamespace(
+        type="message_start",
+        message=SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=100,
+                cache_read_input_tokens=500,
+                cache_creation_input_tokens=6000,
+            )
+        ),
+    )
+    final_msg = SimpleNamespace(
+        id="msg_async_final",
+        usage=SimpleNamespace(
+            input_tokens=100,
+            cache_read_input_tokens=500,
+            cache_creation_input_tokens=6000,
+        ),
+    )
+
+    class FakeAsyncMessageStream:
+        def __aiter__(self):
+            async def _gen():
+                yield start_ev
+
+            return _gen()
+
+        async def get_final_message(self):
+            return final_msg
+
+    class FakeAsyncStreamManager:
+        async def __aenter__(self):
+            return FakeAsyncMessageStream()
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    fake = SimpleNamespace(messages=SimpleNamespace(stream=lambda **kw: FakeAsyncStreamManager()))
+    health_events: list[ProviderCacheHealth] = []
+    warnings: list[CacheThrashWarning] = []
+    wrapped = wrap_anthropic(
+        fake,
+        on_cache_health=health_events.append,
+        warn_on_cache_thrash=warnings.append,
+    )
+
+    async with wrapped.messages.stream(
+        model="claude-sonnet-4-6",
+        max_tokens=128,
+        messages=[{"role": "user", "content": "hi"}],
+    ) as stream:
+        got = [ev async for ev in stream]
+        assert got == [start_ev]
+        assert await stream.get_final_message() is final_msg
+    assert len(health_events) == 1
+    assert health_events[0].status == "thrash"
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_wrap_gemini_sync_and_async_aio():
+    assert tokentrimmer.wrap_gemini is wrap_gemini
+
+    sync_resp = SimpleNamespace(
+        text="Done",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=5000,
+            cached_content_token_count=4000,
+            candidates_token_count=50,
+        ),
+    )
+    chunk_1 = SimpleNamespace(
+        text="Hello ",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=10000,
+            cached_content_token_count=8000,
+            candidates_token_count=10,
+        ),
+    )
+    chunk_2 = SimpleNamespace(
+        text="Gemini",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=10000,
+            cached_content_token_count=8000,
+            candidates_token_count=25,
+        ),
+    )
+
+    class FakeGeminiModels:
+        def count_tokens(self):
+            return {"total_tokens": 123}
+
+        def generate_content(self, *, model, contents):
+            if contents == "no-meta":
+                return SimpleNamespace(text="plain")
+            return sync_resp
+
+        def generate_content_stream(self, *, model, contents):
+            return iter([chunk_1, chunk_2])
+
+    class FakeGeminiAsyncModels:
+        async def generate_content(self, *, model, contents):
+            return SimpleNamespace(
+                text="Async done",
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=4000,
+                    cached_content_token_count=2000,
+                    candidates_token_count=20,
+                ),
+            )
+
+        async def generate_content_stream(self, *, model, contents):
+            async def _gen():
+                yield chunk_1
+                yield chunk_2
+
+            return _gen()
+
+    fake_gemini = SimpleNamespace(
+        api_key="AIza-fake",
+        models=FakeGeminiModels(),
+        aio=SimpleNamespace(models=FakeGeminiAsyncModels()),
+    )
+
+    health_events: list[ProviderCacheHealth] = []
+    warnings: list[CacheThrashWarning] = []
+    wrapped = wrap_gemini(
+        fake_gemini,
+        on_cache_health=health_events.append,
+        warn_on_cache_thrash=warnings.append,
+    )
+
+    # 1. Sync generate_content
+    res = wrapped.models.generate_content(model="gemini-2.5-flash", contents="hello")
+    assert res is sync_resp
+    assert len(health_events) == 1
+    assert health_events[0] == ProviderCacheHealth(
+        read_tokens=4000,
+        write_tokens=0,
+        status="hit",
+        saved_usd=None,
+        hit_ratio=pytest.approx(0.8),
+        is_thrashing=False,
+    )
+
+    # 2. Missing usage_metadata safely no-ops
+    plain = wrapped.models.generate_content(model="gemini-2.5-flash", contents="no-meta")
+    assert plain.text == "plain"
+    assert len(health_events) == 1
+
+    # 3. Sync generate_content_stream emits health ONCE on completion and yields unmodified chunks
+    stream = wrapped.models.generate_content_stream(model="gemini-2.5-flash", contents="stream")
+    assert len(health_events) == 1
+    chunks = list(stream)
+    assert chunks == [chunk_1, chunk_2]
+    assert chunks[0] is chunk_1
+    assert chunks[1] is chunk_2
+    assert len(health_events) == 2
+    assert health_events[1].read_tokens == 8000
+    assert health_events[1].hit_ratio == pytest.approx(0.8)
+
+    # 4. Async aio.models.generate_content & generate_content_stream
+    async_res = await wrapped.aio.models.generate_content(model="gemini-2.5-flash", contents="hi")
+    assert async_res.text == "Async done"
+    assert len(health_events) == 3
+    assert health_events[2].hit_ratio == pytest.approx(0.5)
+
+    async_stream = await wrapped.aio.models.generate_content_stream(
+        model="gemini-2.5-flash", contents="stream"
+    )
+    async_chunks = [c async for c in async_stream]
+    assert async_chunks == [chunk_1, chunk_2]
+    assert async_chunks[0] is chunk_1
+    assert len(health_events) == 4
+    assert health_events[3].read_tokens == 8000
+
+    # 5. Unrelated attributes/methods preserved transparently
+    assert wrapped.api_key == "AIza-fake"
+    assert wrapped.models.count_tokens() == {"total_tokens": 123}
+    assert warnings == []

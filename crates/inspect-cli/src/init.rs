@@ -19,11 +19,11 @@ pub const PINNED_CHECKOUT_ACTION: &str =
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
 
 /// Documented immutable TokenTrimmer repository commit SHA.
-pub const PINNED_COMMIT_SHA: &str = "dcc9b8b42cf610f0c7cf64a33de6f127ff3d4846";
+pub const PINNED_COMMIT_SHA: &str = "f53ea7efdad5a1fe923a445f6b04caefc1dd3dee";
 
 /// Documented immutable `TokenTrimmer/tokentrimmer/inspect-action` commit SHA.
 pub const PINNED_INSPECT_ACTION: &str =
-    "TokenTrimmer/tokentrimmer/inspect-action@dcc9b8b42cf610f0c7cf64a33de6f127ff3d4846";
+    "TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee";
 
 const SKIP_DIRS: &[&str] = &["node_modules", "target", ".git", "dist", "build", ".venv"];
 
@@ -659,7 +659,7 @@ mod tests {
         assert!(!wf.contains("security-events: write"));
         assert!(wf.contains("fail-on-cost-increase: true"));
         assert!(wf.contains("release-tag: inspect-v0.7.0"));
-        assert!(wf.contains("dcc9b8b42cf610f0c7cf64a33de6f127ff3d4846"));
+        assert!(wf.contains("f53ea7efdad5a1fe923a445f6b04caefc1dd3dee"));
         assert!(wf.contains("SHA256SUMS.txt"));
         assert!(wf.contains(PINNED_CHECKOUT_ACTION));
         assert!(wf.contains(PINNED_INSPECT_ACTION));
