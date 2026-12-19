@@ -19,11 +19,12 @@ const NONCE_LEN: usize = 24;
 const AAD_MAGIC: &[u8] = b"tt-body-capture:v1";
 const KDF_DOMAIN: &[u8] = b"|tt-body-capture:key:v1|";
 
-/// Default per-body size cap (bytes) before truncation. Stored payloads larger
-/// than this are cut to this many bytes and an explicit truncation marker is
-/// appended; the ORIGINAL length is still recorded honestly in the
-/// `request_bytes` / `response_bytes` columns.
-pub const DEFAULT_MAX_BYTES: usize = 256 * 1024;
+/// Default per-body size cap (bytes) before truncation (64 KiB). Stored
+/// payloads larger than this are cut to this many bytes and an explicit
+/// truncation marker is appended; the ORIGINAL length is still recorded
+/// honestly in the `request_bytes` / `response_bytes` columns. Overridable
+/// via `TT_BODY_CAPTURE_MAX_BYTES`.
+pub const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 
 /// Leading bytes of the marker appended to a truncated stored payload. The full
 /// marker is `\n[tt-body-capture:truncated original_bytes=<N>]` where `<N>` is
@@ -733,6 +734,12 @@ mod tests {
                 .unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn default_max_bytes_is_64_kib() {
+        assert_eq!(DEFAULT_MAX_BYTES, 64 * 1024);
+        assert_eq!(BodyCaptureCodec::new([1u8; 32]).max_bytes(), 64 * 1024);
     }
 
     #[test]

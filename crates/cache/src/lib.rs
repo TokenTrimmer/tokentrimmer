@@ -49,8 +49,8 @@ pub mod response_codec;
 
 // Re-export key L2 types at the crate root for convenience.
 pub use embed::{
-    EmbedError, EmbeddingProvider, MemoizingEmbedder, MockEmbedder, OpenAIEmbedder,
-    DEFAULT_EMBED_CACHE_CAPACITY,
+    truncate_for_embedding, EmbedError, EmbeddingProvider, MemoizingEmbedder, MockEmbedder,
+    OpenAIEmbedder, DEFAULT_EMBED_CACHE_CAPACITY, MAX_EMBED_INPUT_CHARS,
 };
 pub use key::{
     cache_key, cache_key_with, cache_key_with_policy, AliasMapCanonicalizer, IdentityCanonicalizer,
