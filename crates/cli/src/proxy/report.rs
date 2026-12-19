@@ -4,13 +4,15 @@
 //! under `~/.tokentrimmer/sessions` (or `--session-log DIR`), aggregates spend,
 //! model/route breakdowns, prompt-cache hit ratios, thrash counts, and
 //! catalog-priced **provider-native prompt-cache savings** (explicitly distinct
-//! from TokenTrimmer gateway fee savings), and renders `table`, `markdown`, or
-//! `json`.
+//! from TokenTrimmer gateway fee savings), and renders `table`, `markdown`,
+//! `json`, or self-contained zero-JS `html`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use clap::ValueEnum;
@@ -46,6 +48,23 @@ pub enum ReportFormat {
     Table,
     Markdown,
     Json,
+    Html,
+}
+
+impl FromStr for ReportFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "table" => Ok(Self::Table),
+            "markdown" | "md" => Ok(Self::Markdown),
+            "json" => Ok(Self::Json),
+            "html" => Ok(Self::Html),
+            other => Err(format!(
+                "unknown report format '{other}' (expected: table, markdown, json, html)"
+            )),
+        }
+    }
 }
 
 /// Per-day spend & prompt-cache summary.
@@ -712,21 +731,740 @@ pub fn render_json(report: &ProxyReport) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(report)?)
 }
 
+/// Escape text for safe inclusion in HTML / SVG text nodes and quoted attributes.
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn remediation_hint_for_cause(cause: &str, top_section: Option<&str>) -> String {
+    let lower = cause.to_ascii_lowercase();
+    if lower.contains("volatile") || lower.contains("timestamp") || lower.contains("uuid") {
+        "Move volatile timestamps, UUIDs, or request IDs out of the static prefix. Run `tt-inspect . --fix` or capture live diffs with `tt proxy --show-prefix-diff`.".to_string()
+    } else if lower.contains("tool") {
+        "Canonicalize tool definitions deterministically (e.g. `canonicalizeTools()` / `prepareAnthropicCache()` / `prepareOpenAICache()` / `prepareGeminiCache()`) or run `tt-inspect . --fix`.".to_string()
+    } else if lower.contains("ttl") {
+        "Order Anthropic cache breakpoints monotonically (`1h` before `5m`) and cap explicit breakpoints at 4 via `tt-inspect . --fix`.".to_string()
+    } else if lower.contains("breakpoint") || lower.contains("cache_control") {
+        "Place stable `cache_control` breakpoints on `tools[last]` and `system[last]` using `tt-inspect . --fix`.".to_string()
+    } else if let Some(sec) = top_section {
+        format!(
+            "Inspect `{sec}` prefix drift with `tt proxy --show-prefix-diff` and run `tt-inspect . --fix` to stabilize static prompt prefixes."
+        )
+    } else {
+        "Run `tt proxy --show-prefix-diff` to inspect live prefix divergence and `tt-inspect . --fix` to remediate static prompt-cache issues.".to_string()
+    }
+}
+
+fn render_daily_svg(by_day: &[DaySummary]) -> String {
+    if by_day.is_empty() {
+        return String::new();
+    }
+
+    let count = by_day.len();
+    let left_pad: f64 = 62.0;
+    let right_pad: f64 = 62.0;
+    let top_pad: f64 = 40.0;
+    let bottom_pad: f64 = 46.0;
+    let plot_h: f64 = 160.0;
+    let slot_w: f64 = (720.0 / (count as f64)).clamp(38.0, 96.0);
+    let plot_w: f64 = (slot_w * (count as f64)).max(360.0);
+    let svg_w: f64 = left_pad + plot_w + right_pad;
+    let svg_h: f64 = top_pad + plot_h + bottom_pad;
+    let baseline_y: f64 = top_pad + plot_h;
+
+    let max_spend: f64 = by_day
+        .iter()
+        .map(|d| finite_nonneg(d.cost_usd).unwrap_or(0.0))
+        .fold(0.0_f64, f64::max);
+    let max_cache_read: u64 = by_day
+        .iter()
+        .map(|d| d.cache_read_tokens)
+        .max()
+        .unwrap_or(0);
+
+    let mut svg = String::new();
+    let _ = writeln!(
+        svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w:.1} {svg_h:.1}" class="daily-chart" role="img" aria-label="Daily spend and provider cache read tokens">"##
+    );
+    svg.push_str("  <title>Daily Spend (USD) and Provider Cache Read Tokens (UTC)</title>\n");
+
+    // Legend
+    let _ = writeln!(
+        svg,
+        r##"  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#8b949e">"##
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{left_pad:.1}" y="12" width="10" height="10" rx="2" fill="#58a6ff"/>"##
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="21">Daily Spend (USD)</text>"##,
+        left_pad + 16.0
+    );
+    let legend2_x = left_pad + 160.0;
+    let _ = writeln!(
+        svg,
+        r##"    <rect x="{legend2_x:.1}" y="12" width="10" height="10" rx="2" fill="#3fb950"/>"##
+    );
+    let _ = writeln!(
+        svg,
+        r##"    <text x="{:.1}" y="21">Cache Read Tokens</text>"##,
+        legend2_x + 16.0
+    );
+    svg.push_str("  </g>\n");
+
+    // Horizontal gridlines + left (spend) and right (cache read) axis ticks
+    let right_axis_x = left_pad + plot_w;
+    for (idx, frac) in [0.0_f64, 0.5_f64, 1.0_f64].iter().enumerate() {
+        let y = baseline_y - plot_h * frac;
+        let dash = if idx == 0 {
+            ""
+        } else {
+            r#" stroke-dasharray="3 3""#
+        };
+        let _ = writeln!(
+            svg,
+            r##"  <line x1="{left_pad:.1}" y1="{y:.1}" x2="{right_axis_x:.1}" y2="{y:.1}" stroke="#242c38" stroke-width="1"{dash}/>"##
+        );
+        let spend_tick = max_spend * frac;
+        let spend_lbl = if max_spend == 0.0 && *frac > 0.0 {
+            String::new()
+        } else if spend_tick >= 10.0 {
+            format!("${spend_tick:.1}")
+        } else {
+            format!("${spend_tick:.2}")
+        };
+        if !spend_lbl.is_empty() {
+            let _ = writeln!(
+                svg,
+                r##"  <text x="{:.1}" y="{:.1}" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#58a6ff">{spend_lbl}</text>"##,
+                left_pad - 8.0,
+                y + 3.5
+            );
+        }
+        let read_tick = ((max_cache_read as f64) * frac).round() as u64;
+        let read_lbl = if max_cache_read == 0 && *frac > 0.0 {
+            String::new()
+        } else {
+            format_compact_tokens(read_tick)
+        };
+        if !read_lbl.is_empty() {
+            let _ = writeln!(
+                svg,
+                r##"  <text x="{:.1}" y="{:.1}" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#3fb950">{read_lbl}</text>"##,
+                right_axis_x + 8.0,
+                y + 3.5
+            );
+        }
+    }
+
+    // Bars per day
+    let step_slot = plot_w / (count as f64);
+    let pair_w = (step_slot * 0.64).clamp(16.0, 52.0);
+    let bar_gap = 3.0_f64;
+    let bar_w = ((pair_w - bar_gap) / 2.0).max(6.0);
+    let label_stride = if count > 14 { count.div_ceil(10) } else { 1 };
+    let show_bar_values = count <= 10;
+
+    for (i, d) in by_day.iter().enumerate() {
+        let center_x = left_pad + step_slot * (i as f64 + 0.5);
+        let spend_x = center_x - pair_w / 2.0;
+        let read_x = spend_x + bar_w + bar_gap;
+
+        let spend_val = finite_nonneg(d.cost_usd).unwrap_or(0.0);
+        let spend_h = if max_spend > 0.0 && spend_val > 0.0 {
+            ((spend_val / max_spend) * (plot_h - 8.0)).clamp(2.0, plot_h - 8.0)
+        } else {
+            0.0
+        };
+        let spend_y = baseline_y - spend_h;
+
+        let read_h = if max_cache_read > 0 && d.cache_read_tokens > 0 {
+            ((d.cache_read_tokens as f64 / max_cache_read as f64) * (plot_h - 8.0))
+                .clamp(2.0, plot_h - 8.0)
+        } else {
+            0.0
+        };
+        let read_y = baseline_y - read_h;
+
+        let esc_date = escape_html(&d.date);
+        let read_compact = format_compact_tokens(d.cache_read_tokens);
+        let write_compact = format_compact_tokens(d.cache_creation_tokens);
+
+        if spend_h > 0.0 {
+            let _ = writeln!(
+                svg,
+                r##"  <rect x="{spend_x:.1}" y="{spend_y:.1}" width="{bar_w:.1}" height="{spend_h:.1}" rx="3" fill="#58a6ff"><title>{esc_date}: Spend ${spend_val:.4} ({} reqs)</title></rect>"##,
+                d.requests
+            );
+            if show_bar_values {
+                let _ = writeln!(
+                    svg,
+                    r##"  <text x="{:.1}" y="{:.1}" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" fill="#58a6ff">${spend_val:.2}</text>"##,
+                    spend_x + bar_w / 2.0,
+                    (spend_y - 4.0).max(top_pad + 4.0)
+                );
+            }
+        }
+
+        if read_h > 0.0 {
+            let _ = writeln!(
+                svg,
+                r##"  <rect x="{read_x:.1}" y="{read_y:.1}" width="{bar_w:.1}" height="{read_h:.1}" rx="3" fill="#3fb950"><title>{esc_date}: Cache read {read_compact} / created {write_compact}</title></rect>"##
+            );
+            if show_bar_values {
+                let _ = writeln!(
+                    svg,
+                    r##"  <text x="{:.1}" y="{:.1}" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" fill="#3fb950">{read_compact}</text>"##,
+                    read_x + bar_w / 2.0,
+                    (read_y - 4.0).max(top_pad + 4.0)
+                );
+            }
+        }
+
+        if i % label_stride == 0 || i + 1 == count {
+            let short_date = if d.date.len() >= 10 && d.date.as_bytes()[4] == b'-' {
+                &d.date[5..10]
+            } else {
+                d.date.as_str()
+            };
+            let esc_short = escape_html(short_date);
+            let _ = writeln!(
+                svg,
+                r##"  <text x="{center_x:.1}" y="{:.1}" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#8b949e"><title>{esc_date}</title>{esc_short}</text>"##,
+                baseline_y + 18.0
+            );
+        }
+    }
+
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// Render a self-contained, zero-JavaScript, dark Instrument-styled HTML5
+/// spend & prompt-cache report suitable for sharing in tickets, Slack, or CI
+/// build artifacts.
+///
+/// Zero external assets, zero `<script>` tags, and full HTML escaping on every
+/// model, route, cause, divergent section, and directory path.
+#[must_use]
+pub fn render_html(report: &ProxyReport) -> String {
+    let day_label = if report.days == 1 { "day" } else { "days" };
+    let esc_start = escape_html(&report.window_start);
+    let esc_end = escape_html(&report.window_end);
+    let esc_dir = escape_html(&report.session_log_dir);
+    let esc_savings_note = escape_html(&report.provider_cache_savings_note);
+    let hit_ratio_text = format_hit_ratio(report.cache_hit_ratio);
+    let read_compact = format_compact_tokens(report.cache_read_tokens);
+    let write_compact = format_compact_tokens(report.cache_creation_tokens);
+
+    let (status_class, status_text) = if report.total_requests == 0 {
+        ("status-idle", "NO DATA".to_string())
+    } else if report.thrash_requests > 0 {
+        (
+            "status-fail",
+            format!(
+                "{} THRASH EVENT{}",
+                report.thrash_requests,
+                if report.thrash_requests == 1 { "" } else { "S" }
+            ),
+        )
+    } else if report.cache_hit_ratio.is_some_and(|r| r >= 0.5) {
+        ("status-pass", "HEALTHY CACHE".to_string())
+    } else if report.cache_hit_ratio.is_some() {
+        ("status-warn", "LOW CACHE HIT".to_string())
+    } else {
+        ("status-idle", "NO CACHE DATA".to_string())
+    };
+
+    let thrash_kpi_class = if report.thrash_requests > 0 {
+        "kpi kpi-crit"
+    } else {
+        "kpi kpi-ok"
+    };
+    let ratio_kpi_class = match report.cache_hit_ratio {
+        Some(r) if r >= 0.7 => "kpi kpi-ok",
+        Some(r) if r >= 0.35 => "kpi kpi-med",
+        Some(_) => "kpi kpi-high",
+        None => "kpi",
+    };
+
+    let mut body_sections = String::new();
+
+    if report.total_requests == 0 {
+        body_sections.push_str(
+            r#"    <section>
+      <div class="empty-banner">
+        <strong>No local <code>tt proxy</code> requests recorded in this window.</strong>
+        <p>Start <code>tt proxy</code> and point your coding agent at <code>http://127.0.0.1:31415</code> to capture local spend, prompt-cache hit ratios, and thrash diagnostics.</p>
+      </div>
+    </section>
+"#,
+        );
+    } else {
+        // Daily chart + breakdown
+        if !report.by_day.is_empty() {
+            let chart_svg = render_daily_svg(&report.by_day);
+            let mut day_rows = String::new();
+            for d in &report.by_day {
+                let esc_date = escape_html(&d.date);
+                let _ = writeln!(
+                    day_rows,
+                    r#"              <tr><td><code>{esc_date}</code></td><td class="num">{}</td><td class="num">${:.4}</td><td class="num">{}</td><td class="num">{}</td></tr>"#,
+                    d.requests,
+                    d.cost_usd,
+                    format_compact_tokens(d.cache_read_tokens),
+                    format_compact_tokens(d.cache_creation_tokens),
+                );
+            }
+            let _ = write!(
+                body_sections,
+                r#"    <section>
+      <h2>Daily Spend &amp; Prompt-Cache Reads (UTC)</h2>
+      <div class="chart-card">
+{chart_svg}      </div>
+      <div class="table-wrap table-spaced">
+        <table>
+          <thead><tr><th>Date (UTC)</th><th class="num">Requests</th><th class="num">Spend</th><th class="num">Cache Read</th><th class="num">Cache Write</th></tr></thead>
+          <tbody>
+{day_rows}          </tbody>
+        </table>
+      </div>
+    </section>
+"#
+            );
+        }
+
+        // By-Model table
+        if !report.by_model.is_empty() {
+            let mut model_rows = String::new();
+            for m in &report.by_model {
+                let esc_model = escape_html(&m.model);
+                let _ = writeln!(
+                    model_rows,
+                    r#"              <tr><td><code>{esc_model}</code></td><td class="num">{}</td><td class="num">${:.4}</td><td class="num">{}</td><td class="num">{}</td><td class="num ok-text">${:.4}</td></tr>"#,
+                    m.requests,
+                    m.cost_usd,
+                    format_compact_tokens(m.cache_read_tokens),
+                    format_compact_tokens(m.cache_creation_tokens),
+                    m.estimated_provider_cache_saved_usd,
+                );
+            }
+            let _ = write!(
+                body_sections,
+                r#"    <section>
+      <h2>By Model (Sorted by Spend)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Model</th><th class="num">Requests</th><th class="num">Spend</th><th class="num">Cache Read</th><th class="num">Cache Write</th><th class="num">Est. Provider Cache Saved*</th></tr></thead>
+          <tbody>
+{model_rows}          </tbody>
+        </table>
+      </div>
+    </section>
+"#
+            );
+        }
+
+        // By-Route table
+        if !report.by_route.is_empty() {
+            let mut route_rows = String::new();
+            for r in &report.by_route {
+                let esc_route = escape_html(&r.route);
+                let _ = writeln!(
+                    route_rows,
+                    r#"              <tr><td><code>{esc_route}</code></td><td class="num">{}</td><td class="num">${:.4}</td><td class="num">{}</td><td class="num">{}</td></tr>"#,
+                    r.requests,
+                    r.cost_usd,
+                    format_compact_tokens(r.cache_read_tokens),
+                    format_compact_tokens(r.cache_creation_tokens),
+                );
+            }
+            let _ = write!(
+                body_sections,
+                r#"    <section>
+      <h2>By Route</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Route</th><th class="num">Requests</th><th class="num">Spend</th><th class="num">Cache Read</th><th class="num">Cache Write</th></tr></thead>
+          <tbody>
+{route_rows}          </tbody>
+        </table>
+      </div>
+    </section>
+"#
+            );
+        }
+
+        // Cache Miss & Thrash Causes section
+        let mut causes_html = String::new();
+        if !report.cache_miss_causes.is_empty() {
+            causes_html.push_str(
+                r#"      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Cause</th><th class="num">Count</th><th>Top Divergent Section</th><th>Remediation Hint</th></tr></thead>
+          <tbody>
+"#,
+            );
+            for c in &report.cache_miss_causes {
+                let esc_cause = escape_html(&c.cause);
+                let esc_section =
+                    escape_html(c.top_divergent_section.as_deref().unwrap_or("(unknown)"));
+                let hint = escape_html(&remediation_hint_for_cause(
+                    &c.cause,
+                    c.top_divergent_section.as_deref(),
+                ));
+                let _ = writeln!(
+                    causes_html,
+                    r#"            <tr><td><span class="cause-pill">{esc_cause}</span></td><td class="num">{}</td><td><code>{esc_section}</code></td><td class="hint-cell">{hint}</td></tr>"#,
+                    c.count
+                );
+            }
+            causes_html.push_str("          </tbody>\n        </table>\n      </div>\n");
+        } else if report.thrash_requests > 0 {
+            let _ = writeln!(
+                causes_html,
+                r#"      <div class="warn-banner"><strong>{} cache thrash request(s) detected</strong> (&gt;=1024 cache-creation tokens with 0 cache-read tokens), but no prefix-divergence cause labels were logged. Re-run with <code>tt proxy --show-prefix-diff</code> to inspect the exact diverging line.</div>"#,
+                report.thrash_requests
+            );
+        } else {
+            causes_html.push_str(
+                r#"      <div class="clean-banner"><strong>No cache thrash or miss causes recorded</strong> in this reporting window.</div>"#,
+            );
+        }
+
+        let _ = write!(
+            body_sections,
+            r#"    <section>
+      <h2>Cache Miss &amp; Thrash Causes</h2>
+{causes_html}      <div class="cmd-grid">
+        <div class="cmd-card">
+          <div class="cmd-title">Static Prompt-Cache Autofix</div>
+          <code>tt-inspect . --fix</code>
+          <div class="cmd-desc">Detect and autofix volatile system-prompt values, non-deterministic tool ordering, and missing cache breakpoints.</div>
+        </div>
+        <div class="cmd-card">
+          <div class="cmd-title">Live Prefix-Diff Diagnostics</div>
+          <code>tt proxy --show-prefix-diff</code>
+          <div class="cmd-desc">Display compact, redacted prefix diffs beneath the local HUD whenever prompt-cache thrashing or unexpected misses occur.</div>
+        </div>
+      </div>
+    </section>
+"#
+        );
+    }
+
+    let mut notes_html = String::new();
+    if report.malformed_lines_skipped > 0 {
+        let _ = writeln!(
+            notes_html,
+            r#"      <div class="footer-note">Note: skipped {} malformed JSONL line(s).</div>"#,
+            report.malformed_lines_skipped
+        );
+    }
+    if report.truncated_files > 0 {
+        let _ = writeln!(
+            notes_html,
+            r#"      <div class="footer-note">Note: {} session log file(s) exceeded the 10 MiB per-file scan cap and were truncated.</div>"#,
+            report.truncated_files
+        );
+    }
+
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TokenTrimmer Proxy Spend &amp; Prompt-Cache Report ({esc_start} .. {esc_end})</title>
+  <style>
+    :root {{
+      --bg: #0b0d10;
+      --surface: #12161c;
+      --surface-2: #181d25;
+      --border: #242c38;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --crit: #f85149;
+      --high: #f0883e;
+      --med: #d29922;
+      --low: #58a6ff;
+      --ok: #3fb950;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 32px 20px 64px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }}
+    .wrap {{ max-width: 1120px; margin: 0 auto; }}
+    header {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }}
+    .brand h1 {{ margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }}
+    .brand p {{ margin: 4px 0 0; color: var(--muted); font-size: 12px; font-family: var(--mono); word-break: break-all; }}
+    .status-pill {{
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }}
+    .status-pass {{ color: var(--ok); background: rgba(63, 185, 80, 0.12); border-color: rgba(63, 185, 80, 0.35); }}
+    .status-warn {{ color: var(--med); background: rgba(210, 153, 34, 0.12); border-color: rgba(210, 153, 34, 0.35); }}
+    .status-fail {{ color: var(--crit); background: rgba(248, 81, 73, 0.12); border-color: rgba(248, 81, 73, 0.35); }}
+    .status-idle {{ color: var(--muted); background: var(--surface-2); border-color: var(--border); }}
+    .kpi-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }}
+    .kpi {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }}
+    .kpi-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-family: var(--mono); }}
+    .kpi-val {{ font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 6px; }}
+    .kpi-sub {{ font-size: 11px; color: var(--muted); margin-top: 4px; font-family: var(--mono); }}
+    .kpi-low .kpi-val {{ color: var(--low); }}
+    .kpi-ok .kpi-val {{ color: var(--ok); }}
+    .kpi-med .kpi-val {{ color: var(--med); }}
+    .kpi-high .kpi-val {{ color: var(--high); }}
+    .kpi-crit .kpi-val {{ color: var(--crit); }}
+    .accounting-note {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--low);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 24px;
+    }}
+    .accounting-note strong {{ color: var(--fg); }}
+    section {{ margin-top: 28px; }}
+    h2 {{
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin: 0 0 12px;
+    }}
+    .chart-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      overflow-x: auto;
+    }}
+    .daily-chart {{ display: block; width: 100%; height: auto; max-height: 280px; }}
+    .table-wrap {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow-x: auto;
+    }}
+    .table-spaced {{ margin-top: 12px; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+    th, td {{ text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }}
+    th {{
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      background: var(--surface-2);
+    }}
+    tbody tr:last-child td {{ border-bottom: none; }}
+    code {{ font-family: var(--mono); font-size: 12px; }}
+    .num {{ text-align: right; font-family: var(--mono); font-weight: 600; white-space: nowrap; }}
+    .ok-text {{ color: var(--ok); }}
+    .cause-pill {{
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 4px;
+      color: var(--high);
+      background: rgba(240, 136, 62, 0.14);
+    }}
+    .hint-cell {{ font-size: 12px; color: var(--muted); }}
+    .cmd-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }}
+    .cmd-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }}
+    .cmd-title {{
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }}
+    .cmd-card code {{
+      display: inline-block;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      color: var(--ok);
+      font-size: 12px;
+      user-select: all;
+    }}
+    .cmd-desc {{ font-size: 12px; color: var(--muted); margin-top: 8px; }}
+    .clean-banner {{
+      background: rgba(63, 185, 80, 0.08);
+      border: 1px solid rgba(63, 185, 80, 0.35);
+      color: var(--fg);
+      border-radius: 10px;
+      padding: 16px 18px;
+      font-size: 13px;
+    }}
+    .warn-banner {{
+      background: rgba(240, 136, 62, 0.10);
+      border: 1px solid rgba(240, 136, 62, 0.35);
+      color: var(--fg);
+      border-radius: 10px;
+      padding: 16px 18px;
+      font-size: 13px;
+    }}
+    .empty-banner {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      font-size: 14px;
+    }}
+    .empty-banner p {{ margin: 8px 0 0; color: var(--muted); font-size: 13px; }}
+    footer {{
+      margin-top: 36px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      font-family: var(--mono);
+    }}
+    .footer-note {{ margin-top: 6px; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>TokenTrimmer Proxy &mdash; Spend &amp; Prompt-Cache Report</h1>
+        <p>Last {} {day_label} ({esc_start} .. {esc_end}) &middot; {} log file(s) &middot; {esc_dir}</p>
+      </div>
+      <div class="status-pill {status_class}">{status_text}</div>
+    </header>
+
+    <div class="kpi-grid">
+      <div class="kpi kpi-low">
+        <div class="kpi-label">Total Spend</div>
+        <div class="kpi-val">${:.4}</div>
+        <div class="kpi-sub">Local proxy observed spend</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Requests</div>
+        <div class="kpi-val">{}</div>
+        <div class="kpi-sub">{} log file(s) scanned</div>
+      </div>
+      <div class="{ratio_kpi_class}">
+        <div class="kpi-label">Cache Hit Ratio</div>
+        <div class="kpi-val">{hit_ratio_text}</div>
+        <div class="kpi-sub">{read_compact} read / {write_compact} created</div>
+      </div>
+      <div class="{thrash_kpi_class}">
+        <div class="kpi-label">Thrash Events</div>
+        <div class="kpi-val">{}</div>
+        <div class="kpi-sub">&gt;=1024 created, 0 read</div>
+      </div>
+      <div class="kpi kpi-ok">
+        <div class="kpi-label">Est. Provider Cache Saved*</div>
+        <div class="kpi-val">${:.4}</div>
+        <div class="kpi-sub">Catalog estimate (provider-native)</div>
+      </div>
+    </div>
+
+    <div class="accounting-note">
+      <strong>Accounting separation:</strong> Catalog-estimated <em>provider-native prompt-cache savings</em> are priced from the embedded catalog and kept explicitly separate from TokenTrimmer gateway fee savings and authoritative upstream provider invoices.
+    </div>
+
+{body_sections}    <footer>
+      <div>* {esc_savings_note}</div>
+{notes_html}      <div class="footer-note">Generated offline by TokenTrimmer CLI (tt proxy report --format html) &middot; zero external dependencies &middot; zero JavaScript</div>
+    </footer>
+  </div>
+</body>
+</html>
+"##,
+        report.days,
+        report.log_files_found,
+        report.total_cost_usd,
+        report.total_requests,
+        report.log_files_found,
+        report.thrash_requests,
+        report.estimated_provider_cache_saved_usd,
+    )
+}
+
 /// Render `report` in the requested [`ReportFormat`].
 pub fn render(report: &ProxyReport, format: ReportFormat) -> anyhow::Result<String> {
     match format {
         ReportFormat::Table => Ok(render_table(report)),
         ReportFormat::Markdown => Ok(render_markdown(report)),
         ReportFormat::Json => render_json(report),
+        ReportFormat::Html => Ok(render_html(report)),
     }
 }
 
-/// CLI entrypoint for `tt proxy report`.
-pub fn run(
+/// CLI entrypoint for `tt proxy report`, writing either to stdout (`output: None`
+/// or `"-"`), or to a file path.
+pub fn run_to_output(
     days: u32,
     today: bool,
     format: ReportFormat,
     session_log: Option<PathBuf>,
+    output: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let dir = session_log.unwrap_or_else(default_session_log_dir);
     let effective_days = resolve_report_days(days, today);
@@ -737,11 +1475,33 @@ pub fn run(
         MAX_LOG_FILE_BYTES,
     );
     let rendered = render(&report, format)?;
-    print!("{rendered}");
-    if !rendered.ends_with('\n') {
-        println!();
+    match output {
+        Some(path) if path != Path::new("-") => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&path, rendered)?;
+        }
+        _ => {
+            print!("{rendered}");
+            if !rendered.ends_with('\n') {
+                println!();
+            }
+        }
     }
     Ok(())
+}
+
+/// CLI entrypoint for `tt proxy report`.
+pub fn run(
+    days: u32,
+    today: bool,
+    format: ReportFormat,
+    session_log: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    run_to_output(days, today, format, session_log, None)
 }
 
 #[cfg(test)]
@@ -996,5 +1756,180 @@ mod tests {
         assert_eq!(causes[1]["cause"], "tools_reordered");
         assert_eq!(causes[1]["count"], 1);
         assert_eq!(causes[1]["top_divergent_section"], "tools");
+    }
+
+    #[test]
+    fn report_format_from_str_parses_html_and_existing_formats() {
+        assert_eq!(
+            "table".parse::<ReportFormat>().unwrap(),
+            ReportFormat::Table
+        );
+        assert_eq!(
+            "markdown".parse::<ReportFormat>().unwrap(),
+            ReportFormat::Markdown
+        );
+        assert_eq!(
+            "md".parse::<ReportFormat>().unwrap(),
+            ReportFormat::Markdown
+        );
+        assert_eq!("json".parse::<ReportFormat>().unwrap(), ReportFormat::Json);
+        assert_eq!("html".parse::<ReportFormat>().unwrap(), ReportFormat::Html);
+        assert_eq!(
+            "  HTML ".parse::<ReportFormat>().unwrap(),
+            ReportFormat::Html
+        );
+        assert!("xml".parse::<ReportFormat>().is_err());
+    }
+
+    #[test]
+    fn html_report_renders_kpis_inline_svg_tables_causes_and_zero_js() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+        write_day_jsonl(
+            dir.path(),
+            "2026-12-17",
+            &[
+                r#"{"timestamp":"2026-12-17T10:00:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.10,"provider_cache_read_tokens":12000,"provider_cache_write_tokens":0}"#,
+                r#"{"timestamp":"2026-12-17T10:05:00Z","mode":"bypass","route":"POST /v1/messages","model":"claude-sonnet-4-6","cost_usd":0.15,"provider_cache_read_tokens":0,"provider_cache_write_tokens":2048,"cache_miss_cause":"system_volatile_line","first_divergent_section":"system"}"#,
+            ],
+        );
+        write_day_jsonl(
+            dir.path(),
+            "2026-12-18",
+            &[
+                r#"{"timestamp":"2026-12-18T09:00:00Z","mode":"bypass","route":"POST /v1/responses","model":"gpt-5.4","cost_usd":0.40,"provider_cache_read_tokens":20000,"provider_cache_write_tokens":0}"#,
+                r#"{"timestamp":"2026-12-18T09:15:00Z","mode":"bypass","route":"POST /v1beta/models","model":"gemini-3.5-flash","cost_usd":0.05,"provider_cache_read_tokens":8000,"provider_cache_write_tokens":0,"cache_miss_cause":"tools_reordered","first_divergent_section":"tools"}"#,
+            ],
+        );
+
+        let report = build_report(dir.path(), today, 7, MAX_LOG_FILE_BYTES);
+        let html = render(&report, ReportFormat::Html).unwrap();
+
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.trim_end().ends_with("</html>"));
+        // Strictly zero JavaScript and zero external stylesheet/script links.
+        assert!(!html.to_ascii_lowercase().contains("<script"));
+        assert!(!html.contains("<link rel="));
+        assert!(!html.contains("NaN"));
+        assert!(!html.contains("inf"));
+
+        // KPI summary cards & explicit accounting separation.
+        assert!(html.contains("Total Spend"));
+        assert!(html.contains("$0.7000"));
+        assert!(html.contains("Cache Hit Ratio"));
+        assert!(html.contains("Thrash Events"));
+        assert!(html.contains("1 THRASH EVENT"));
+        assert!(html.contains("Est. Provider Cache Saved*"));
+        assert!(html.contains("provider-native prompt-cache savings"));
+        assert!(html.contains("gateway fee savings"));
+        assert!(html.contains("provider invoices"));
+
+        // Inline SVG daily spend & cache-read bar chart.
+        assert!(html.contains(r#"<svg xmlns="http://www.w3.org/2000/svg""#));
+        assert!(html.contains("</svg>"));
+        assert!(html.contains("Daily Spend (USD)"));
+        assert!(html.contains("Cache Read Tokens"));
+        assert!(html.contains("12-17"));
+        assert!(html.contains("12-18"));
+
+        // Model, route, and cache-miss cause tables + remediation hints.
+        assert!(html.contains("claude-sonnet-4-6"));
+        assert!(html.contains("gpt-5.4"));
+        assert!(html.contains("gemini-3.5-flash"));
+        assert!(html.contains("/v1/messages"));
+        assert!(html.contains("/v1/responses"));
+        assert!(html.contains("/v1beta/models"));
+        assert!(html.contains("system_volatile_line"));
+        assert!(html.contains("tools_reordered"));
+        assert!(html.contains("tt-inspect . --fix"));
+        assert!(html.contains("tt proxy --show-prefix-diff"));
+    }
+
+    #[test]
+    fn html_report_escapes_xss_in_model_route_cause_section_and_dir() {
+        let report = ProxyReport {
+            days: 1,
+            window_start: "2026-12-18".to_string(),
+            window_end: "2026-12-18".to_string(),
+            session_log_dir: r#"/tmp/<script>alert("dir")</script>"#.to_string(),
+            log_files_found: 1,
+            total_requests: 2,
+            total_cost_usd: 0.25,
+            by_day: vec![DaySummary {
+                date: r#"2026-12-18"'><svg>"#.to_string(),
+                requests: 2,
+                cost_usd: 0.25,
+                cache_read_tokens: 4000,
+                cache_creation_tokens: 2048,
+            }],
+            by_model: vec![ModelSummary {
+                model: r#"<script>alert('model')</script>"#.to_string(),
+                requests: 2,
+                cost_usd: 0.25,
+                cache_read_tokens: 4000,
+                cache_creation_tokens: 2048,
+                estimated_provider_cache_saved_usd: 0.01,
+            }],
+            by_route: vec![RouteSummary {
+                route: r#"/v1/<img src=x onerror="alert(1)">"#.to_string(),
+                requests: 2,
+                cost_usd: 0.25,
+                cache_read_tokens: 4000,
+                cache_creation_tokens: 2048,
+            }],
+            cache_read_tokens: 4000,
+            cache_creation_tokens: 2048,
+            cache_hit_ratio: Some(4000.0 / 6048.0),
+            thrash_requests: 1,
+            cache_miss_causes: vec![CacheMissCauseSummary {
+                cause: r#"cause<svg/onload=alert(1)>"#.to_string(),
+                count: 1,
+                top_divergent_section: Some(r#"sys&"'><script>"#.to_string()),
+            }],
+            estimated_provider_cache_saved_usd: 0.01,
+            provider_cache_savings_note: PROVIDER_CACHE_SAVINGS_NOTE.to_string(),
+            malformed_lines_skipped: 0,
+            truncated_files: 0,
+        };
+
+        let html = render_html(&report);
+        assert!(!html.to_ascii_lowercase().contains("<script"));
+        assert!(!html.contains("<img src=x"));
+        assert!(!html.contains("<svg/onload"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;model&#39;)&lt;/script&gt;"));
+        assert!(html.contains("/v1/&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
+        assert!(html.contains("cause&lt;svg/onload=alert(1)&gt;"));
+        assert!(html.contains("sys&amp;&quot;&#39;&gt;&lt;script&gt;"));
+        assert!(html.contains("/tmp/&lt;script&gt;alert(&quot;dir&quot;)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn html_report_handles_empty_session_and_writes_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+        let report = build_report(dir.path(), today, 7, MAX_LOG_FILE_BYTES);
+        let html = render_html(&report);
+
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.trim_end().ends_with("</html>"));
+        assert!(!html.to_ascii_lowercase().contains("<script"));
+        assert!(html.contains("NO DATA"));
+        assert!(html.contains("No local <code>tt proxy</code> requests recorded"));
+        assert!(!html.contains("<svg"));
+
+        let out_file = dir.path().join("nested").join("proxy-report.html");
+        run_to_output(
+            7,
+            false,
+            ReportFormat::Html,
+            Some(dir.path().to_path_buf()),
+            Some(out_file.clone()),
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(&out_file).unwrap();
+        assert!(written.starts_with("<!DOCTYPE html>"));
+        assert!(written.contains("NO DATA"));
     }
 }

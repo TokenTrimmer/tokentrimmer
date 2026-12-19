@@ -52,21 +52,26 @@ enum Command {
         #[arg(long)]
         migrate_only: bool,
     },
-    /// Scan a codebase for token-waste patterns.
+    /// Scan a codebase for token-waste patterns (or run `tt inspect lsp` for
+    /// real-time IDE diagnostics and Quick Fixes over stdio).
     Inspect {
-        /// Path to scan (rule mode) or to scope the diff to (`--cost-diff` mode).
+        /// Path to scan (rule mode), `lsp` to start the real-time IDE language
+        /// server over stdio, or path to scope the diff to (`--cost-diff` mode).
+        /// Defaults to `.` when omitted.
+        #[arg(default_value = ".")]
         path: String,
         /// Fail the process if any finding meets or exceeds this severity.
         #[arg(long, default_value = "high")]
         fail_on: String,
         /// Output destination. Omitted or "-" writes to stdout.
-        /// A path ending in ".json" writes JSON, ".sarif" writes SARIF; any
-        /// other path writes markdown. An explicit `--format` overrides this.
+        /// A path ending in ".json" writes JSON, ".sarif" writes SARIF,
+        /// ".html"/".htm" writes HTML, ".svg" writes SVG; any other path
+        /// writes markdown. An explicit `--format` overrides this.
         #[arg(long)]
         output: Option<String>,
-        /// Output format for rule findings: `md` (default), `json`, or `sarif`
-        /// (SARIF 2.1.0, for the GitHub Code Scanning / Security tab + inline PR
-        /// annotations). When set, overrides the format inferred from `--output`.
+        /// Output format for rule findings: `md` / `markdown` (default), `json`,
+        /// `sarif` (SARIF 2.1.0), `html`, `badge` (Shields.io endpoint JSON), or
+        /// `svg`. When set, overrides the format inferred from `--output`.
         /// Ignored in `--cost-diff` / `--suggest-plan` mode.
         #[arg(long)]
         format: Option<String>,
@@ -112,10 +117,43 @@ enum Command {
         /// and report applied vs remaining findings.
         #[arg(long, conflicts_with_all = ["cost_diff", "suggest_plan"])]
         fix: bool,
-        /// Preview deterministic autofixes as a unified diff without modifying
-        /// any files on disk.
+        /// Preview deterministic autofixes as a unified diff (or as SARIF 2.1.0
+        /// `result.fixes` with `--format sarif`) without modifying any files on disk.
         #[arg(long, conflicts_with_all = ["cost_diff", "suggest_plan"])]
         fix_dry_run: bool,
+        /// Opt-in token ceiling used with `--fix` / `--fix-dry-run` to also autofix
+        /// `output-no-max-tokens` (`max_tokens` for Anthropic, `max_output_tokens`
+        /// for OpenAI Responses, `max_completion_tokens` for OpenAI Chat Completions).
+        #[arg(
+            long,
+            value_name = "N",
+            value_parser = parse_positive_u32,
+            conflicts_with_all = ["cost_diff", "suggest_plan"]
+        )]
+        default_max_tokens: Option<u32>,
+        /// Incremental git-diff mode: scan only files touched relative to `<REF>`
+        /// and keep only findings on added/modified lines (`git diff -U0`).
+        #[arg(
+            long,
+            value_name = "REF",
+            conflicts_with_all = ["cost_diff", "suggest_plan", "changed_files_only", "staged"]
+        )]
+        changed_only: Option<String>,
+        /// Incremental git-diff mode: scan only files added/copied/modified/renamed
+        /// relative to `<REF>`, keeping all findings in those touched files.
+        #[arg(
+            long,
+            value_name = "REF",
+            conflicts_with_all = ["cost_diff", "suggest_plan", "changed_only", "staged"]
+        )]
+        changed_files_only: Option<String>,
+        /// Incremental git-diff mode for pre-commit: scan only staged files and
+        /// keep only findings on staged added/modified lines (`git diff --cached -U0`).
+        #[arg(
+            long,
+            conflicts_with_all = ["cost_diff", "suggest_plan", "changed_only", "changed_files_only"]
+        )]
+        staged: bool,
     },
     /// Replay historical telemetry against a proposed config and project
     /// cost/savings/cache-hit-rate impact with bootstrap confidence intervals.
@@ -665,9 +703,12 @@ enum ProxyAction {
         /// Shortcut for `--days 1` (today's UTC session log only).
         #[arg(long)]
         today: bool,
-        /// Output format: `table` (default), `markdown`, or `json`.
+        /// Output format: `table` (default), `markdown`, `json`, or `html`.
         #[arg(long, value_enum, default_value_t = tt_cli::proxy::report::ReportFormat::Table)]
         format: tt_cli::proxy::report::ReportFormat,
+        /// Write the rendered report to a file instead of stdout (useful with `--format html`).
+        #[arg(long, short = 'o', value_name = "PATH")]
+        output: Option<PathBuf>,
         /// Override the session log directory (default: `~/.tokentrimmer/sessions`).
         #[arg(long, value_name = "DIR")]
         session_log: Option<PathBuf>,
@@ -1085,8 +1126,22 @@ async fn main() -> anyhow::Result<()> {
             window_days,
             fix,
             fix_dry_run,
+            default_max_tokens,
+            changed_only,
+            changed_files_only,
+            staged,
         } => {
-            if cost_diff {
+            if path == "lsp"
+                && !cost_diff
+                && !suggest_plan
+                && !fix
+                && !fix_dry_run
+                && changed_only.is_none()
+                && changed_files_only.is_none()
+                && !staged
+            {
+                tt_inspect_cli::lsp::run_stdio()?;
+            } else if cost_diff {
                 run_cost_diff(
                     &path,
                     &base,
@@ -1104,6 +1159,15 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await?;
             } else {
+                let diff_target = if staged {
+                    Some(tt_inspect_cli::git_diff::DiffTarget::Staged)
+                } else if let Some(base_ref) = changed_only {
+                    Some(tt_inspect_cli::git_diff::DiffTarget::ChangedLines { base_ref })
+                } else {
+                    changed_files_only.map(|base_ref| {
+                        tt_inspect_cli::git_diff::DiffTarget::ChangedFilesOnly { base_ref }
+                    })
+                };
                 run_inspect(
                     &path,
                     &fail_on,
@@ -1111,6 +1175,8 @@ async fn main() -> anyhow::Result<()> {
                     format.as_deref(),
                     fix,
                     fix_dry_run,
+                    default_max_tokens,
+                    diff_target.as_ref(),
                 )?;
             }
         }
@@ -1803,11 +1869,12 @@ async fn main() -> anyhow::Result<()> {
                     days,
                     today,
                     format,
+                    output,
                     session_log,
                 }),
             ..
         } => {
-            tt_cli::proxy::report::run(days, today, format, session_log)?;
+            tt_cli::proxy::report::run_to_output(days, today, format, session_log, output)?;
         }
         Command::Proxy {
             port,
@@ -3236,18 +3303,36 @@ mod gateway_fail_closed_tests {
 // Output format detection
 // ---------------------------------------------------------------------------
 
-/// Whether to emit a markdown report, a JSON array, or a SARIF 2.1.0 log.
+fn parse_positive_u32(raw: &str) -> Result<u32, String> {
+    let val: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid integer '{raw}' (expected positive integer >= 1)"))?;
+    if val == 0 {
+        return Err("--default-max-tokens must be >= 1".to_string());
+    }
+    Ok(val)
+}
+
+/// Output format for `tt inspect` findings (and markdown/JSON for `--cost-diff`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
     Markdown,
     Json,
     /// SARIF 2.1.0 — only valid for `tt inspect` rule findings.
     Sarif,
+    /// Self-contained HTML audit report — only valid for `tt inspect` rule findings.
+    Html,
+    /// Shields.io endpoint JSON badge — only valid for `tt inspect` rule findings.
+    Badge,
+    /// Inline SVG status badge — only valid for `tt inspect` rule findings.
+    Svg,
 }
 
 /// Infer the desired output format from the destination path.
 ///
-/// Used by `--cost-diff` (which only emits Markdown or JSON); a `.sarif` path
-/// here falls through to Markdown since SARIF is not a cost-diff format.
+/// Used by `--cost-diff` (which only emits Markdown or JSON); other extensions
+/// here fall through to Markdown since cost-diff only emits Markdown or JSON.
 fn output_format_for(output: Option<&str>) -> OutputFormat {
     match output {
         Some(p) if p.ends_with(".json") => OutputFormat::Json,
@@ -3256,12 +3341,14 @@ fn output_format_for(output: Option<&str>) -> OutputFormat {
 }
 
 /// Decide, from the raw process args (before clap parsing), whether this is a
-/// `tt inspect` invocation that prints a **machine-readable** report (`json` or
-/// `sarif`) to **stdout** — i.e. with no `--output <file>` redirect.
+/// `tt inspect` invocation that writes machine-readable or LSP protocol frames
+/// (`json`, `sarif`, `html`, `badge`, `svg`, or `tt inspect lsp`) to **stdout**
+/// — i.e. with no `--output <file>` redirect.
 ///
 /// Used to silence the startup tracing log line so it can't corrupt the
-/// machine output. Conservative by construction: a false negative just leaves
-/// the (harmless-for-humans) log on stdout; it never suppresses output.
+/// machine output or LSP JSON-RPC stream. Conservative by construction: a false
+/// negative just leaves the (harmless-for-humans) log on stdout; it never
+/// suppresses output.
 ///
 /// `--cost-diff` / `--suggest-plan` are excluded — they don't honor `--format`
 /// and never emit SARIF.
@@ -3272,13 +3359,18 @@ where
 {
     let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     // args[0] is the binary; the subcommand is the first non-flag token.
-    let is_inspect = args
+    let non_flag: Vec<&String> = args
         .iter()
         .skip(1)
-        .find(|a| !a.starts_with('-'))
-        .is_some_and(|sub| sub == "inspect");
-    if !is_inspect {
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    if non_flag.first().is_none_or(|sub| sub.as_str() != "inspect") {
         return false;
+    }
+
+    // `tt inspect lsp` speaks JSON-RPC 2.0 Content-Length framing on stdout.
+    if non_flag.get(1).is_some_and(|arg| arg.as_str() == "lsp") {
+        return true;
     }
 
     // These modes ignore --format and never emit SARIF.
@@ -3315,11 +3407,11 @@ where
         return false;
     }
 
-    // Machine-readable iff --format is json/sarif (path inference is moot here
-    // since the report is going to stdout, not a file).
+    // Machine-readable iff --format is json/sarif/html/badge/svg (path
+    // inference is moot here since the report is going to stdout, not a file).
     matches!(
         format.as_deref().map(str::to_lowercase).as_deref(),
-        Some("json") | Some("sarif")
+        Some("json") | Some("sarif") | Some("html") | Some("badge") | Some("svg")
     )
 }
 
@@ -3415,23 +3507,30 @@ where
 /// (when set) and otherwise from the `--output` path extension.
 ///
 /// Precedence: an explicit `--format` always wins. Accepted `--format` values
-/// (case-insensitive): `md`/`markdown`, `json`, `sarif`. An unrecognised value
-/// is an error so a typo never silently degrades to markdown.
+/// (case-insensitive): `md`/`markdown`, `json`, `sarif`, `html`, `badge`, `svg`.
+/// An unrecognised value is an error so a typo never silently degrades to markdown.
 fn inspect_output_format(
     format: Option<&str>,
     output: Option<&str>,
 ) -> anyhow::Result<OutputFormat> {
     if let Some(fmt) = format {
-        return match fmt.to_lowercase().as_str() {
+        return match fmt.trim().to_ascii_lowercase().as_str() {
             "md" | "markdown" => Ok(OutputFormat::Markdown),
             "json" => Ok(OutputFormat::Json),
             "sarif" => Ok(OutputFormat::Sarif),
-            other => anyhow::bail!("unknown --format {other:?} (expected one of: md, json, sarif)"),
+            "html" => Ok(OutputFormat::Html),
+            "badge" => Ok(OutputFormat::Badge),
+            "svg" => Ok(OutputFormat::Svg),
+            other => anyhow::bail!(
+                "unknown --format {other:?} (expected one of: md, json, sarif, html, badge, svg)"
+            ),
         };
     }
     Ok(match output {
         Some(p) if p.ends_with(".json") => OutputFormat::Json,
         Some(p) if p.ends_with(".sarif") => OutputFormat::Sarif,
+        Some(p) if p.ends_with(".html") || p.ends_with(".htm") => OutputFormat::Html,
+        Some(p) if p.ends_with(".svg") => OutputFormat::Svg,
         _ => OutputFormat::Markdown,
     })
 }
@@ -3443,6 +3542,7 @@ fn inspect_output_format(
 /// Run the inspect engine against `path`, format the results, and either write
 /// them to `output` or print to stdout.  Exits non-zero via [`anyhow::bail!`]
 /// when any finding meets or exceeds `fail_on`.
+#[allow(clippy::too_many_arguments)]
 fn run_inspect(
     path: &str,
     fail_on: &str,
@@ -3450,21 +3550,38 @@ fn run_inspect(
     format: Option<&str>,
     fix: bool,
     fix_dry_run: bool,
+    default_max_tokens: Option<u32>,
+    diff_target: Option<&tt_inspect_cli::git_diff::DiffTarget>,
 ) -> anyhow::Result<()> {
-    use tt_inspect_cli::fix::{format_dry_run_output, format_fix_summary, FixMode};
+    use tt_inspect_cli::fix::{
+        format_dry_run_output, format_fix_summary, sarif_fixes_from_report, FixMode, FixOptions,
+    };
+    use tt_inspect_cli::git_diff::{fix_paths_scoped, scan_paths_scoped, GitDiffScope};
     use tt_inspect_core::Severity;
 
+    let path_bufs = vec![PathBuf::from(path)];
+    let out_format = inspect_output_format(format, output)?;
+    let fix_opts = FixOptions { default_max_tokens };
+    let diff_scope = diff_target
+        .map(|target| GitDiffScope::collect(&path_bufs, target))
+        .transpose()?;
+
     if fix_dry_run {
-        let report = tt_inspect_cli::fix::fix_path(std::path::Path::new(path), FixMode::DryRun)?;
-        let diff_out = format_dry_run_output(&report);
+        let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::DryRun, fix_opts)?;
+        let out_text = if out_format == OutputFormat::Sarif {
+            let sarif_fixes = sarif_fixes_from_report(&report);
+            tt_inspect_core::output::format_sarif_with_fixes(&report.initial_findings, &sarif_fixes)
+        } else {
+            format_dry_run_output(&report)
+        };
         match output {
             Some(p) if !p.is_empty() && p != "-" => {
-                std::fs::write(p, &diff_out)
+                std::fs::write(p, &out_text)
                     .map_err(|e| anyhow::anyhow!("failed to write diff preview to {p}: {e}"))?;
                 tt_cli::ui::note(&format!("wrote dry-run diff preview to {p}"));
             }
             _ => {
-                print!("{diff_out}");
+                print!("{out_text}");
             }
         }
         eprint!("{}", format_fix_summary(&report));
@@ -3474,21 +3591,19 @@ fn run_inspect(
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
     let findings = if fix {
-        let report = tt_inspect_cli::fix::fix_path(std::path::Path::new(path), FixMode::Apply)?;
+        let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::Apply, fix_opts)?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
-        let mut engine = tt_inspect_core::Engine::new();
-        // Register all P0 production rules.
-        for rule in tt_inspect_rules_tier1::all_rules() {
-            engine.add_rule(rule);
-        }
-        engine.scan(std::path::Path::new(path))
+        scan_paths_scoped(&path_bufs, diff_scope.as_ref())
     };
 
-    let formatted = match inspect_output_format(format, output)? {
+    let formatted = match out_format {
         OutputFormat::Json => tt_inspect_core::output::format_json(&findings),
         OutputFormat::Sarif => tt_inspect_core::output::format_sarif(&findings),
+        OutputFormat::Html => tt_inspect_core::output::format_html(&findings),
+        OutputFormat::Badge => tt_inspect_core::output::format_badge(&findings),
+        OutputFormat::Svg => tt_inspect_core::output::format_svg(&findings),
         OutputFormat::Markdown => tt_inspect_core::output::format_markdown(&findings),
     };
 
@@ -3675,9 +3790,13 @@ fn run_cost_diff(
     let formatted = match output_format_for(output) {
         OutputFormat::Json => serde_json::to_string_pretty(&report)
             .unwrap_or_else(|e| format!("{{\"error\":\"serialize: {e}\"}}")),
-        // SARIF is not a cost-diff format; `output_format_for` never yields it,
-        // so cost-diff only ever produces markdown or JSON.
-        OutputFormat::Markdown | OutputFormat::Sarif => {
+        // Non-JSON findings formats are not cost-diff formats; `output_format_for`
+        // never yields them, so cost-diff only ever produces markdown or JSON.
+        OutputFormat::Markdown
+        | OutputFormat::Sarif
+        | OutputFormat::Html
+        | OutputFormat::Badge
+        | OutputFormat::Svg => {
             let mut md = tt_cli::cost_diff::format_markdown_with_profile(&report, &profile);
             // Append any budget-violation section (empty string when none).
             md.push_str(&tt_cli::budgets::format_violations_with_mode(
@@ -4225,6 +4344,18 @@ mod inspect_format_tests {
             inspect_output_format(Some("json"), None).unwrap(),
             OutputFormat::Json
         ));
+        assert!(matches!(
+            inspect_output_format(Some("html"), None).unwrap(),
+            OutputFormat::Html
+        ));
+        assert!(matches!(
+            inspect_output_format(Some("badge"), None).unwrap(),
+            OutputFormat::Badge
+        ));
+        assert!(matches!(
+            inspect_output_format(Some("svg"), None).unwrap(),
+            OutputFormat::Svg
+        ));
     }
 
     #[test]
@@ -4236,6 +4367,14 @@ mod inspect_format_tests {
         assert!(matches!(
             inspect_output_format(None, Some("findings.json")).unwrap(),
             OutputFormat::Json
+        ));
+        assert!(matches!(
+            inspect_output_format(None, Some("audit.html")).unwrap(),
+            OutputFormat::Html
+        ));
+        assert!(matches!(
+            inspect_output_format(None, Some("badge.svg")).unwrap(),
+            OutputFormat::Svg
         ));
         assert!(matches!(
             inspect_output_format(None, Some("report.md")).unwrap(),
@@ -4254,7 +4393,7 @@ mod inspect_format_tests {
 
     #[test]
     fn detects_machine_output_to_stdout() {
-        // sarif/json to stdout (no --output) → silence logs.
+        // sarif/json/html/badge/svg to stdout (no --output) + `inspect lsp` → silence logs.
         assert!(inspect_emits_machine_output_to_stdout(argv(
             "inspect . --format sarif"
         )));
@@ -4262,8 +4401,18 @@ mod inspect_format_tests {
             "inspect . --format=json"
         )));
         assert!(inspect_emits_machine_output_to_stdout(argv(
+            "inspect . --format html"
+        )));
+        assert!(inspect_emits_machine_output_to_stdout(argv(
+            "inspect . --format badge"
+        )));
+        assert!(inspect_emits_machine_output_to_stdout(argv(
+            "inspect . --format svg"
+        )));
+        assert!(inspect_emits_machine_output_to_stdout(argv(
             "inspect . --format sarif --output -"
         )));
+        assert!(inspect_emits_machine_output_to_stdout(argv("inspect lsp")));
     }
 
     #[test]
@@ -4547,6 +4696,7 @@ mod mcp_install_cli_flag_tests {
                         days,
                         today,
                         format,
+                        output,
                         session_log,
                     }),
                 ..
@@ -4554,12 +4704,37 @@ mod mcp_install_cli_flag_tests {
                 assert_eq!(days, 30);
                 assert!(today);
                 assert_eq!(format, tt_cli::proxy::report::ReportFormat::Markdown);
+                assert!(output.is_none());
                 assert_eq!(
                     session_log.as_deref(),
                     Some(std::path::Path::new("/tmp/tt-sessions"))
                 );
             }
             _ => panic!("expected Command::Proxy Report"),
+        }
+
+        let html_report_cli = Cli::try_parse_from([
+            "tt",
+            "proxy",
+            "report",
+            "--format",
+            "html",
+            "--output",
+            "/tmp/tt-proxy-report.html",
+        ])
+        .expect("proxy report html flags must parse");
+        match html_report_cli.command {
+            Command::Proxy {
+                action: Some(ProxyAction::Report { format, output, .. }),
+                ..
+            } => {
+                assert_eq!(format, tt_cli::proxy::report::ReportFormat::Html);
+                assert_eq!(
+                    output.as_deref(),
+                    Some(std::path::Path::new("/tmp/tt-proxy-report.html"))
+                );
+            }
+            _ => panic!("expected Command::Proxy Report HTML"),
         }
 
         let gem_cli = Cli::try_parse_from([

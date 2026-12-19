@@ -348,12 +348,14 @@ def _extract_tool_name(tool: Mapping[str, Any]) -> Optional[str]:
 
 
 def canonicalize_tools(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Pure, lossless, non-mutating deterministic canonicalizer for OpenAI and
-    Anthropic tool definition lists.
+    """Pure, lossless, non-mutating deterministic canonicalizer for OpenAI,
+    Anthropic, and Gemini tool definition lists.
 
     - Recursively deep-clones mappings with keys sorted lexicographically by
       Unicode code point, preserving nested list element order (e.g. ``enum``,
       ``required``) and ``None`` values.
+    - Canonicalizes nested Gemini ``functionDeclarations`` and
+      ``function_declarations`` arrays deterministically by declaration name.
     - Stably sorts the top-level tool list by extracted tool name
       (``tool["name"]`` or ``tool["function"]["name"]``), breaking ties
       deterministically by canonical compact JSON serialization.
@@ -362,6 +364,14 @@ def canonicalize_tools(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any
     decorated: list[tuple[tuple[int, str, str], dict[str, Any]]] = []
     for tool in tools:
         canonical = _canonicalize_mapping(tool)
+        raw_decls = canonical.get("functionDeclarations")
+        if _is_non_str_sequence(raw_decls) and all(isinstance(item, Mapping) for item in raw_decls):
+            canonical["functionDeclarations"] = canonicalize_tools(raw_decls)
+        raw_snake_decls = canonical.get("function_declarations")
+        if _is_non_str_sequence(raw_snake_decls) and all(
+            isinstance(item, Mapping) for item in raw_snake_decls
+        ):
+            canonical["function_declarations"] = canonicalize_tools(raw_snake_decls)
         name = _extract_tool_name(canonical)
         serialized = json.dumps(
             canonical,
@@ -381,6 +391,33 @@ def canonicalize_tools(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any
 
 AnthropicCacheTtl = Literal["5m", "1h"]
 OpenAIPromptCacheRetention = Literal["in_memory", "24h"]
+GeminiCacheWarningCode = Literal[
+    "volatile_system_instruction",
+    "ttl_defaulted",
+    "ttl_clamped_max_24h",
+    "ttl_invalid_defaulted",
+]
+
+
+@dataclass(frozen=True)
+class GeminiCacheWarning:
+    """Structured warning emitted by :func:`prepare_gemini_cache`."""
+
+    code: GeminiCacheWarningCode
+    message: str
+    markers: tuple[str, ...] = ()
+    original_ttl: Optional[Union[str, int, float]] = None
+    applied_ttl: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PreparedGeminiCache:
+    """Structured result returned by :func:`prepare_gemini_cache`."""
+
+    payload: dict[str, Any]
+    warnings: list[GeminiCacheWarning]
+    volatile_markers: list[str]
+    cached_content: Optional[dict[str, Any]]
 
 _ClientT = TypeVar("_ClientT")
 
@@ -779,6 +816,313 @@ def prepare_openai_cache(
         retention=retention,
         canonicalize_tools=canonicalize_tools,
         stream_options_policy="auto",
+    )
+
+
+_DEFAULT_GEMINI_CACHE_TTL = "3600s"
+_MAX_GEMINI_CACHE_TTL_SECONDS = 86400
+_MAX_GEMINI_CACHE_TTL = "86400s"
+_GEMINI_TTL_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(s|m|h|d)?$", re.IGNORECASE)
+
+
+def _canonicalize_gemini_tools(tools: Sequence[Any]) -> list[Any]:
+    if all(isinstance(item, Mapping) for item in tools):
+        return _canonicalize_tools_fn(tools)
+    out: list[Any] = []
+    for item in tools:
+        if isinstance(item, Mapping):
+            out.extend(_canonicalize_tools_fn([item]))
+        else:
+            out.append(item)
+    return out
+
+
+def _extract_gemini_instruction_text(node: Any) -> str:
+    if isinstance(node, str):
+        return node
+    if _is_non_str_sequence(node):
+        parts: list[str] = []
+        for item in node:
+            text = _extract_gemini_instruction_text(item)
+            if text:
+                parts.append(text)
+        return "\n".join(parts)
+    if _is_non_primitive_obj(node):
+        parts = []
+        text_val = _read_attr_or_key(node, "text")
+        if isinstance(text_val, str) and text_val:
+            parts.append(text_val)
+        parts_val = _read_attr_or_key(node, "parts")
+        if _is_non_str_sequence(parts_val):
+            sub = _extract_gemini_instruction_text(parts_val)
+            if sub:
+                parts.append(sub)
+        return "\n".join(parts)
+    return ""
+
+
+def _detect_volatile_gemini_instruction_markers(payload: Mapping[str, Any]) -> list[str]:
+    candidates: list[Any] = [
+        payload.get("systemInstruction"),
+        payload.get("system_instruction"),
+    ]
+    cfg = payload.get("config")
+    if _is_non_primitive_obj(cfg):
+        candidates.append(_read_attr_or_key(cfg, "systemInstruction"))
+        candidates.append(_read_attr_or_key(cfg, "system_instruction"))
+    chunks: list[str] = []
+    for cand in candidates:
+        text = _extract_gemini_instruction_text(cand)
+        if text:
+            chunks.append(text)
+    combined = "\n".join(chunks)
+    if not combined:
+        return []
+    return [marker for marker, pattern in _VOLATILE_PATTERNS if pattern.search(combined)]
+
+
+def _parse_gemini_ttl_seconds(raw: Any) -> Optional[float]:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0.0 else None
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        match = _GEMINI_TTL_RE.match(trimmed)
+        if not match:
+            return None
+        try:
+            value = float(match.group(1))
+        except ValueError:
+            return None
+        if not math.isfinite(value) or value <= 0.0:
+            return None
+        unit = (match.group(2) or "s").lower()
+        mult = 86400.0 if unit == "d" else 3600.0 if unit == "h" else 60.0 if unit == "m" else 1.0
+        secs = value * mult
+        return secs if math.isfinite(secs) and secs > 0.0 else None
+    return None
+
+
+def _resolve_gemini_cache_ttl(raw_ttl: Any, warnings: list[GeminiCacheWarning]) -> str:
+    if raw_ttl is None or (isinstance(raw_ttl, str) and not raw_ttl.strip()):
+        warnings.append(
+            GeminiCacheWarning(
+                code="ttl_defaulted",
+                message=(
+                    'Gemini CachedContent TTL omitted; defaulted to "3600s" (1h) '
+                    "to avoid unbounded cache storage billing."
+                ),
+                applied_ttl=_DEFAULT_GEMINI_CACHE_TTL,
+            )
+        )
+        return _DEFAULT_GEMINI_CACHE_TTL
+
+    seconds = _parse_gemini_ttl_seconds(raw_ttl)
+    if seconds is None:
+        orig: Union[str, int, float] = (
+            raw_ttl
+            if (isinstance(raw_ttl, (str, int, float)) and not isinstance(raw_ttl, bool))
+            else str(raw_ttl)
+        )
+        warnings.append(
+            GeminiCacheWarning(
+                code="ttl_invalid_defaulted",
+                message='Invalid Gemini CachedContent TTL; defaulted to "3600s" (1h).',
+                original_ttl=orig,
+                applied_ttl=_DEFAULT_GEMINI_CACHE_TTL,
+            )
+        )
+        return _DEFAULT_GEMINI_CACHE_TTL
+
+    rounded = max(1, math.floor(seconds + 0.5))
+    if rounded > _MAX_GEMINI_CACHE_TTL_SECONDS:
+        orig = (
+            raw_ttl
+            if (isinstance(raw_ttl, (str, int, float)) and not isinstance(raw_ttl, bool))
+            else str(raw_ttl)
+        )
+        warnings.append(
+            GeminiCacheWarning(
+                code="ttl_clamped_max_24h",
+                message=(
+                    'Gemini CachedContent TTL exceeds 24h (86400s); clamped to "86400s" '
+                    "to cap storage costs."
+                ),
+                original_ttl=orig,
+                applied_ttl=_MAX_GEMINI_CACHE_TTL,
+            )
+        )
+        return _MAX_GEMINI_CACHE_TTL
+
+    return f"{rounded}s"
+
+
+def prepare_gemini_cache(
+    payload: Mapping[str, Any],
+    *,
+    canonicalize_tools: bool = True,
+    on_volatile_warning: Optional[Callable[[list[str]], None]] = None,
+    build_cached_content: Optional[bool] = None,
+    ttl: Optional[Union[str, int, float]] = None,
+    display_name: Optional[str] = None,
+    model: Optional[str] = None,
+) -> PreparedGeminiCache:
+    """Pure, non-mutating cache-hygiene preprocessor for Google Gemini
+    (``google-genai`` SDK and Gemini REST API) payloads.
+
+    - Deterministically canonicalizes ``tools`` / ``functionDeclarations`` /
+      ``function_declarations`` (both top-level and inside mapping ``config``)
+      with nested keys sorted by Unicode code point (byte-for-byte identical to
+      TypeScript's ``prepareGeminiCache``).
+    - Detects volatile timestamps/dates, UUIDs, ``current_time``, ``request_id``,
+      and ``session_id`` inside ``systemInstruction`` / ``system_instruction``,
+      reporting structured ``warnings`` and invoking ``on_volatile_warning``.
+    - Optionally builds a safe ``CachedContent`` creation payload
+      (``cached_content``) with default ``ttl="3600s"``, emitting structured
+      warnings if TTL is omitted or exceeds 24h (clamped to ``"86400s"``).
+    - Never mutates the caller's mapping or nested containers.
+    """
+    out: dict[str, Any] = dict(payload)
+    warnings: list[GeminiCacheWarning] = []
+
+    if canonicalize_tools:
+        raw_tools = payload.get("tools")
+        if _is_non_str_sequence(raw_tools):
+            out["tools"] = _canonicalize_gemini_tools(raw_tools)
+        raw_decls = payload.get("functionDeclarations")
+        if _is_non_str_sequence(raw_decls):
+            out["functionDeclarations"] = _canonicalize_gemini_tools(raw_decls)
+        raw_snake_decls = payload.get("function_declarations")
+        if _is_non_str_sequence(raw_snake_decls):
+            out["function_declarations"] = _canonicalize_gemini_tools(raw_snake_decls)
+
+        raw_cfg = payload.get("config")
+        if isinstance(raw_cfg, Mapping):
+            has_tools = _is_non_str_sequence(raw_cfg.get("tools"))
+            has_decls = _is_non_str_sequence(raw_cfg.get("functionDeclarations"))
+            has_snake_decls = _is_non_str_sequence(raw_cfg.get("function_declarations"))
+            if has_tools or has_decls or has_snake_decls:
+                next_cfg = dict(raw_cfg)
+                if has_tools:
+                    next_cfg["tools"] = _canonicalize_gemini_tools(raw_cfg["tools"])
+                if has_decls:
+                    next_cfg["functionDeclarations"] = _canonicalize_gemini_tools(
+                        raw_cfg["functionDeclarations"]
+                    )
+                if has_snake_decls:
+                    next_cfg["function_declarations"] = _canonicalize_gemini_tools(
+                        raw_cfg["function_declarations"]
+                    )
+                out["config"] = next_cfg
+
+    volatile_markers = _detect_volatile_gemini_instruction_markers(payload)
+    if volatile_markers:
+        warnings.append(
+            GeminiCacheWarning(
+                code="volatile_system_instruction",
+                message=(
+                    f"Volatile markers ({', '.join(volatile_markers)}) detected in Gemini "
+                    "systemInstruction; move dynamic values into user contents to preserve "
+                    "prompt-cache hits."
+                ),
+                markers=tuple(volatile_markers),
+            )
+        )
+        if on_volatile_warning is not None:
+            on_volatile_warning(list(volatile_markers))
+
+    should_build_cached_content = build_cached_content is True or (
+        build_cached_content is None and (ttl is not None or display_name is not None)
+    )
+
+    cached_content: Optional[dict[str, Any]] = None
+    if should_build_cached_content:
+        out_cfg = out.get("config")
+        cfg_map = out_cfg if isinstance(out_cfg, Mapping) else None
+        raw_ttl = ttl if ttl is not None else payload.get("ttl")
+        if raw_ttl is None and cfg_map is not None:
+            raw_ttl = cfg_map.get("ttl")
+        applied_ttl = _resolve_gemini_cache_ttl(raw_ttl, warnings)
+
+        draft: dict[str, Any] = {"ttl": applied_ttl}
+
+        model_val: Optional[str] = None
+        if isinstance(model, str) and model.strip():
+            model_val = model
+        elif isinstance(payload.get("model"), str) and payload["model"].strip():
+            model_val = payload["model"]
+        if model_val is not None:
+            draft["model"] = model_val
+
+        display_val = (
+            display_name
+            if isinstance(display_name, str) and display_name.strip()
+            else payload.get("displayName")
+            if isinstance(payload.get("displayName"), str) and payload["displayName"].strip()
+            else payload.get("display_name")
+            if isinstance(payload.get("display_name"), str) and payload["display_name"].strip()
+            else None
+        )
+        if display_val is not None:
+            draft["displayName"] = display_val
+
+        raw_system = payload.get("systemInstruction")
+        if raw_system is None:
+            raw_system = payload.get("system_instruction")
+        if raw_system is None and cfg_map is not None:
+            raw_system = cfg_map.get("systemInstruction")
+            if raw_system is None:
+                raw_system = cfg_map.get("system_instruction")
+        if isinstance(raw_system, str) and raw_system:
+            draft["systemInstruction"] = {"parts": [{"text": raw_system}]}
+        elif raw_system is not None:
+            draft["systemInstruction"] = _canonicalize_value(raw_system)
+
+        resolved_tools: Any = None
+        if _is_non_str_sequence(out.get("tools")):
+            resolved_tools = out["tools"]
+        elif cfg_map is not None and _is_non_str_sequence(cfg_map.get("tools")):
+            resolved_tools = cfg_map["tools"]
+        elif _is_non_str_sequence(out.get("functionDeclarations")):
+            resolved_tools = [{"functionDeclarations": out["functionDeclarations"]}]
+        elif _is_non_str_sequence(out.get("function_declarations")):
+            resolved_tools = [{"functionDeclarations": out["function_declarations"]}]
+        elif cfg_map is not None and _is_non_str_sequence(cfg_map.get("functionDeclarations")):
+            resolved_tools = [{"functionDeclarations": cfg_map["functionDeclarations"]}]
+        elif cfg_map is not None and _is_non_str_sequence(cfg_map.get("function_declarations")):
+            resolved_tools = [{"functionDeclarations": cfg_map["function_declarations"]}]
+        if resolved_tools is not None:
+            draft["tools"] = (
+                _canonicalize_gemini_tools(resolved_tools)
+                if canonicalize_tools
+                else _canonicalize_value(resolved_tools)
+            )
+
+        raw_tool_config = payload.get("toolConfig")
+        if raw_tool_config is None:
+            raw_tool_config = payload.get("tool_config")
+        if raw_tool_config is None and cfg_map is not None:
+            raw_tool_config = cfg_map.get("toolConfig")
+            if raw_tool_config is None:
+                raw_tool_config = cfg_map.get("tool_config")
+        if raw_tool_config is not None:
+            draft["toolConfig"] = _canonicalize_value(raw_tool_config)
+
+        raw_contents = payload.get("contents")
+        if isinstance(raw_contents, str) and raw_contents:
+            draft["contents"] = [{"role": "user", "parts": [{"text": raw_contents}]}]
+        elif raw_contents is not None:
+            draft["contents"] = _canonicalize_value(raw_contents)
+
+        cached_content = _canonicalize_mapping(draft)
+
+    return PreparedGeminiCache(
+        payload=out,
+        warnings=warnings,
+        volatile_markers=volatile_markers,
+        cached_content=cached_content,
     )
 
 
@@ -1791,9 +2135,11 @@ class _GeminiModelsProxy(_ClientProxyBase):
     def __init__(
         self,
         target: Any,
+        prepare: Optional[Callable[[Mapping[str, Any]], dict[str, Any]]],
         inspect_config: _UsageInspectConfig,
     ) -> None:
         super().__init__(target)
+        object.__setattr__(self, "_prepare", prepare)
         object.__setattr__(self, "_inspect_config", inspect_config)
 
     def __getattr__(self, name: str) -> Any:
@@ -1803,7 +2149,7 @@ class _GeminiModelsProxy(_ClientProxyBase):
             if callable(inner):
                 return _wrap_create_callable(
                     inner,
-                    None,
+                    object.__getattribute__(self, "_prepare"),
                     object.__getattribute__(self, "_inspect_config"),
                     "gemini",
                     always_stream=False,
@@ -1813,7 +2159,7 @@ class _GeminiModelsProxy(_ClientProxyBase):
             if callable(inner):
                 return _wrap_create_callable(
                     inner,
-                    None,
+                    object.__getattribute__(self, "_prepare"),
                     object.__getattribute__(self, "_inspect_config"),
                     "gemini",
                     always_stream=True,
@@ -1825,9 +2171,11 @@ class _GeminiAioProxy(_ClientProxyBase):
     def __init__(
         self,
         target: Any,
+        prepare: Optional[Callable[[Mapping[str, Any]], dict[str, Any]]],
         inspect_config: _UsageInspectConfig,
     ) -> None:
         super().__init__(target)
+        object.__setattr__(self, "_prepare", prepare)
         object.__setattr__(self, "_inspect_config", inspect_config)
 
     def __getattr__(self, name: str) -> Any:
@@ -1837,6 +2185,7 @@ class _GeminiAioProxy(_ClientProxyBase):
             if raw_models is not None:
                 return _GeminiModelsProxy(
                     raw_models,
+                    object.__getattribute__(self, "_prepare"),
                     object.__getattribute__(self, "_inspect_config"),
                 )
             return raw_models
@@ -1847,9 +2196,11 @@ class _GeminiClientProxy(_ClientProxyBase):
     def __init__(
         self,
         target: Any,
+        prepare: Optional[Callable[[Mapping[str, Any]], dict[str, Any]]],
         inspect_config: _UsageInspectConfig,
     ) -> None:
         super().__init__(target)
+        object.__setattr__(self, "_prepare", prepare)
         object.__setattr__(self, "_inspect_config", inspect_config)
 
     def __getattr__(self, name: str) -> Any:
@@ -1859,6 +2210,7 @@ class _GeminiClientProxy(_ClientProxyBase):
             if raw_models is not None:
                 return _GeminiModelsProxy(
                     raw_models,
+                    object.__getattribute__(self, "_prepare"),
                     object.__getattribute__(self, "_inspect_config"),
                 )
             return raw_models
@@ -1867,6 +2219,7 @@ class _GeminiClientProxy(_ClientProxyBase):
             if raw_aio is not None:
                 return _GeminiAioProxy(
                     raw_aio,
+                    object.__getattribute__(self, "_prepare"),
                     object.__getattribute__(self, "_inspect_config"),
                 )
             return raw_aio
@@ -1987,6 +2340,8 @@ def wrap_openai(
 def wrap_gemini(
     client: _ClientT,
     *,
+    canonicalize_tools: bool = True,
+    on_volatile_warning: Optional[Callable[[list[str]], None]] = None,
     warn_on_cache_thrash: Union[bool, Callable[[CacheThrashWarning], None]] = True,
     on_cache_health: Optional[Callable[[ProviderCacheHealth], None]] = None,
     context: Optional[str] = None,
@@ -1998,13 +2353,19 @@ def wrap_gemini(
     Gemini ``google-genai`` Python SDK client (both sync ``client.models.*`` and
     async ``client.aio.models.*``).
 
-    Passively intercepts ``models.generate_content(...)`` and
-    ``models.generate_content_stream(...)`` to extract prompt-cache health from
-    ``response.usage_metadata`` / streaming ``chunk.usage_metadata`` via
-    :func:`extract_provider_cache_health_from_usage` and feed ``on_cache_health``
-    / :func:`warn_on_cache_thrash` while returning responses and stream chunks
-    completely unmodified. All other attributes and methods on ``client`` are
-    preserved transparently.
+    Intercepts ``models.generate_content(...)`` and
+    ``models.generate_content_stream(...)`` to:
+    - Apply :func:`prepare_gemini_cache` on outbound parameters (deterministically
+      canonicalizing ``tools`` / ``functionDeclarations`` when
+      ``canonicalize_tools=True``, and invoking ``on_volatile_warning`` when
+      volatile markers appear in ``systemInstruction`` / ``system_instruction``)
+      without mutating caller inputs;
+    - Extract prompt-cache health from ``response.usage_metadata`` / streaming
+      ``chunk.usage_metadata`` via :func:`extract_provider_cache_health_from_usage`
+      and feed ``on_cache_health`` / :func:`warn_on_cache_thrash` while returning
+      responses and stream chunks completely unmodified.
+
+    All other attributes and methods on ``client`` are preserved transparently.
     """
     inspect_config = _build_inspect_config(
         warn_on_cache_thrash=warn_on_cache_thrash,
@@ -2015,4 +2376,12 @@ def wrap_gemini(
         logger=logger,
     )
 
-    return cast(_ClientT, _GeminiClientProxy(client, inspect_config))
+    def _prepare_gemini(params: Mapping[str, Any]) -> dict[str, Any]:
+        return prepare_gemini_cache(
+            params,
+            canonicalize_tools=canonicalize_tools,
+            on_volatile_warning=on_volatile_warning,
+            build_cached_content=False,
+        ).payload
+
+    return cast(_ClientT, _GeminiClientProxy(client, _prepare_gemini, inspect_config))

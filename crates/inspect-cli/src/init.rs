@@ -3,7 +3,7 @@
 //! Generates:
 //! - `.tokentrimmer/budgets.toml` (validated against [`crate::budgets::BudgetFile`])
 //! - `.github/workflows/tokentrimmer-inspect.yml` (least-privilege permissions,
-//!   pinned `actions/checkout`, and prebuilt `inspect-v0.7.0` release guidance)
+//!   pinned `actions/checkout`, and prebuilt `inspect-v0.8.0` release guidance)
 //! - `.pre-commit-config.yaml` (when `--pre-commit` is passed; creates or
 //!   cleanly appends the pinned `tt-inspect` hook)
 
@@ -12,18 +12,23 @@ use std::path::{Path, PathBuf};
 
 /// Release tag advertised in the scaffolded GitHub Actions workflow and
 /// pre-commit hook config.
-pub const DEFAULT_RELEASE_TAG: &str = "inspect-v0.7.0";
+pub const DEFAULT_RELEASE_TAG: &str = "inspect-v0.8.0";
+
+/// Verified SHA-256 digest for `tt-inspect-linux-x86_64.tar.gz` on
+/// [`DEFAULT_RELEASE_TAG`] (for `ubuntu-latest` GitHub Actions runners).
+pub const DEFAULT_LINUX_RELEASE_SHA256: &str =
+    "5f9af9175ba95fa34b6aad679ed6f1406a8950962fa34ab6f36d9eec12bf012b";
 
 /// Pinned `actions/checkout` commit SHA used in scaffolded workflows.
 pub const PINNED_CHECKOUT_ACTION: &str =
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
 
 /// Documented immutable TokenTrimmer repository commit SHA.
-pub const PINNED_COMMIT_SHA: &str = "f53ea7efdad5a1fe923a445f6b04caefc1dd3dee";
+pub const PINNED_COMMIT_SHA: &str = "3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351";
 
 /// Documented immutable `TokenTrimmer/tokentrimmer/inspect-action` commit SHA.
 pub const PINNED_INSPECT_ACTION: &str =
-    "TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee";
+    "TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351";
 
 const SKIP_DIRS: &[&str] = &["node_modules", "target", ".git", "dist", "build", ".venv"];
 
@@ -354,16 +359,18 @@ pub fn render_workflow_yml(opts: &InitOptions, provider: DetectedProvider) -> St
          \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20path: .\n\
          \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20budget-file: .tokentrimmer/budgets.toml\n\
          \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20fail-on-cost-increase: {fail_on_cost_increase}\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20changed-only: 'true'\n\
          {findings_block}\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20# Fast prebuilt binary (~2s): verify and paste the 64-hex SHA-256 for\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20# tt-inspect-linux-x86_64.tar.gz from SHA256SUMS.txt on the release:\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20# Fast prebuilt binary (~2s): verify SHA-256 for tt-inspect-linux-x86_64.tar.gz\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20# against SHA256SUMS.txt on the release when upgrading:\n\
          \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20# https://github.com/tokentrimmer/tokentrimmer/releases/download/{release_tag}/SHA256SUMS.txt\n\
          \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20release-tag: {release_tag}\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20release-sha256: <paste-64-hex-sha256-from-SHA256SUMS.txt>\n",
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20release-sha256: {release_sha256}\n",
         provider_label = provider.label(),
         checkout = PINNED_CHECKOUT_ACTION,
         action = PINNED_INSPECT_ACTION,
         release_tag = DEFAULT_RELEASE_TAG,
+        release_sha256 = DEFAULT_LINUX_RELEASE_SHA256,
     )
 }
 
@@ -376,7 +383,7 @@ fn render_pre_commit_repo_entry(opts: &InitOptions, indent: &str) -> String {
          {indent}  rev: {PINNED_COMMIT_SHA}  # {DEFAULT_RELEASE_TAG}\n\
          {indent}  hooks:\n\
          {indent}    - id: tt-inspect\n\
-         {indent}      args: [\"--fail-on\", \"{fail_on}\"]\n"
+         {indent}      args: [\"--staged\", \"--fail-on\", \"{fail_on}\"]\n"
     )
 }
 
@@ -658,8 +665,12 @@ mod tests {
         assert!(!wf.contains("upload-sarif: true"));
         assert!(!wf.contains("security-events: write"));
         assert!(wf.contains("fail-on-cost-increase: true"));
-        assert!(wf.contains("release-tag: inspect-v0.7.0"));
-        assert!(wf.contains("f53ea7efdad5a1fe923a445f6b04caefc1dd3dee"));
+        assert!(wf.contains("changed-only: 'true'"));
+        assert!(wf.contains("release-tag: inspect-v0.8.0"));
+        assert!(wf.contains(
+            "release-sha256: 5f9af9175ba95fa34b6aad679ed6f1406a8950962fa34ab6f36d9eec12bf012b"
+        ));
+        assert!(wf.contains("3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351"));
         assert!(wf.contains("SHA256SUMS.txt"));
         assert!(wf.contains(PINNED_CHECKOUT_ACTION));
         assert!(wf.contains(PINNED_INSPECT_ACTION));
@@ -774,7 +785,7 @@ mod tests {
         assert!(pc_text.contains(PINNED_COMMIT_SHA));
         assert!(pc_text.contains(DEFAULT_RELEASE_TAG));
         assert!(pc_text.contains("- id: tt-inspect"));
-        assert!(pc_text.contains(r#"args: ["--fail-on", "high"]"#));
+        assert!(pc_text.contains(r#"args: ["--staged", "--fail-on", "high"]"#));
 
         // 2. Re-running without --force skips existing tt-inspect hook without duplicating.
         let rerun = scaffold(&InitOptions {
@@ -817,7 +828,7 @@ mod tests {
         assert!(merged.contains("ruff-pre-commit"));
         assert!(merged.contains("\n- repo: https://github.com/tokentrimmer/tokentrimmer\n"));
         assert!(merged.contains("- id: tt-inspect"));
-        assert!(merged.contains(r#"args: ["--fail-on", "critical"]"#));
+        assert!(merged.contains(r#"args: ["--staged", "--fail-on", "critical"]"#));
 
         // 4. --force overwrites cleanly.
         let forced = scaffold(&InitOptions {

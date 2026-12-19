@@ -474,7 +474,7 @@ export async function classify(text: string) {
     );
     let pc = std::fs::read_to_string(dir.path().join(".pre-commit-config.yaml")).unwrap();
     assert!(pc.contains("id: tt-inspect"));
-    assert!(pc.contains("inspect-v0.7.0"));
+    assert!(pc.contains(tt_inspect_cli::init::DEFAULT_RELEASE_TAG));
 }
 
 #[test]
@@ -627,4 +627,267 @@ export async function deepThink(prompt: string) {
         stderr_again.contains("Applied 0 deterministic fix(es)"),
         "expected 0 edits on second pass; stderr:\n{stderr_again}"
     );
+}
+
+#[test]
+fn cli_wave10_five_new_framework_autofixers_round_trip_and_twenty_total() {
+    assert_eq!(tt_inspect_core::output::AUTOFIXABLE_RULE_IDS.len(), 20);
+    assert_eq!(tt_inspect_cli::fix::SUPPORTED_AUTOFIX_RULES.len(), 20);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    // Give the temp project a root marker + AGENTS.md so clean post-fix scans
+    // at `--fail-on low` produce 0 findings (no `config-no-agents-md`).
+    write_file(&dir.path().join("package.json"), "{}\n");
+    write_file(
+        &dir.path().join("AGENTS.md"),
+        "# Agent Rules\n\nKeep prompts concise.\n",
+    );
+    let big_sys =
+        "Follow every API security, latency, audit, and schema invariant carefully. ".repeat(65);
+    assert!(big_sys.len() >= 4096);
+
+    let py_openai = src.join("reasoning_chat.py");
+    write_file(
+        &py_openai,
+        r#"from openai import OpenAI
+
+client = OpenAI()
+
+def solve(prompt: str):
+    return client.chat.completions.create(
+        model="o3-mini",
+        max_tokens=1024,
+        reasoning_effort="medium",
+        messages=[{"role": "user", "content": prompt}],
+    )
+"#,
+    );
+
+    let ts_vercel = src.join("vercel_agent.ts");
+    write_file(
+        &ts_vercel,
+        &format!(
+            r#"import {{ generateText, streamText, tool }} from "ai";
+import {{ anthropic }} from "@ai-sdk/anthropic";
+import {{ openai }} from "@ai-sdk/openai";
+
+export async function runAnthropicAgent(prompt: string) {{
+  return generateText({{
+    model: anthropic("claude-sonnet-4-6"),
+    system: `{big_sys}`,
+    tools: {{
+      searchDocs: tool({{ description: "Search docs" }}),
+    }},
+    prompt,
+  }});
+}}
+
+export async function runBoundedStream(prompt: string, tools: Record<string, unknown>) {{
+  return streamText({{
+    model: openai("gpt-5.4"),
+    tools,
+    maxSteps: 40,
+    prompt,
+  }});
+}}
+"#
+        ),
+    );
+
+    let py_langgraph = src.join("langgraph_agent.py");
+    write_file(
+        &py_langgraph,
+        r#"from langgraph.graph import StateGraph
+from langchain.agents import AgentExecutor
+
+graph = StateGraph(dict).compile()
+
+def run_graph(query: str):
+    return graph.invoke(
+        {"messages": [("user", query)]},
+        config={"recursion_limit": 200},
+    )
+
+def make_executor(agent, tools):
+    return AgentExecutor(
+        agent=agent,
+        tools=tools,
+    )
+"#,
+    );
+
+    let ts_langgraph = src.join("langchain_exec.ts");
+    write_file(
+        &ts_langgraph,
+        r#"import { AgentExecutor } from "langchain/agents";
+
+export function buildExecutor(agent: unknown, tools: unknown[]) {
+  return new AgentExecutor({
+    agent,
+    tools,
+  });
+}
+"#,
+    );
+
+    let py_gemini = src.join("gemini_cache.py");
+    write_file(
+        &py_gemini,
+        r#"from google import genai
+from google.genai import types
+
+client = genai.Client()
+
+def warm_cache(doc: str):
+    return client.caches.create(
+        model="gemini-2.5-pro",
+        config=types.CreateCachedContentConfig(
+            contents=[doc],
+            ttl="86400s",
+        ),
+    )
+"#,
+    );
+
+    let ts_gemini = src.join("gemini_cache.ts");
+    write_file(
+        &ts_gemini,
+        r#"import { GoogleGenAI } from "@google/genai";
+
+const ai = new GoogleGenAI({});
+
+export async function warmCache(doc: string) {
+  return ai.caches.create({
+    model: "gemini-2.5-pro",
+    config: {
+      contents: [doc],
+    },
+  });
+}
+"#,
+    );
+
+    let wave10_rules = [
+        "openai-reasoning-deprecated-max-tokens",
+        "vercel-ai-unbounded-tool-steps",
+        "vercel-ai-anthropic-cache-missing",
+        "langgraph-recursion-limit-unbounded",
+        "gemini-cached-content-excessive-ttl",
+    ];
+
+    // 1. JSON scan reports all 5 new rules with `autofixable: true`.
+    let (ok_json, stdout_json, stderr_json) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--format",
+        "json",
+        "--fail-on",
+        "critical",
+    ]);
+    assert!(ok_json, "json scan failed: {stderr_json}");
+    let findings_val: serde_json::Value = serde_json::from_str(&stdout_json).unwrap();
+    let findings_arr = findings_val.as_array().unwrap();
+    for rule_id in wave10_rules {
+        assert!(
+            findings_arr
+                .iter()
+                .any(|f| f["rule_id"] == rule_id && f["autofixable"] == true),
+            "expected JSON finding with autofixable=true for {rule_id}:\n{stdout_json}"
+        );
+    }
+
+    // 2. `--fix-dry-run --format sarif` attaches SARIF `result.fixes` for all 5 rules.
+    let (ok_sarif, stdout_sarif, stderr_sarif) =
+        run_tt_inspect(&[src.to_str().unwrap(), "--fix-dry-run", "--format", "sarif"]);
+    assert!(ok_sarif, "sarif dry-run failed: {stderr_sarif}");
+    let sarif_val: serde_json::Value = serde_json::from_str(&stdout_sarif).unwrap();
+    let results = sarif_val["runs"][0]["results"].as_array().unwrap();
+    for rule_id in wave10_rules {
+        assert!(
+            results.iter().any(|r| {
+                r["ruleId"] == rule_id
+                    && r["fixes"]
+                        .as_array()
+                        .is_some_and(|fs| !fs.is_empty() && fs[0]["artifactChanges"].is_array())
+            }),
+            "expected SARIF fixes[].artifactChanges[] for {rule_id}:\n{stdout_sarif}"
+        );
+    }
+
+    // 3. `--fix` applies all 5 autofixers cleanly and resolves all 5 rules with 0 remaining findings.
+    let (ok_fix, stdout_fix, stderr_fix) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--fix",
+        "--format",
+        "json",
+        "--fail-on",
+        "low",
+    ]);
+    assert!(
+        ok_fix,
+        "expected --fix to resolve all findings cleanly; stdout:\n{stdout_fix}\nstderr:\n{stderr_fix}"
+    );
+    let remaining: serde_json::Value = serde_json::from_str(&stdout_fix).unwrap();
+    assert_eq!(
+        remaining.as_array().unwrap().len(),
+        0,
+        "expected 0 remaining findings after Wave 10 --fix: {remaining}"
+    );
+
+    let fixed_py_openai = std::fs::read_to_string(&py_openai).unwrap();
+    let fixed_ts_vercel = std::fs::read_to_string(&ts_vercel).unwrap();
+    let fixed_py_lg = std::fs::read_to_string(&py_langgraph).unwrap();
+    let fixed_ts_lg = std::fs::read_to_string(&ts_langgraph).unwrap();
+    let fixed_py_gem = std::fs::read_to_string(&py_gemini).unwrap();
+    let fixed_ts_gem = std::fs::read_to_string(&ts_gemini).unwrap();
+
+    assert!(fixed_py_openai.contains("max_completion_tokens=1024,"));
+    assert!(!fixed_py_openai.contains("max_tokens="));
+    assert_eq!(fixed_ts_vercel.matches("maxSteps: 10").count(), 2);
+    assert!(fixed_ts_vercel
+        .contains(r#"providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } }"#));
+    assert!(fixed_py_lg.contains(r#""recursion_limit": 25"#));
+    assert!(fixed_py_lg.contains("max_iterations=15"));
+    assert!(fixed_ts_lg.contains("maxIterations: 15"));
+    assert!(fixed_py_gem.contains(r#"ttl="3600s""#));
+    assert!(fixed_ts_gem.contains(r#"ttl: "3600s""#));
+
+    // 4. Second `--fix` pass is strictly idempotent (0 edits).
+    let (ok_again, _stdout_again, stderr_again) =
+        run_tt_inspect(&[src.to_str().unwrap(), "--fix", "--fail-on", "low"]);
+    assert!(ok_again, "second --fix failed: {stderr_again}");
+    assert!(
+        stderr_again.contains("Applied 0 deterministic fix(es)"),
+        "expected 0 edits on second pass; stderr:\n{stderr_again}"
+    );
+
+    // 5. Clean HTML & badge reports reflect 40 Tier-1 rules and 20 autofixers.
+    let (ok_html, stdout_html, stderr_html) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--format",
+        "html",
+        "--fail-on",
+        "low",
+    ]);
+    assert!(
+        ok_html,
+        "expected clean HTML scan to exit 0; stderr:\n{stderr_html}\nstdout tail:\n{}",
+        &stdout_html[stdout_html.len().saturating_sub(1800)..]
+    );
+    assert!(stdout_html.contains("No rules fired — clean scan across 40 Tier-1 rules."));
+    assert!(stdout_html.contains("40 deterministic Tier-1 rules &middot; 20 AST-safe autofixers"));
+
+    let (ok_badge, stdout_badge, stderr_badge) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--format",
+        "badge",
+        "--fail-on",
+        "low",
+    ]);
+    assert!(
+        ok_badge,
+        "expected clean badge scan to exit 0; stderr:\n{stderr_badge}\nstdout:\n{stdout_badge}"
+    );
+    let badge_val: serde_json::Value = serde_json::from_str(&stdout_badge).unwrap();
+    assert_eq!(badge_val["message"], "passing (40 rules)");
 }

@@ -385,4 +385,89 @@ mod tests {
             .contains("tt-cache-gpt-5-5-v1"));
         assert!(!v["applied_fixes"].as_array().unwrap().is_empty());
     }
+
+    #[test]
+    fn checked_in_pkg_dts_matches_wasm_bindgen_exports() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lib_rs = std::fs::read_to_string(manifest_dir.join("src/lib.rs"))
+            .expect("read crates/preview-wasm/src/lib.rs");
+
+        let mut exports: Vec<String> = Vec::new();
+        let mut armed = false;
+        for line in lib_rs.lines() {
+            let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]" {
+                break;
+            }
+            if trimmed.starts_with("#[wasm_bindgen") {
+                armed = true;
+                continue;
+            }
+            if !armed {
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[") {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("pub fn ") {
+                if let Some(name) = rest
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .filter(|s| !s.is_empty())
+                {
+                    exports.push(name.to_string());
+                }
+            }
+            armed = false;
+        }
+
+        assert!(
+            !exports.is_empty(),
+            "expected at least one #[wasm_bindgen] pub fn in src/lib.rs"
+        );
+        for required in [
+            "preview",
+            "models",
+            "inspect_prompt_cache",
+            "fix_prompt_cache_payload",
+        ] {
+            assert!(
+                exports.iter().any(|e| e == required),
+                "expected #[wasm_bindgen] pub fn `{required}` in src/lib.rs, found {exports:?}"
+            );
+        }
+
+        let dts_path = manifest_dir.join("pkg/tt_preview_wasm.d.ts");
+        if !dts_path.exists() {
+            // `crates/preview-wasm/pkg/.gitignore` ignores built wasm artifacts in
+            // fresh CI checkouts unless `pkg/` is built or checked in; skip the
+            // generated-bundle check only when `pkg/tt_preview_wasm.d.ts` is absent.
+            return;
+        }
+
+        let pkg_dts = std::fs::read_to_string(&dts_path)
+            .expect("read crates/preview-wasm/pkg/tt_preview_wasm.d.ts");
+        let pkg_js = std::fs::read_to_string(manifest_dir.join("pkg/tt_preview_wasm.js"))
+            .expect("read crates/preview-wasm/pkg/tt_preview_wasm.js");
+        let wasm_meta = std::fs::metadata(manifest_dir.join("pkg/tt_preview_wasm_bg.wasm"))
+            .expect("stat crates/preview-wasm/pkg/tt_preview_wasm_bg.wasm");
+
+        assert!(
+            wasm_meta.len() > 0 && wasm_meta.len() < 3_200_000,
+            "pkg/tt_preview_wasm_bg.wasm size ({} bytes) must be non-empty and < 3.20 MB",
+            wasm_meta.len()
+        );
+
+        for name in &exports {
+            let sig = format!("export function {name}(");
+            assert!(
+                pkg_dts.contains(&sig),
+                "pkg/tt_preview_wasm.d.ts is missing `{sig}` — rebuild crates/preview-wasm/pkg with wasm-bindgen + wasm-opt"
+            );
+            assert!(
+                pkg_js.contains(&sig),
+                "pkg/tt_preview_wasm.js is missing `{sig}` — rebuild crates/preview-wasm/pkg with wasm-bindgen + wasm-opt"
+            );
+        }
+    }
 }

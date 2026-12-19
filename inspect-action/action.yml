@@ -54,7 +54,7 @@ inputs:
     # is mirrored in source-build-contract.json and the shipped examples; CI
     # rejects drift. A full commit SHA is immutable even if a branch or
     # lightweight tag is later force-pushed.
-    default: f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
+    default: 3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
   cli-package:
     description: >-
       Cargo package built in source-build mode (`tt-inspect-cli` for the fast,
@@ -63,7 +63,7 @@ inputs:
     default: tt-inspect-cli
   release-tag:
     description: >-
-      Optional GitHub Release tag (e.g. `inspect-v0.7.0`) serving prebuilt
+      Optional GitHub Release tag (e.g. `inspect-v0.8.0`) serving prebuilt
       `tt-inspect` binaries for ~2s CI installs. Requires `release-sha256` to
       fail closed on archive verification.
     required: false
@@ -120,6 +120,17 @@ inputs:
       inline PR diff annotations with zero GitHub Advanced Security (GHAS)
       license required. Never fails the cost-diff gate, and skips gracefully if
       an older pinned CLI does not support `--format json`.
+    required: false
+    default: 'true'
+  changed-only:
+    description: >-
+      When `true` and a base git ref is available (the PR base SHA on
+      `pull_request` events or an explicit `base-ref`), pass
+      `--changed-only <base-ref>` to static-analysis findings, inline PR
+      annotations, `--fix-dry-run` diff previews, and SARIF scans so results
+      stay laser-focused on lines touched in the PR. Set to `false` to scan the
+      entire `path`. Falls back gracefully if an older pinned CLI does not yet
+      support `--changed-only`.
     required: false
     default: 'true'
 
@@ -239,6 +250,7 @@ runs:
         BUDGET_FILE: ${{ inputs.budget-file }}
         INCLUDE_FINDINGS: ${{ inputs.include-findings }}
         INCLUDE_FIX_PREVIEW: ${{ inputs.include-fix-preview }}
+        CHANGED_ONLY: ${{ inputs.changed-only }}
       run: |
         set -euo pipefail
 
@@ -249,6 +261,13 @@ runs:
           base="${PR_BASE_SHA:-HEAD}"
         fi
         echo "base-ref=$base" >> "$GITHUB_OUTPUT"
+
+        # Scope static-analysis findings and fix previews to PR-touched lines
+        # when changed-only is enabled and a non-HEAD base ref is available.
+        changed_args=()
+        if [ "$CHANGED_ONLY" = "true" ] && [ -n "$base" ] && [ "$base" != "HEAD" ]; then
+          changed_args=(--changed-only "$base")
+        fi
 
         report="$(mktemp -t tt-cost-diff.XXXXXX.md)"
         echo "report-file=$report" >> "$GITHUB_OUTPUT"
@@ -286,14 +305,21 @@ runs:
         echo "cost-gate=$gate" >> "$GITHUB_OUTPUT"
 
         # Optional static-analysis findings summary (never gates the cost-diff check,
-        # and degrades gracefully if an older pinned CLI lacks `--format markdown`).
+        # and degrades gracefully if an older pinned CLI lacks `--format markdown` or
+        # `--changed-only`).
         findings_count=""
         if [ "$INCLUDE_FINDINGS" = "true" ]; then
           findings_md="$(mktemp -t tt-findings.XXXXXX.md)"
           findings_err="$(mktemp -t tt-findings-err.XXXXXX.log)"
           set +e
-          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color > "$findings_md" 2> "$findings_err"
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color "${changed_args[@]}" > "$findings_md" 2> "$findings_err"
           findings_rc=$?
+          if [ "${#changed_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--changed-only|unrecognized.*--changed-only" "$findings_err"; then
+            echo "::notice::Installed CLI does not support --changed-only; falling back to full-path findings scan."
+            changed_args=()
+            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color > "$findings_md" 2> "$findings_err"
+            findings_rc=$?
+          fi
           set -e
           if [ ! -s "$findings_md" ] || grep -qiE "unexpected argument|unknown --format|unrecognized" "$findings_err"; then
             echo "::notice::Skipping static-analysis findings summary: installed CLI exited $findings_rc without markdown output."
@@ -329,8 +355,13 @@ runs:
           fix_diff="$(mktemp -t tt-fix-preview.XXXXXX.diff)"
           fix_err="$(mktemp -t tt-fix-preview-err.XXXXXX.log)"
           set +e
-          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color > "$fix_diff" 2> "$fix_err"
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color "${changed_args[@]}" > "$fix_diff" 2> "$fix_err"
           fix_rc=$?
+          if [ "${#changed_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--changed-only|unrecognized.*--changed-only" "$fix_err"; then
+            changed_args=()
+            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color > "$fix_diff" 2> "$fix_err"
+            fix_rc=$?
+          fi
           set -e
           if grep -qiE "unexpected argument|unrecognized" "$fix_err"; then
             echo "::notice::Skipping auto-fix preview: installed CLI exited $fix_rc without --fix-dry-run support."
@@ -413,6 +444,8 @@ runs:
       shell: bash
       env:
         SCAN_PATH: ${{ inputs.path }}
+        CHANGED_ONLY: ${{ inputs.changed-only }}
+        BASE_REF: ${{ steps.run.outputs.base-ref }}
       run: |
         set -euo pipefail
 
@@ -420,12 +453,21 @@ runs:
         findings_err="$(mktemp -t tt-annotations-err.XXXXXX.log)"
         trap 'rm -f "$findings_json" "$findings_err"' EXIT
 
+        changed_args=()
+        if [ "$CHANGED_ONLY" = "true" ] && [ -n "$BASE_REF" ] && [ "$BASE_REF" != "HEAD" ]; then
+          changed_args=(--changed-only "$BASE_REF")
+        fi
+
         # Run static-analysis rules in JSON mode without gating the job so
         # private repos receive native inline PR diff annotations (zero GHAS
         # license required) while the cost-diff gate verdict stays independent.
         set +e
-        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color > "$findings_json" 2> "$findings_err"
+        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color "${changed_args[@]}" > "$findings_json" 2> "$findings_err"
         ann_rc=$?
+        if [ "${#changed_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--changed-only|unrecognized.*--changed-only" "$findings_err"; then
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color > "$findings_json" 2> "$findings_err"
+          ann_rc=$?
+        fi
         set -e
 
         if [ ! -s "$findings_json" ] || grep -qiE "unexpected argument|unknown --format|unrecognized" "$findings_err"; then
@@ -572,10 +614,19 @@ runs:
       env:
         SCAN_PATH: ${{ inputs.path }}
         SARIF_FAIL_ON: ${{ inputs.sarif-fail-on }}
+        CHANGED_ONLY: ${{ inputs.changed-only }}
+        BASE_REF: ${{ steps.run.outputs.base-ref }}
       run: |
         set -euo pipefail
         sarif_file="$(mktemp -t tt-inspect.XXXXXX.sarif)"
+        sarif_err="$(mktemp -t tt-inspect-sarif-err.XXXXXX.log)"
+        trap 'rm -f "$sarif_err"' EXIT
         echo "sarif-file=$sarif_file" >> "$GITHUB_OUTPUT"
+
+        changed_args=()
+        if [ "$CHANGED_ONLY" = "true" ] && [ -n "$BASE_REF" ] && [ "$BASE_REF" != "HEAD" ]; then
+          changed_args=(--changed-only "$BASE_REF")
+        fi
 
         # Generate SARIF WITHOUT gating so a genuine setup error fails this step
         # loudly rather than being mistaken for "findings found". The findings
@@ -583,7 +634,19 @@ runs:
         # the SARIF that was uploaded. `--format sarif` prints SARIF 2.1.0 to
         # stdout; we redirect it to the file. (Stdout is clean: the CLI silences
         # its startup log line for machine-readable stdout output.)
-        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical > "$sarif_file"
+        set +e
+        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical "${changed_args[@]}" > "$sarif_file" 2> "$sarif_err"
+        sarif_rc=$?
+        if [ "${#changed_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--changed-only|unrecognized.*--changed-only" "$sarif_err"; then
+          echo "::notice::Installed CLI does not support --changed-only; falling back to full-path SARIF scan."
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical > "$sarif_file" 2> "$sarif_err"
+          sarif_rc=$?
+        fi
+        set -e
+        if [ "$sarif_rc" -ne 0 ] && [ ! -s "$sarif_file" ]; then
+          cat "$sarif_err" >&2 || true
+          exit "$sarif_rc"
+        fi
 
         # Decide the findings gate from the SARIF result levels. With the
         # severity→level mapping (critical/high→error, medium→warning, low→note),

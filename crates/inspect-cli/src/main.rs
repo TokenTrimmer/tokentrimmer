@@ -5,19 +5,19 @@
 //! dependencies — so CI checks install and execute in seconds.
 //!
 //! Accepts `tt-inspect <path> [flags]`, `tt-inspect inspect <path> [flags]`
-//! (drop-in compatible with `tt inspect ...` invocations), and
+//! (drop-in compatible with `tt inspect ...` invocations),
+//! `tt-inspect lsp` (real-time IDE Language Server over stdio), and
 //! `tt-inspect init [flags]` (1-command CI & budget scaffolder).
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
 
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use tt_inspect_cli::fix::{
-    fix_paths_with_options, format_dry_run_output, format_fix_summary, sarif_fixes_from_report,
-    FixMode, FixOptions,
+    format_dry_run_output, format_fix_summary, sarif_fixes_from_report, FixMode, FixOptions,
 };
+use tt_inspect_cli::git_diff::{fix_paths_scoped, scan_paths_scoped, DiffTarget, GitDiffScope};
 use tt_inspect_cli::init::{InitOptions, ProviderChoice, RepoVisibility};
 use tt_inspect_core::Severity;
 
@@ -26,7 +26,7 @@ use tt_inspect_core::Severity;
     name = "tt-inspect",
     version,
     about = "Scan codebases for LLM token waste and gate PRs on projected model cost diffs.",
-    after_help = "Subcommands:\n  tt-inspect init [OPTIONS]    Scaffold .tokentrimmer/budgets.toml, GitHub Actions workflow, and optional .pre-commit-config.yaml\n  tt-inspect inspect [PATH...] Alias for `tt-inspect [PATH...]` (drop-in parity with `tt inspect`)"
+    after_help = "Subcommands:\n  tt-inspect lsp               Start the real-time IDE Language Server (JSON-RPC 2.0 over stdio)\n  tt-inspect init [OPTIONS]    Scaffold .tokentrimmer/budgets.toml, GitHub Actions workflow, and optional .pre-commit-config.yaml\n  tt-inspect inspect [PATH...] Alias for `tt-inspect [PATH...]` (drop-in parity with `tt inspect`)"
 )]
 struct Args {
     /// Path(s) to scan (rule mode) or to scope the diff to (`--cost-diff` mode).
@@ -86,10 +86,44 @@ struct Args {
     )]
     default_max_tokens: Option<u32>,
 
+    /// Incremental git-diff mode: scan only files touched relative to `<REF>`
+    /// and keep only findings on added/modified lines (`git diff -U0`).
+    #[arg(
+        long,
+        value_name = "REF",
+        conflicts_with_all = ["cost_diff", "changed_files_only", "staged"]
+    )]
+    changed_only: Option<String>,
+
+    /// Incremental git-diff mode: scan only files added/copied/modified/renamed
+    /// relative to `<REF>`, keeping all findings in those touched files.
+    #[arg(
+        long,
+        value_name = "REF",
+        conflicts_with_all = ["cost_diff", "changed_only", "staged"]
+    )]
+    changed_files_only: Option<String>,
+
+    /// Incremental git-diff mode for pre-commit: scan only staged files and
+    /// keep only findings on staged added/modified lines (`git diff --cached -U0`).
+    #[arg(
+        long,
+        conflicts_with_all = ["cost_diff", "changed_only", "changed_files_only"]
+    )]
+    staged: bool,
+
     /// Accepted for parity with `tt inspect --no-color`.
     #[arg(long)]
     no_color: bool,
 }
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tt-inspect lsp",
+    version,
+    about = "Run the real-time TokenTrimmer Inspect Language Server (LSP) over stdio."
+)]
+struct LspArgs {}
 
 fn parse_positive_u32(raw: &str) -> Result<u32, String> {
     let val: u32 = raw
@@ -245,29 +279,7 @@ fn resolve_paths(paths: &[String]) -> Vec<String> {
     }
 }
 
-fn scan_paths(paths: &[PathBuf]) -> Vec<tt_inspect_core::Finding> {
-    let mut engine = tt_inspect_core::Engine::new();
-    for rule in tt_inspect_rules_tier1::all_rules() {
-        engine.add_rule(rule);
-    }
-    let mut findings = Vec::new();
-    let mut seen: HashSet<(String, u32, String)> = HashSet::new();
-    for path in paths {
-        for f in engine.scan(path) {
-            if seen.insert((f.file.clone(), f.line, f.rule_id.clone())) {
-                findings.push(f);
-            }
-        }
-    }
-    findings.sort_by(|a, b| {
-        a.file
-            .cmp(&b.file)
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.rule_id.cmp(&b.rule_id))
-    });
-    findings
-}
-
+#[allow(clippy::too_many_arguments)]
 fn run_inspect(
     paths: &[String],
     fail_on: &str,
@@ -276,14 +288,18 @@ fn run_inspect(
     fix: bool,
     fix_dry_run: bool,
     default_max_tokens: Option<u32>,
+    diff_target: Option<&DiffTarget>,
 ) -> anyhow::Result<()> {
     let resolved = resolve_paths(paths);
     let path_bufs: Vec<PathBuf> = resolved.iter().map(PathBuf::from).collect();
     let out_format = inspect_output_format(format, output)?;
     let fix_opts = FixOptions { default_max_tokens };
+    let diff_scope = diff_target
+        .map(|target| GitDiffScope::collect(&path_bufs, target))
+        .transpose()?;
 
     if fix_dry_run {
-        let report = fix_paths_with_options(&path_bufs, FixMode::DryRun, fix_opts)?;
+        let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::DryRun, fix_opts)?;
         let out_text = if out_format == OutputFormat::Sarif {
             let sarif_fixes = sarif_fixes_from_report(&report);
             tt_inspect_core::output::format_sarif_with_fixes(&report.initial_findings, &sarif_fixes)
@@ -305,11 +321,11 @@ fn run_inspect(
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
     let findings = if fix {
-        let report = fix_paths_with_options(&path_bufs, FixMode::Apply, fix_opts)?;
+        let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::Apply, fix_opts)?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
-        scan_paths(&path_bufs)
+        scan_paths_scoped(&path_bufs, diff_scope.as_ref())
     };
     let formatted = match out_format {
         OutputFormat::Json => tt_inspect_core::output::format_json(&findings),
@@ -501,11 +517,51 @@ fn init_argv_if_requested(raw: &[String]) -> Option<Vec<String>> {
     }
 }
 
+fn lsp_argv_if_requested(raw: &[String]) -> Option<Vec<String>> {
+    if raw.get(1).is_some_and(|arg| arg == "lsp") {
+        let mut out = Vec::with_capacity(raw.len().saturating_sub(1));
+        out.push("tt-inspect lsp".to_string());
+        out.extend(raw.iter().skip(2).cloned());
+        Some(out)
+    } else if raw.get(1).is_some_and(|arg| arg == "inspect")
+        && raw.get(2).is_some_and(|arg| arg == "lsp")
+    {
+        let mut out = Vec::with_capacity(raw.len().saturating_sub(2));
+        out.push("tt-inspect lsp".to_string());
+        out.extend(raw.iter().skip(3).cloned());
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn resolve_diff_target(
+    changed_only: Option<&str>,
+    changed_files_only: Option<&str>,
+    staged: bool,
+) -> Option<DiffTarget> {
+    if staged {
+        Some(DiffTarget::Staged)
+    } else if let Some(base_ref) = changed_only {
+        Some(DiffTarget::ChangedLines {
+            base_ref: base_ref.to_string(),
+        })
+    } else {
+        changed_files_only.map(|base_ref| DiffTarget::ChangedFilesOnly {
+            base_ref: base_ref.to_string(),
+        })
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let raw: Vec<String> = std::env::args().collect();
     if let Some(init_argv) = init_argv_if_requested(&raw) {
         let init_args = InitArgs::parse_from(init_argv);
         return run_init(&init_args);
+    }
+    if let Some(lsp_argv) = lsp_argv_if_requested(&raw) {
+        let _lsp_args = LspArgs::parse_from(lsp_argv);
+        return tt_inspect_cli::lsp::run_stdio();
     }
 
     let args = Args::parse_from(normalize_inspect_argv(raw));
@@ -518,6 +574,11 @@ fn main() -> anyhow::Result<()> {
             args.budget_file.as_deref(),
         )
     } else {
+        let diff_target = resolve_diff_target(
+            args.changed_only.as_deref(),
+            args.changed_files_only.as_deref(),
+            args.staged,
+        );
         run_inspect(
             &args.paths,
             &args.fail_on,
@@ -526,6 +587,7 @@ fn main() -> anyhow::Result<()> {
             args.fix,
             args.fix_dry_run,
             args.default_max_tokens,
+            diff_target.as_ref(),
         )
     }
 }
@@ -807,6 +869,7 @@ resp = client.chat.completions.create(
             false,
             false,
             None,
+            None,
         )
         .unwrap();
         let html = std::fs::read_to_string(&html_out).unwrap();
@@ -821,6 +884,7 @@ resp = client.chat.completions.create(
             Some("badge"),
             false,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -839,6 +903,7 @@ resp = client.chat.completions.create(
             false,
             false,
             None,
+            None,
         )
         .unwrap();
         let svg = std::fs::read_to_string(&svg_out).unwrap();
@@ -854,6 +919,7 @@ resp = client.chat.completions.create(
             false,
             true,
             None,
+            None,
         )
         .unwrap();
         let sarif: serde_json::Value =
@@ -865,5 +931,63 @@ resp = client.chat.completions.create(
             .expect("model-deprecated result present");
         assert_eq!(dep["properties"]["autofixable"], true);
         assert_eq!(dep["fixes"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cli_dispatches_lsp_and_parses_incremental_diff_flags() {
+        let lsp_raw = vec!["tt-inspect".to_string(), "lsp".to_string()];
+        let lsp_argv = lsp_argv_if_requested(&lsp_raw).expect("must detect lsp");
+        assert!(LspArgs::try_parse_from(lsp_argv).is_ok());
+
+        let compat_lsp_raw = vec![
+            "tt-inspect".to_string(),
+            "inspect".to_string(),
+            "lsp".to_string(),
+        ];
+        let compat_argv = lsp_argv_if_requested(&compat_lsp_raw).expect("must detect inspect lsp");
+        assert!(LspArgs::try_parse_from(compat_argv).is_ok());
+
+        let changed_raw: Vec<String> = ["tt-inspect", ".", "--changed-only", "origin/main"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed = Args::try_parse_from(normalize_inspect_argv(changed_raw)).unwrap();
+        assert_eq!(parsed.changed_only.as_deref(), Some("origin/main"));
+        assert_eq!(
+            resolve_diff_target(
+                parsed.changed_only.as_deref(),
+                parsed.changed_files_only.as_deref(),
+                parsed.staged
+            ),
+            Some(DiffTarget::ChangedLines {
+                base_ref: "origin/main".to_string()
+            })
+        );
+
+        let files_raw: Vec<String> = ["tt-inspect", "--changed-files-only", "HEAD~1", "--fix"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_files = Args::try_parse_from(normalize_inspect_argv(files_raw)).unwrap();
+        assert_eq!(parsed_files.changed_files_only.as_deref(), Some("HEAD~1"));
+        assert!(parsed_files.fix);
+
+        let staged_raw: Vec<String> = ["tt-inspect", "--staged", "--format", "json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_staged = Args::try_parse_from(normalize_inspect_argv(staged_raw)).unwrap();
+        assert!(parsed_staged.staged);
+        assert_eq!(
+            resolve_diff_target(None, None, parsed_staged.staged),
+            Some(DiffTarget::Staged)
+        );
+
+        // Mutually exclusive diff modes fail cleanly.
+        let conflict: Vec<String> = ["tt-inspect", "--staged", "--changed-only", "HEAD"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(Args::try_parse_from(normalize_inspect_argv(conflict)).is_err());
     }
 }

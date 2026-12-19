@@ -56,6 +56,24 @@
 //!     `prompt_cache_retention="24h"` (Python) or
 //!     `prompt_cache_retention: "24h"` (TS/JS) into eligible OpenAI calls with
 //!     large static system/instructions prompts (`>= 4,096` tokens).
+//! 16. `openai-reasoning-deprecated-max-tokens`: AST key/kwarg rename
+//!     `max_tokens` → `max_completion_tokens` on OpenAI reasoning and GPT-5/6
+//!     `chat.completions.create` calls.
+//! 17. `vercel-ai-unbounded-tool-steps`: clamps excessive literal
+//!     `maxSteps > 25` → `10`, or inserts `maxSteps: 10` on unambiguous Vercel
+//!     AI SDK `generateText`/`streamText` options object literals.
+//! 18. `vercel-ai-anthropic-cache-missing`: inserts
+//!     `providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } }`
+//!     (or merges `cacheControl` into an inline `providerOptions` object) on
+//!     unambiguous Vercel AI SDK Anthropic calls.
+//! 19. `langgraph-recursion-limit-unbounded`: clamps excessive literal
+//!     `recursion_limit` / `recursionLimit` (`> 50`) → `25` on LangGraph calls,
+//!     and inserts `max_iterations=15` (Python) / `maxIterations: 15` (TS/JS)
+//!     on `AgentExecutor(...)` calls.
+//! 20. `gemini-cached-content-excessive-ttl`: clamps literal string `ttl`
+//!     (`"86400s"` → `"3600s"`) / `timedelta` (`hours=1`) or inserts
+//!     `ttl="3600s"` (Python) / `ttl: "3600s"` (TS/JS) inside Gemini
+//!     `caches.create` / `CachedContent.create` calls.
 //!
 //! Opt-in autofixer (only active when `--default-max-tokens <N>` is passed):
 //! - `output-no-max-tokens`: inserts `max_tokens` (Anthropic),
@@ -84,7 +102,7 @@ use tt_inspect_core::parse::parse_cached;
 use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Engine, Finding, Language};
 
-/// Rule IDs with default deterministic autofix support (15 rules).
+/// Rule IDs with default deterministic autofix support (20 rules).
 pub const SUPPORTED_AUTOFIX_RULES: &[&str] = AUTOFIXABLE_RULE_IDS;
 
 const RULE_OPENAI_CACHE_KEY: &str = "cache-openai-prompt-cache-key-missing";
@@ -103,10 +121,22 @@ const RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE: &str = "openai-stream-missing-in
 const RULE_MODEL_THINKING_BUDGET_EXCESSIVE: &str = "model-thinking-budget-excessive";
 const RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE: &str =
     "cache-openai-prompt-cache-retention-eligible";
+const RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS: &str = "openai-reasoning-deprecated-max-tokens";
+const RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS: &str = "vercel-ai-unbounded-tool-steps";
+const RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING: &str = "vercel-ai-anthropic-cache-missing";
+const RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED: &str = "langgraph-recursion-limit-unbounded";
+const RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL: &str = "gemini-cached-content-excessive-ttl";
 const RULE_OUTPUT_NO_MAX_TOKENS: &str = "output-no-max-tokens";
 
 const EXCESSIVE_THINKING_BUDGET_THRESHOLD: u64 = 16_000;
 const CLAMPED_THINKING_BUDGET_LITERAL: &str = "8192";
+const MAX_SAFE_VERCEL_TOOL_STEPS: u64 = 25;
+const CLAMPED_VERCEL_TOOL_STEPS_LITERAL: &str = "10";
+const MAX_SAFE_LANGGRAPH_RECURSION_LIMIT: u64 = 50;
+const CLAMPED_LANGGRAPH_RECURSION_LIMIT_LITERAL: &str = "25";
+const DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS: &str = "15";
+const MAX_SAFE_GEMINI_CACHE_TTL_SECS: f64 = 3_600.0;
+const CLAMPED_GEMINI_CACHE_TTL_STR: &str = "3600s";
 
 const MAX_ANTHROPIC_BREAKPOINTS: usize = 4;
 const DIFF_CONTEXT_LINES: usize = 3;
@@ -407,7 +437,9 @@ fn rescan_in_memory(
 fn rule_fix_priority(rule_id: &str) -> u8 {
     match rule_id {
         RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT => 0,
-        RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE | RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE => 2,
+        RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE
+        | RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE
+        | RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING => 2,
         RULE_OUTPUT_NO_MAX_TOKENS => 3,
         RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL => 4,
         _ => 1,
@@ -763,6 +795,95 @@ pub fn fix_source_with_options(
             }
             RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE => {
                 match plan_openai_prompt_cache_retention_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                    &candidate_edits,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS => {
+                match plan_openai_reasoning_deprecated_max_tokens_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS => {
+                match plan_vercel_ai_unbounded_tool_steps_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                    &candidate_edits,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING => {
+                match plan_vercel_ai_anthropic_cache_missing_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                    &candidate_edits,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED => {
+                match plan_langgraph_recursion_limit_unbounded_fix(
+                    &tree,
+                    source,
+                    language,
+                    finding,
+                    &mut handled_calls,
+                    &candidate_edits,
+                ) {
+                    Ok(edits) => candidate_edits.extend(edits),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL => {
+                match plan_gemini_cached_content_excessive_ttl_fix(
                     source,
                     language,
                     finding,
@@ -4961,6 +5082,1033 @@ fn plan_openai_prompt_cache_retention_fix<'a>(
 }
 
 // ---------------------------------------------------------------------------
+// Autofixer 16: openai-reasoning-deprecated-max-tokens
+// ---------------------------------------------------------------------------
+
+fn plan_openai_reasoning_deprecated_max_tokens_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && c.callee.ends_with("chat.completions.create")
+                && !handled.contains(&(
+                    RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && c.callee.ends_with("chat.completions.create")
+                    && !handled.contains(&(
+                        RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate OpenAI chat.completions.create call node in AST".to_string()
+        })?;
+
+    // Guard: do not rename if `max_completion_tokens` is already present.
+    if let Some((_, _, val_opt)) =
+        find_call_named_arg(source, call.node, language, "max_completion_tokens")
+    {
+        if val_opt.is_none_or(|v| !is_nullish_literal(v, source, language)) {
+            return Err("max_completion_tokens already present on call".to_string());
+        }
+    }
+
+    let Some((_, entry_node, val_opt)) =
+        find_call_named_arg(source, call.node, language, "max_tokens")
+    else {
+        return Err("could not locate inline `max_tokens` argument on call".to_string());
+    };
+
+    if let Some(val) = val_opt {
+        if is_nullish_literal(val, source, language) {
+            return Err("`max_tokens` is nullish; skipping".to_string());
+        }
+    }
+
+    let edit = match entry_node.kind() {
+        "keyword_argument" => {
+            let name_node = entry_node
+                .child_by_field_name("name")
+                .ok_or_else(|| "keyword_argument missing name node".to_string())?;
+            TextEdit {
+                start: name_node.start_byte(),
+                end: name_node.end_byte(),
+                replacement: "max_completion_tokens".to_string(),
+                rule_id: RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS.to_string(),
+                description: "rename max_tokens to max_completion_tokens".to_string(),
+            }
+        }
+        "pair" => {
+            let key_node = entry_node
+                .child_by_field_name("key")
+                .ok_or_else(|| "pair missing key node".to_string())?;
+            let replacement = if key_node.kind() == "string" {
+                replace_string_preserving_quotes(source, key_node, "max_completion_tokens")?
+            } else {
+                "max_completion_tokens".to_string()
+            };
+            TextEdit {
+                start: key_node.start_byte(),
+                end: key_node.end_byte(),
+                replacement,
+                rule_id: RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS.to_string(),
+                description: "rename max_tokens to max_completion_tokens".to_string(),
+            }
+        }
+        "shorthand_property_identifier" => TextEdit {
+            start: entry_node.start_byte(),
+            end: entry_node.end_byte(),
+            replacement: "max_completion_tokens: max_tokens".to_string(),
+            rule_id: RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS.to_string(),
+            description: "rename shorthand max_tokens to max_completion_tokens: max_tokens"
+                .to_string(),
+        },
+        _ => {
+            return Err(format!(
+                "unsupported AST node `{}` for max_tokens rename",
+                entry_node.kind()
+            ));
+        }
+    };
+
+    handled.insert((
+        RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 17: vercel-ai-unbounded-tool-steps
+// ---------------------------------------------------------------------------
+
+fn is_vercel_ai_text_callee(callee: &str) -> bool {
+    callee == "generateText"
+        || callee.ends_with(".generateText")
+        || callee == "streamText"
+        || callee.ends_with(".streamText")
+}
+
+fn vercel_call_options_object<'a>(call: Node<'a>) -> Result<Node<'a>, String> {
+    let args = call
+        .child_by_field_name("arguments")
+        .ok_or_else(|| "Vercel AI call missing arguments node".to_string())?;
+    let first_arg = non_comment_named_children(args)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Vercel AI call has no arguments".to_string())?;
+    let opts = unwrap_ts_wrappers(first_arg);
+    if opts.kind() != "object" {
+        return Err("first argument is not an inline options object literal; skipping".to_string());
+    }
+    if non_comment_named_children(opts)
+        .iter()
+        .any(|p| p.kind() == "spread_element")
+    {
+        return Err("options object contains spread element; skipping for safety".to_string());
+    }
+    Ok(opts)
+}
+
+fn plan_vercel_ai_unbounded_tool_steps_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<TextEdit, String> {
+    if !matches!(language, Language::Typescript | Language::Javascript) {
+        return Err("vercel-ai-unbounded-tool-steps only applies to TS/JS".to_string());
+    }
+
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_vercel_ai_text_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && is_vercel_ai_text_callee(c.callee)
+                    && !handled.contains(&(
+                        RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate Vercel AI generateText/streamText call node in AST".to_string()
+        })?;
+
+    let opts = vercel_call_options_object(call.node)?;
+
+    let edit = match find_map_pair(opts, source, "maxSteps") {
+        Some((_, Some(val))) => {
+            let inner = unwrap_ts_wrappers(val);
+            if let Some(steps) = parse_unsigned_int_literal(inner, source, language) {
+                if steps > MAX_SAFE_VERCEL_TOOL_STEPS {
+                    TextEdit {
+                        start: inner.start_byte(),
+                        end: inner.end_byte(),
+                        replacement: CLAMPED_VERCEL_TOOL_STEPS_LITERAL.to_string(),
+                        rule_id: RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS.to_string(),
+                        description: format!(
+                            "clamp maxSteps from {steps} to {CLAMPED_VERCEL_TOOL_STEPS_LITERAL}"
+                        ),
+                    }
+                } else {
+                    return Err("maxSteps is already <= 25".to_string());
+                }
+            } else if is_nullish_literal(inner, source, language) {
+                TextEdit {
+                    start: inner.start_byte(),
+                    end: inner.end_byte(),
+                    replacement: CLAMPED_VERCEL_TOOL_STEPS_LITERAL.to_string(),
+                    rule_id: RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS.to_string(),
+                    description: format!(
+                        "replace nullish maxSteps with {CLAMPED_VERCEL_TOOL_STEPS_LITERAL}"
+                    ),
+                }
+            } else {
+                return Err("non-literal maxSteps expression; skipping for safety".to_string());
+            }
+        }
+        Some((_, None)) => {
+            return Err("shorthand maxSteps is dynamic; skipping for safety".to_string());
+        }
+        None => {
+            if let Some((_, stop_val_opt)) = find_map_pair(opts, source, "stopWhen") {
+                if stop_val_opt.is_none_or(|v| !is_nullish_literal(v, source, language)) {
+                    return Err("stopWhen is already configured on call".to_string());
+                }
+            }
+            let preferred_anchor = find_map_pair(opts, source, "tools").map(|(entry, _)| entry);
+            choose_non_overlapping_container_insert(
+                source,
+                opts,
+                language,
+                preferred_anchor,
+                &format!("maxSteps: {CLAMPED_VERCEL_TOOL_STEPS_LITERAL}"),
+                existing_edits,
+                RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS,
+                format!("add maxSteps: {CLAMPED_VERCEL_TOOL_STEPS_LITERAL}"),
+            )?
+        }
+    };
+
+    handled.insert((
+        RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 18: vercel-ai-anthropic-cache-missing
+// ---------------------------------------------------------------------------
+
+fn plan_vercel_ai_anthropic_cache_missing_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<TextEdit, String> {
+    if !matches!(language, Language::Typescript | Language::Javascript) {
+        return Err("vercel-ai-anthropic-cache-missing only applies to TS/JS".to_string());
+    }
+
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_vercel_ai_text_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && is_vercel_ai_text_callee(c.callee)
+                    && !handled.contains(&(
+                        RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate Vercel AI generateText/streamText call node in AST".to_string()
+        })?;
+
+    let opts = vercel_call_options_object(call.node)?;
+
+    let edit = match find_map_pair(opts, source, "providerOptions") {
+        None => {
+            let preferred_anchor = find_map_pair(opts, source, "model").map(|(entry, _)| entry);
+            choose_non_overlapping_container_insert(
+                source,
+                opts,
+                language,
+                preferred_anchor,
+                r#"providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } }"#,
+                existing_edits,
+                RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING,
+                "add providerOptions.anthropic.cacheControl ephemeral breakpoint".to_string(),
+            )?
+        }
+        Some((_, None)) => {
+            return Err("shorthand providerOptions is dynamic; skipping".to_string());
+        }
+        Some((_, Some(po_val))) => {
+            let po_inner = unwrap_ts_wrappers(po_val);
+            if is_nullish_literal(po_inner, source, language) {
+                TextEdit {
+                    start: po_inner.start_byte(),
+                    end: po_inner.end_byte(),
+                    replacement: r#"{ anthropic: { cacheControl: { type: "ephemeral" } } }"#
+                        .to_string(),
+                    rule_id: RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING.to_string(),
+                    description:
+                        "replace nullish providerOptions with anthropic.cacheControl ephemeral"
+                            .to_string(),
+                }
+            } else if po_inner.kind() == "object"
+                && !non_comment_named_children(po_inner)
+                    .iter()
+                    .any(|p| p.kind() == "spread_element")
+            {
+                match find_map_pair(po_inner, source, "anthropic") {
+                    None => insert_entry_at_container_end(
+                        source,
+                        po_inner,
+                        language,
+                        r#"anthropic: { cacheControl: { type: "ephemeral" } }"#,
+                        RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING,
+                        "add anthropic.cacheControl to providerOptions".to_string(),
+                    )?,
+                    Some((_, None)) => {
+                        return Err(
+                            "shorthand providerOptions.anthropic is dynamic; skipping".to_string()
+                        );
+                    }
+                    Some((_, Some(anth_val))) => {
+                        let anth_inner = unwrap_ts_wrappers(anth_val);
+                        if is_nullish_literal(anth_inner, source, language) {
+                            TextEdit {
+                                start: anth_inner.start_byte(),
+                                end: anth_inner.end_byte(),
+                                replacement: r#"{ cacheControl: { type: "ephemeral" } }"#
+                                    .to_string(),
+                                rule_id: RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING.to_string(),
+                                description:
+                                    "replace nullish providerOptions.anthropic with cacheControl"
+                                        .to_string(),
+                            }
+                        } else if anth_inner.kind() == "object"
+                            && !non_comment_named_children(anth_inner)
+                                .iter()
+                                .any(|p| p.kind() == "spread_element")
+                        {
+                            if find_map_pair(anth_inner, source, "cacheControl").is_some()
+                                || find_map_pair(anth_inner, source, "cache_control").is_some()
+                            {
+                                return Err(
+                                    "providerOptions.anthropic.cacheControl already present"
+                                        .to_string(),
+                                );
+                            }
+                            insert_entry_at_container_end(
+                                source,
+                                anth_inner,
+                                language,
+                                r#"cacheControl: { type: "ephemeral" }"#,
+                                RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING,
+                                "add cacheControl to providerOptions.anthropic".to_string(),
+                            )?
+                        } else {
+                            return Err(
+                                "providerOptions.anthropic is non-literal or spread; skipping"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            } else {
+                return Err("providerOptions is non-literal or spread; skipping".to_string());
+            }
+        }
+    };
+
+    handled.insert((
+        RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 19: langgraph-recursion-limit-unbounded
+// ---------------------------------------------------------------------------
+
+fn is_langgraph_exec_callee(callee: &str) -> bool {
+    callee.ends_with(".invoke")
+        || callee.ends_with(".ainvoke")
+        || callee.ends_with(".stream")
+        || callee.ends_with(".astream")
+}
+
+fn is_agent_executor_callee(callee: &str) -> bool {
+    callee == "AgentExecutor"
+        || callee.ends_with(".AgentExecutor")
+        || callee.ends_with("AgentExecutor.from_agent_and_tools")
+        || callee.ends_with("AgentExecutor.fromAgentAndTools")
+}
+
+fn collect_call_and_new_nodes<'a>(tree: &'a Tree, source: &'a str) -> Vec<CallNode<'a>> {
+    let src = source.as_bytes();
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        let callee_node = match node.kind() {
+            "call" | "call_expression" => node.child_by_field_name("function"),
+            "new_expression" => node.child_by_field_name("constructor"),
+            _ => None,
+        };
+        if let Some(func) = callee_node {
+            let callee = func.utf8_text(src).unwrap_or("");
+            out.push(CallNode {
+                node,
+                callee,
+                start_line: node.start_position().row as u32 + 1,
+                callee_end_line: func.end_position().row as u32 + 1,
+            });
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node<'a>> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    out.sort_by_key(|c| (c.node.start_byte(), c.node.end_byte()));
+    out
+}
+
+fn collect_excessive_recursion_limits<'a>(
+    call: Node<'a>,
+    source: &'a str,
+    language: Language,
+    out: &mut Vec<(Node<'a>, &'static str, u64)>,
+) {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return;
+    };
+    let top_children = non_comment_named_children(args);
+    let has_top_spread = match language {
+        Language::Python => top_children
+            .iter()
+            .any(|c| matches!(c.kind(), "list_splat" | "dictionary_splat")),
+        Language::Typescript | Language::Javascript => top_children.iter().any(|c| {
+            c.kind() == "spread_element"
+                || (c.kind() == "object"
+                    && non_comment_named_children(*c)
+                        .iter()
+                        .any(|p| p.kind() == "spread_element"))
+        }),
+        Language::Markdown => false,
+    };
+    if has_top_spread {
+        return;
+    }
+
+    let bytes = source.as_bytes();
+    let mut stack = vec![args];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "call" | "call_expression") {
+            if let Some(func) = node.child_by_field_name("function") {
+                if let Ok(callee) = func.utf8_text(bytes) {
+                    if is_langgraph_exec_callee(callee.trim()) {
+                        continue;
+                    }
+                }
+            }
+        }
+        if matches!(node.kind(), "dictionary" | "object")
+            && non_comment_named_children(node)
+                .iter()
+                .any(|c| matches!(c.kind(), "dictionary_splat" | "spread_element"))
+        {
+            continue;
+        }
+
+        match node.kind() {
+            "keyword_argument" if language == Language::Python => {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(bytes).ok())
+                    .map(str::trim)
+                {
+                    if let Some(key) = match name {
+                        "recursion_limit" => Some("recursion_limit"),
+                        "recursionLimit" => Some("recursionLimit"),
+                        _ => None,
+                    } {
+                        if let Some(val) = node.child_by_field_name("value") {
+                            let inner = unwrap_ts_wrappers(val);
+                            if let Some(limit) = parse_unsigned_int_literal(inner, source, language)
+                            {
+                                if limit > MAX_SAFE_LANGGRAPH_RECURSION_LIMIT {
+                                    out.push((inner, key, limit));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            "pair" => {
+                if let Some(key) = pair_key_name(node, source) {
+                    if let Some(matched_key) = match key {
+                        "recursion_limit" => Some("recursion_limit"),
+                        "recursionLimit" => Some("recursionLimit"),
+                        _ => None,
+                    } {
+                        if let Some(val) = node.child_by_field_name("value") {
+                            let inner = unwrap_ts_wrappers(val);
+                            if let Some(limit) = parse_unsigned_int_literal(inner, source, language)
+                            {
+                                if limit > MAX_SAFE_LANGGRAPH_RECURSION_LIMIT {
+                                    out.push((inner, matched_key, limit));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let children = non_comment_named_children(node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+}
+
+fn plan_langgraph_recursion_limit_unbounded_fix<'a>(
+    tree: &'a Tree,
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<Vec<TextEdit>, String> {
+    let calls = collect_call_and_new_nodes(tree, source);
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && ((c.node.kind() != "new_expression" && is_langgraph_exec_callee(c.callee))
+                    || is_agent_executor_callee(c.callee))
+                && !handled.contains(&(
+                    RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && ((c.node.kind() != "new_expression" && is_langgraph_exec_callee(c.callee))
+                        || is_agent_executor_callee(c.callee))
+                    && !handled.contains(&(
+                        RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate LangGraph or AgentExecutor call node in AST".to_string()
+        })?;
+
+    if call.node.kind() != "new_expression" && is_langgraph_exec_callee(call.callee) {
+        let mut targets = Vec::new();
+        collect_excessive_recursion_limits(call.node, source, language, &mut targets);
+        if targets.is_empty() {
+            return Err("no excessive literal recursion_limit (> 50) found; skipping".to_string());
+        }
+        handled.insert((
+            RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+            call.node.start_byte(),
+            call.node.end_byte(),
+        ));
+        return Ok(targets
+            .into_iter()
+            .map(|(val_node, param, old_val)| TextEdit {
+                start: val_node.start_byte(),
+                end: val_node.end_byte(),
+                replacement: CLAMPED_LANGGRAPH_RECURSION_LIMIT_LITERAL.to_string(),
+                rule_id: RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED.to_string(),
+                description: format!(
+                    "clamp {param} from {old_val} to {CLAMPED_LANGGRAPH_RECURSION_LIMIT_LITERAL}"
+                ),
+            })
+            .collect());
+    }
+
+    // Branch B: AgentExecutor(...) missing or nullish `max_iterations` / `maxIterations`.
+    for existing_key in ["max_iterations", "maxIterations"] {
+        if let Some((_, _, val_opt)) =
+            find_call_named_arg(source, call.node, language, existing_key)
+        {
+            if let Some(val) = val_opt {
+                let inner = unwrap_ts_wrappers(val);
+                if is_nullish_literal(inner, source, language) {
+                    handled.insert((
+                        RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+                        call.node.start_byte(),
+                        call.node.end_byte(),
+                    ));
+                    return Ok(vec![TextEdit {
+                        start: inner.start_byte(),
+                        end: inner.end_byte(),
+                        replacement: DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS.to_string(),
+                        rule_id: RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED.to_string(),
+                        description: format!(
+                            "replace nullish {existing_key} with {DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS}"
+                        ),
+                    }]);
+                }
+            }
+            return Err(format!("{existing_key} already set on AgentExecutor"));
+        }
+    }
+
+    let (container, is_map) = resolve_call_insert_container(call.node, language)?;
+    let (entry_text, desc) = match (language, is_map) {
+        (Language::Python, false) => (
+            format!("max_iterations={DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS}"),
+            format!("add max_iterations={DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS}"),
+        ),
+        (Language::Python, true) => {
+            let q = detect_python_dict_quote(container, source);
+            (
+                format!("{q}max_iterations{q}: {DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS}"),
+                format!("add \"max_iterations\": {DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS}"),
+            )
+        }
+        (Language::Typescript | Language::Javascript, _) => (
+            format!("maxIterations: {DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS}"),
+            format!("add maxIterations: {DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS}"),
+        ),
+        (Language::Markdown, _) => return Err("unsupported language".to_string()),
+    };
+
+    let edit = choose_non_overlapping_container_insert(
+        source,
+        container,
+        language,
+        None,
+        &entry_text,
+        existing_edits,
+        RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+        desc,
+    )?;
+
+    handled.insert((
+        RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(vec![edit])
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 20: gemini-cached-content-excessive-ttl
+// ---------------------------------------------------------------------------
+
+fn is_gemini_cache_create_callee(callee: &str) -> bool {
+    callee == "caches.create"
+        || callee.ends_with(".caches.create")
+        || callee == "CachedContent.create"
+        || callee.ends_with(".CachedContent.create")
+}
+
+fn parse_python_nonneg_number_for_fix(node: Node<'_>, source: &str) -> Option<f64> {
+    let node = unwrap_ts_wrappers(node);
+    if !matches!(node.kind(), "integer" | "float") {
+        return None;
+    }
+    let raw = node.utf8_text(source.as_bytes()).ok()?.trim();
+    let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+    let val: f64 = cleaned.parse().ok()?;
+    if val.is_finite() && val >= 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// If `node` is a literal Python `datetime.timedelta(...)` / `timedelta(...)`
+/// call whose total duration exceeds 3600s, return its callee text (e.g.
+/// `"datetime.timedelta"` or `"timedelta"`).
+fn excessive_python_timedelta_callee<'a>(node: Node<'a>, source: &'a str) -> Option<&'a str> {
+    if node.kind() != "call" {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let callee = node
+        .child_by_field_name("function")?
+        .utf8_text(bytes)
+        .ok()?
+        .trim();
+    if callee != "timedelta" && !callee.ends_with(".timedelta") {
+        return None;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    let children = non_comment_named_children(args);
+    const POSITIONAL_MULTIPLIERS: &[f64] =
+        &[86_400.0, 1.0, 0.000_001, 0.001, 60.0, 3_600.0, 604_800.0];
+
+    let mut total_secs = 0.0_f64;
+    let mut pos_idx = 0usize;
+    for child in children {
+        match child.kind() {
+            "keyword_argument" => {
+                let name = child
+                    .child_by_field_name("name")?
+                    .utf8_text(bytes)
+                    .ok()?
+                    .trim();
+                let val_node = child.child_by_field_name("value")?;
+                let num = parse_python_nonneg_number_for_fix(val_node, source)?;
+                let mult = match name {
+                    "weeks" => 604_800.0,
+                    "days" => 86_400.0,
+                    "hours" => 3_600.0,
+                    "minutes" => 60.0,
+                    "seconds" => 1.0,
+                    "milliseconds" => 0.001,
+                    "microseconds" => 0.000_001,
+                    _ => return None,
+                };
+                total_secs += num * mult;
+            }
+            "dictionary_splat" | "list_splat" => return None,
+            _ => {
+                let mult = *POSITIONAL_MULTIPLIERS.get(pos_idx)?;
+                let num = parse_python_nonneg_number_for_fix(child, source)?;
+                total_secs += num * mult;
+                pos_idx += 1;
+            }
+        }
+    }
+
+    if total_secs > MAX_SAFE_GEMINI_CACHE_TTL_SECS {
+        Some(callee)
+    } else {
+        None
+    }
+}
+
+enum GeminiConfigTarget<'a> {
+    Map(Node<'a>),
+    PyCall { call: Node<'a>, args: Node<'a> },
+}
+
+fn resolve_gemini_config_target<'a>(
+    source: &'a str,
+    call: Node<'a>,
+    language: Language,
+) -> Result<Option<GeminiConfigTarget<'a>>, String> {
+    let Some((_, _, cfg_val_opt)) = find_call_named_arg(source, call, language, "config") else {
+        return Ok(None);
+    };
+    let Some(cfg_val) = cfg_val_opt else {
+        return Err("shorthand `config` is dynamic; skipping".to_string());
+    };
+    if is_nullish_literal(cfg_val, source, language) {
+        return Ok(None);
+    }
+    let inner = unwrap_ts_wrappers(cfg_val);
+    match language {
+        Language::Python => match inner.kind() {
+            "dictionary" => {
+                if non_comment_named_children(inner)
+                    .iter()
+                    .any(|c| c.kind() == "dictionary_splat")
+                {
+                    return Err("config dictionary contains splat; skipping".to_string());
+                }
+                Ok(Some(GeminiConfigTarget::Map(inner)))
+            }
+            "call" => {
+                let callee = inner
+                    .child_by_field_name("function")
+                    .and_then(|f| f.utf8_text(source.as_bytes()).ok())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let is_known_cfg = callee == "dict"
+                    || callee == "CreateCachedContentConfig"
+                    || callee.ends_with(".CreateCachedContentConfig");
+                if !is_known_cfg {
+                    return Err(format!(
+                        "unrecognized config constructor `{callee}`; skipping"
+                    ));
+                }
+                let args = inner
+                    .child_by_field_name("arguments")
+                    .ok_or_else(|| "config call missing arguments".to_string())?;
+                if non_comment_named_children(args)
+                    .iter()
+                    .any(|c| matches!(c.kind(), "dictionary_splat" | "list_splat"))
+                {
+                    return Err("config call contains splat; skipping".to_string());
+                }
+                Ok(Some(GeminiConfigTarget::PyCall { call: inner, args }))
+            }
+            _ => Err("non-literal `config` argument; skipping for safety".to_string()),
+        },
+        Language::Typescript | Language::Javascript => {
+            if inner.kind() != "object" {
+                return Err("non-object `config` argument; skipping for safety".to_string());
+            }
+            if non_comment_named_children(inner)
+                .iter()
+                .any(|c| c.kind() == "spread_element")
+            {
+                return Err("config object contains spread element; skipping".to_string());
+            }
+            Ok(Some(GeminiConfigTarget::Map(inner)))
+        }
+        Language::Markdown => Err("unsupported language".to_string()),
+    }
+}
+
+fn find_gemini_arg<'a>(
+    source: &'a str,
+    call: Node<'a>,
+    cfg: Option<&GeminiConfigTarget<'a>>,
+    language: Language,
+    key: &str,
+) -> Option<Option<Node<'a>>> {
+    if let Some(target) = cfg {
+        let found = match target {
+            GeminiConfigTarget::Map(map) => find_map_pair(*map, source, key).map(|(_, v)| v),
+            GeminiConfigTarget::PyCall { call: cfg_call, .. } => {
+                find_call_named_arg(source, *cfg_call, language, key).map(|(_, _, v)| v)
+            }
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    find_call_named_arg(source, call, language, key).map(|(_, _, v)| v)
+}
+
+fn plan_gemini_cached_content_excessive_ttl_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && is_gemini_cache_create_callee(c.callee)
+                && !handled.contains(&(
+                    RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && is_gemini_cache_create_callee(c.callee)
+                    && !handled.contains(&(
+                        RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate Gemini caches.create / CachedContent.create call node in AST"
+                .to_string()
+        })?;
+
+    let cfg_target = resolve_gemini_config_target(source, call.node, language)?;
+
+    let edit = if let Some(ttl_val_opt) =
+        find_gemini_arg(source, call.node, cfg_target.as_ref(), language, "ttl")
+    {
+        let Some(ttl_val) = ttl_val_opt else {
+            return Err("shorthand `ttl` is dynamic; skipping".to_string());
+        };
+        let inner = unwrap_ts_wrappers(ttl_val);
+        if is_nullish_literal(inner, source, language) {
+            TextEdit {
+                start: inner.start_byte(),
+                end: inner.end_byte(),
+                replacement: format!("\"{CLAMPED_GEMINI_CACHE_TTL_STR}\""),
+                rule_id: RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL.to_string(),
+                description: format!("replace nullish ttl with \"{CLAMPED_GEMINI_CACHE_TTL_STR}\""),
+            }
+        } else if let Some(s) = plain_simple_string_value(inner, source, language) {
+            let Some(secs) = tt_inspect_rules_tier1::rules::gemini_cached_content_excessive_ttl::parse_duration_string_seconds(s) else {
+                return Err("unrecognized literal ttl string format; skipping".to_string());
+            };
+            if secs <= MAX_SAFE_GEMINI_CACHE_TTL_SECS {
+                return Err("ttl is already <= 3600s".to_string());
+            }
+            let replacement =
+                replace_string_preserving_quotes(source, inner, CLAMPED_GEMINI_CACHE_TTL_STR)?;
+            TextEdit {
+                start: inner.start_byte(),
+                end: inner.end_byte(),
+                replacement,
+                rule_id: RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL.to_string(),
+                description: format!(
+                    "clamp ttl from \"{s}\" to \"{CLAMPED_GEMINI_CACHE_TTL_STR}\""
+                ),
+            }
+        } else if language == Language::Python {
+            if let Some(td_callee) = excessive_python_timedelta_callee(inner, source) {
+                TextEdit {
+                    start: inner.start_byte(),
+                    end: inner.end_byte(),
+                    replacement: format!("{td_callee}(hours=1)"),
+                    rule_id: RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL.to_string(),
+                    description: format!("clamp ttl timedelta to {td_callee}(hours=1)"),
+                }
+            } else if let Some(secs) = parse_unsigned_int_literal(inner, source, language) {
+                if (secs as f64) <= MAX_SAFE_GEMINI_CACHE_TTL_SECS {
+                    return Err("ttl is already <= 3600".to_string());
+                }
+                TextEdit {
+                    start: inner.start_byte(),
+                    end: inner.end_byte(),
+                    replacement: "3600".to_string(),
+                    rule_id: RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL.to_string(),
+                    description: format!("clamp ttl from {secs} to 3600"),
+                }
+            } else {
+                return Err("non-literal ttl expression; skipping for safety".to_string());
+            }
+        } else if let Some(secs) = parse_unsigned_int_literal(inner, source, language) {
+            if (secs as f64) <= MAX_SAFE_GEMINI_CACHE_TTL_SECS {
+                return Err("ttl is already <= 3600".to_string());
+            }
+            TextEdit {
+                start: inner.start_byte(),
+                end: inner.end_byte(),
+                replacement: "3600".to_string(),
+                rule_id: RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL.to_string(),
+                description: format!("clamp ttl from {secs} to 3600"),
+            }
+        } else {
+            return Err("non-literal ttl expression; skipping for safety".to_string());
+        }
+    } else {
+        // Guard: skip if `expire_time` / `expireTime` is already set.
+        for exp_key in ["expire_time", "expireTime"] {
+            if let Some(val_opt) =
+                find_gemini_arg(source, call.node, cfg_target.as_ref(), language, exp_key)
+            {
+                if val_opt.is_none_or(|v| !is_nullish_literal(v, source, language)) {
+                    return Err(format!("{exp_key} is already set on cache call"));
+                }
+            }
+        }
+
+        let (container, is_map) = match cfg_target {
+            Some(GeminiConfigTarget::Map(map)) => (map, true),
+            Some(GeminiConfigTarget::PyCall { args, .. }) => (args, false),
+            None => resolve_call_insert_container(call.node, language)?,
+        };
+
+        let (entry_text, desc) = match (language, is_map) {
+            (Language::Python, false) => (
+                format!("ttl=\"{CLAMPED_GEMINI_CACHE_TTL_STR}\""),
+                format!("add ttl=\"{CLAMPED_GEMINI_CACHE_TTL_STR}\""),
+            ),
+            (Language::Python, true) => {
+                let q = detect_python_dict_quote(container, source);
+                (
+                    format!("{q}ttl{q}: {q}{CLAMPED_GEMINI_CACHE_TTL_STR}{q}"),
+                    format!("add \"ttl\": \"{CLAMPED_GEMINI_CACHE_TTL_STR}\""),
+                )
+            }
+            (Language::Typescript | Language::Javascript, _) => (
+                format!("ttl: \"{CLAMPED_GEMINI_CACHE_TTL_STR}\""),
+                format!("add ttl: \"{CLAMPED_GEMINI_CACHE_TTL_STR}\""),
+            ),
+            (Language::Markdown, _) => return Err("unsupported language".to_string()),
+        };
+
+        choose_non_overlapping_container_insert(
+            source,
+            container,
+            language,
+            None,
+            &entry_text,
+            existing_edits,
+            RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL,
+            desc,
+        )?
+    };
+
+    handled.insert((
+        RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
 // SARIF 2.1.0 deterministic fix conversion (`--fix-dry-run --format sarif`)
 // ---------------------------------------------------------------------------
 
@@ -6039,7 +7187,7 @@ resp = client.chat.completions.create(
         // Dry run must NOT modify the file on disk and must produce a readable diff.
         let dry = fix_path(&src_dir, FixMode::DryRun).unwrap();
         assert_eq!(dry.files_changed(), 1);
-        assert_eq!(dry.total_edits(), 3);
+        assert_eq!(dry.total_edits(), 4);
         assert!(!dry.file_fixes[0].written);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
 
@@ -6047,9 +7195,11 @@ resp = client.chat.completions.create(
         assert!(diff_out.contains("--- a/"));
         assert!(diff_out.contains("+++ b/"));
         assert!(diff_out.contains("prompt_cache_key=\"triage-v1\""));
+        assert!(diff_out.contains("max_completion_tokens=512"));
         assert!(diff_out.contains("-    n=3"));
         assert!(diff_out.contains("+    n=1"));
         assert!(diff_out.contains(RULE_OPENAI_CACHE_KEY));
+        assert!(diff_out.contains(RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS));
         assert!(diff_out.contains(RULE_NON_DETERMINISTIC_TOOLS));
         assert!(diff_out.contains(RULE_OUTPUT_N_GT_ONE));
         assert!(
@@ -6063,7 +7213,7 @@ resp = client.chat.completions.create(
         // Apply mode updates file on disk and re-scan finds 0 autofixable findings.
         let applied = fix_path(&src_dir, FixMode::Apply).unwrap();
         assert_eq!(applied.files_changed(), 1);
-        assert_eq!(applied.total_edits(), 3);
+        assert_eq!(applied.total_edits(), 4);
         assert!(applied.file_fixes[0].written);
         assert!(
             !applied
@@ -6077,6 +7227,7 @@ resp = client.chat.completions.create(
         let on_disk = std::fs::read_to_string(&file).unwrap();
         assert_ne!(on_disk, original);
         assert!(on_disk.contains("prompt_cache_key=\"triage-v1\""));
+        assert!(on_disk.contains("max_completion_tokens=512,"));
         assert!(on_disk.contains("n=1,"));
         assert!(on_disk.contains("sorted(registry.values()"));
 
@@ -6095,8 +7246,8 @@ resp = client.chat.completions.create(
     // -----------------------------------------------------------------------
 
     #[test]
-    fn supported_autofix_rules_has_15_entries_and_matches_core() {
-        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 15);
+    fn supported_autofix_rules_has_20_entries_and_matches_core() {
+        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 20);
         assert_eq!(
             SUPPORTED_AUTOFIX_RULES,
             tt_inspect_core::output::AUTOFIXABLE_RULE_IDS
@@ -7628,7 +8779,253 @@ client.messages.create(
     }
 
     // -----------------------------------------------------------------------
-    // Existing should-detect fixtures round-trip verification (all 15 rules)
+    // 16–20. Wave 10A-2 framework/SDK autofixers (OpenAI reasoning, Vercel AI,
+    //        LangGraph/AgentExecutor, Gemini CachedContent TTL)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_openai_reasoning_deprecated_max_tokens_renames_in_py_ts_js() {
+        let py = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="o3-mini",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Prove it."}],
+)
+"#;
+        let fixed_py = assert_round_trip(
+            py,
+            Language::Python,
+            "src/reason.py",
+            RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS,
+        );
+        assert!(fixed_py.contains("max_completion_tokens=1024,"));
+        assert!(!fixed_py.contains("max_tokens="));
+
+        let ts_shorthand = r#"import OpenAI from "openai";
+const client = new OpenAI();
+export async function run(max_tokens: number, prompt: string) {
+  return client.chat.completions.create({
+    model: "gpt-5.4",
+    max_tokens,
+    messages: [{ role: "user", content: prompt }],
+  });
+}
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_shorthand,
+            Language::Typescript,
+            "src/reason.ts",
+            RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS,
+        );
+        assert!(fixed_ts.contains("max_completion_tokens: max_tokens,"));
+
+        let js_quoted = r#"const OpenAI = require("openai");
+const client = new OpenAI();
+client.chat.completions.create({
+  model: 'gpt-6',
+  'max_tokens': 2048,
+  messages: [{ role: 'user', content: 'Hi' }],
+});
+"#;
+        let fixed_js = assert_round_trip(
+            js_quoted,
+            Language::Javascript,
+            "src/reason.js",
+            RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS,
+        );
+        assert!(fixed_js.contains("'max_completion_tokens': 2048,"));
+    }
+
+    #[test]
+    fn autofix_vercel_ai_steps_and_anthropic_cache_coexist_cleanly() {
+        let big = "Follow every API security and schema compliance guideline strictly. ".repeat(70);
+        let ts_combo = format!(
+            r#"import {{ generateText, tool }} from "ai";
+import {{ anthropic }} from "@ai-sdk/anthropic";
+
+export async function runAgent(prompt: string) {{
+  return generateText({{
+    model: anthropic("claude-sonnet-4-6"),
+    system: `{big}`,
+    tools: {{
+      searchDocs: tool({{ description: "Search docs" }}),
+    }},
+    prompt,
+  }});
+}}
+"#
+        );
+
+        let initial = run_all_rules(&ts_combo, Language::Typescript, "src/vercel_agent.ts");
+        assert!(initial
+            .iter()
+            .any(|f| f.rule_id == RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS));
+        assert!(initial
+            .iter()
+            .any(|f| f.rule_id == RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING));
+
+        let outcome = fix_source(
+            &ts_combo,
+            Language::Typescript,
+            "src/vercel_agent.ts",
+            &initial,
+        );
+        assert!(!outcome.rolled_back_on_syntax_error);
+        assert!(outcome.fixed.contains("maxSteps: 10"));
+        assert!(outcome.fixed.contains(
+            r#"providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } }"#
+        ));
+        assert!(!parse_cached(&outcome.fixed, Language::Typescript)
+            .unwrap()
+            .root_node()
+            .has_error());
+
+        let after = run_all_rules(&outcome.fixed, Language::Typescript, "src/vercel_agent.ts");
+        assert!(!after
+            .iter()
+            .any(|f| f.rule_id == RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS));
+        assert!(!after
+            .iter()
+            .any(|f| f.rule_id == RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING));
+
+        // Clamping excessive maxSteps > 25 -> 10.
+        let ts_clamp = r#"import { streamText } from "ai";
+import { openai } from "@ai-sdk/openai";
+export async function run(prompt: string, tools: any) {
+  return streamText({
+    model: openai("gpt-5.4"),
+    tools,
+    maxSteps: 42,
+    prompt,
+  });
+}
+"#;
+        let fixed_clamp = assert_round_trip(
+            ts_clamp,
+            Language::Typescript,
+            "src/clamp.ts",
+            RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS,
+        );
+        assert!(fixed_clamp.contains("maxSteps: 10,"));
+    }
+
+    #[test]
+    fn autofix_langgraph_recursion_limit_and_agent_executor_py_and_ts() {
+        let py_lg = r#"from langgraph.graph import StateGraph
+app = StateGraph(dict).compile()
+res = app.invoke({"messages": []}, config={"recursion_limit": 200})
+"#;
+        let fixed_py_lg = assert_round_trip(
+            py_lg,
+            Language::Python,
+            "src/graph.py",
+            RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+        );
+        assert!(fixed_py_lg.contains(r#"{"recursion_limit": 25}"#));
+
+        let ts_lg = r#"import { StateGraph } from "@langchain/langgraph";
+const app = new StateGraph(Annotation).compile();
+export async function run(input: any) {
+  return app.stream(input, { recursionLimit: 120 });
+}
+"#;
+        let fixed_ts_lg = assert_round_trip(
+            ts_lg,
+            Language::Typescript,
+            "src/graph.ts",
+            RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+        );
+        assert!(fixed_ts_lg.contains("recursionLimit: 25"));
+
+        let py_exec = r#"from langchain.agents import AgentExecutor
+executor = AgentExecutor(
+    agent=agent,
+    tools=tools,
+)
+"#;
+        let fixed_py_exec = assert_round_trip(
+            py_exec,
+            Language::Python,
+            "src/exec.py",
+            RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+        );
+        assert!(fixed_py_exec.contains("max_iterations=15"));
+
+        let ts_exec = r#"import { AgentExecutor } from "langchain/agents";
+export const executor = new AgentExecutor({
+  agent,
+  tools,
+});
+"#;
+        let fixed_ts_exec = assert_round_trip(
+            ts_exec,
+            Language::Typescript,
+            "src/exec.ts",
+            RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED,
+        );
+        assert!(fixed_ts_exec.contains("maxIterations: 15"));
+    }
+
+    #[test]
+    fn autofix_gemini_cached_content_ttl_clamps_and_inserts() {
+        let py_clamp = r#"from google import genai
+from google.genai import types
+client = genai.Client()
+cache = client.caches.create(
+    model="gemini-2.5-pro",
+    config=types.CreateCachedContentConfig(
+        contents=["doc"],
+        ttl="86400s",
+    ),
+)
+"#;
+        let fixed_py_clamp = assert_round_trip(
+            py_clamp,
+            Language::Python,
+            "src/gem_cache.py",
+            RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL,
+        );
+        assert!(fixed_py_clamp.contains(r#"ttl="3600s""#));
+
+        let py_td = r#"import datetime
+from google.generativeai import caching
+cache = caching.CachedContent.create(
+    model="models/gemini-2.5-pro",
+    contents=["doc"],
+    ttl=datetime.timedelta(hours=24),
+)
+"#;
+        let fixed_py_td = assert_round_trip(
+            py_td,
+            Language::Python,
+            "src/gem_legacy.py",
+            RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL,
+        );
+        assert!(fixed_py_td.contains("ttl=datetime.timedelta(hours=1)"));
+
+        let ts_insert = r#"import { GoogleGenAI } from "@google/genai";
+const ai = new GoogleGenAI({});
+export async function buildCache(doc: string) {
+  return ai.caches.create({
+    model: "gemini-2.5-pro",
+    config: {
+      contents: [doc],
+    },
+  });
+}
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_insert,
+            Language::Typescript,
+            "src/gem_cache.ts",
+            RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL,
+        );
+        assert!(fixed_ts.contains(r#"ttl: "3600s""#));
+    }
+
+    // -----------------------------------------------------------------------
+    // Existing should-detect fixtures round-trip verification (all 20 rules)
     // -----------------------------------------------------------------------
 
     #[test]
@@ -7678,6 +9075,11 @@ client.messages.create(
             (RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE, &[]),
             (RULE_MODEL_THINKING_BUDGET_EXCESSIVE, &[]),
             (RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE, &[]),
+            (RULE_OPENAI_REASONING_DEPRECATED_MAX_TOKENS, &[]),
+            (RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS, &[]),
+            (RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING, &[]),
+            (RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED, &[]),
+            (RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL, &[]),
         ];
 
         let mut total_fixed = 0usize;
@@ -7729,8 +9131,8 @@ client.messages.create(
         }
 
         assert!(
-            total_fixed >= 78,
-            "expected at least 78 fixtures fixed cleanly across all 15 autofixers, got {total_fixed}"
+            total_fixed >= 108,
+            "expected at least 108 fixtures fixed cleanly across all 20 autofixers, got {total_fixed}"
         );
         assert_eq!(total_expected_manual, 14);
     }

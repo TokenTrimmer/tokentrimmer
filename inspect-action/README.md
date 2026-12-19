@@ -42,8 +42,8 @@ jobs:
         with:
           fetch-depth: 0 # needed so the base ref is available for the diff
       # Until the standalone repo is published, use the monorepo subpath:
-      #   uses: TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
-      - uses: TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
+      #   uses: TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
         with:
           path: .
           fail-on-cost-increase: true
@@ -91,13 +91,14 @@ release-owner evidence.
 | `budget-file` | `''` | Optional path to `.tokentrimmer/budgets.toml` declaring per-glob `max_call_usd` ceilings and a global `max_pr_delta_usd` cap. |
 | `comment` | `true` | Post/update a sticky PR comment with the cost-diff report (pull requests only). |
 | `github-token` | `${{ github.token }}` | Token used to post the PR comment. |
-| `tt-version` | `f53ea7efdad5a1fe923a445f6b04caefc1dd3dee` | Immutable 40-character TokenTrimmer commit SHA used to build the CLI in source-build mode. Mutable branch/tag refs and `latest` are rejected. |
+| `tt-version` | `3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351` | Immutable 40-character TokenTrimmer commit SHA used to build the CLI in source-build mode. Mutable branch/tag refs and `latest` are rejected. |
 | `cli-package` | `tt-inspect-cli` | Cargo package built in source-build mode (`tt-inspect-cli` for the fast, lightweight standalone `tt-inspect` binary, or `tt-cli` for legacy pins). |
-| `release-tag` | `''` | Optional GitHub Release tag (e.g. `inspect-v0.7.0`) serving prebuilt `tt-inspect` binaries for ~2s CI installs. Requires `release-sha256` to fail closed on archive verification. |
+| `release-tag` | `''` | Optional GitHub Release tag (e.g. `inspect-v0.8.0`) serving prebuilt `tt-inspect` binaries for ~2s CI installs. Requires `release-sha256` to fail closed on archive verification. |
 | `release-sha256` | `''` | Required 64-character hex SHA-256 digest of the downloaded `tt-inspect` archive when `release-tag` is set. |
 | `include-findings` | `true` | Also run Inspect static-analysis rules (`--format markdown --no-color`) and append a collapsible findings summary to the sticky PR comment and job step summary without gating the cost-diff check. |
 | `include-fix-preview` | `true` | Include a collapsible `--fix-dry-run` unified diff preview (bounded to 150 lines) in the sticky PR comment and job step summary when deterministic autofixable findings are detected. |
 | `emit-annotations` | `true` | Emit native GitHub Actions inline PR diff annotations (`::error` for critical/high, `::warning` for medium/low, capped at 50 annotations) from JSON findings — works on private repositories with zero GHAS license required. |
+| `changed-only` | `true` | When `true` and a PR/explicit `base-ref` is available, pass `--changed-only <base-ref>` to static-analysis findings, inline annotations, `--fix-dry-run` previews, and SARIF scans so output focuses strictly on PR-touched lines. Set `false` for full-repo scans. |
 | `upload-sarif` | `false` | Also run the Inspect static-analysis rules over `path` and upload the results as SARIF 2.1.0 to the Code Scanning / Security tab. Requires `permissions: security-events: write`. |
 | `sarif-fail-on` | `critical` | With `upload-sarif: true`, the minimum finding severity that fails the job (`low`\|`medium`\|`high`\|`critical`). SARIF is still produced/uploaded regardless. |
 
@@ -112,17 +113,18 @@ release-owner evidence.
 ## Fast prebuilt binary (~2s)
 
 To skip compiling Rust in CI, pass a published `tt-inspect` release tag (for
-example `inspect-v0.7.0`) together with the exact 64-character SHA-256 digest
+example `inspect-v0.8.0`) together with the exact 64-character SHA-256 digest
 for your runner's archive from that release's `SHA256SUMS.txt`. Verification is
 fail-closed: a missing or mismatched `release-sha256` aborts the step before
 extracting the archive.
 
 ```yaml
-      - uses: TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
         with:
           path: .
-          release-tag: inspect-v0.7.0
-          release-sha256: <64-hex-sha256-from-SHA256SUMS.txt>
+          release-tag: inspect-v0.8.0
+          release-sha256: 5f9af9175ba95fa34b6aad679ed6f1406a8950962fa34ab6f36d9eec12bf012b
+          changed-only: 'true'
           include-findings: true
           include-fix-preview: true
 ```
@@ -153,8 +155,8 @@ jobs:
         with:
           fetch-depth: 0
       # Monorepo subpath today (pin to an immutable action commit):
-      # TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
-      - uses: TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
+      # TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
         with:
           path: .
           upload-sarif: true
@@ -178,8 +180,8 @@ Want the comment without blocking merges? Set `fail-on-cost-increase: false`:
 
 ```yaml
       # Or, from the monorepo today:
-      #   uses: TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
-      - uses: TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
+      #   uses: TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
+      - uses: TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
         with:
           fail-on-cost-increase: false
 ```

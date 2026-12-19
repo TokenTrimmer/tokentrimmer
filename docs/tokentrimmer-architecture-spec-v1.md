@@ -463,7 +463,7 @@ pin the action itself to an immutable full commit SHA:
 
 ```yaml
 - name: TokenTrimmer Inspect
-  uses: TokenTrimmer/tokentrimmer/inspect-action@f53ea7efdad5a1fe923a445f6b04caefc1dd3dee
+  uses: TokenTrimmer/tokentrimmer/inspect-action@3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
   with:
     fail-on-cost-increase: true
 ```

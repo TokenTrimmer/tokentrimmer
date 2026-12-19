@@ -7,10 +7,12 @@ import * as semconv from '../src/semconv.js';
 import type { AttributeValue } from '../src/semconv.js';
 import {
   BudgetExceededError,
+  extractVercelCacheHealth,
+  prepareVercelAnthropicCache,
   recordTokenTrimmerCost,
   TokenTrimmerRunCost,
 } from '../src/vercel.js';
-import type { RecordingSpan } from '../src/vercel.js';
+import type { CacheThrashWarning, ProviderCacheHealth, RecordingSpan } from '../src/vercel.js';
 
 // The gateway's cost/savings response headers, as the Vercel AI SDK surfaces
 // them on `result.response.headers` (a plain record of raw HTTP headers).
@@ -219,5 +221,253 @@ describe('optional-dep independence', () => {
     // would have failed to load (ai is not installed). Reaching here is proof.
     const client = new TokenTrimmer({ apiKey: 'tt_test' });
     expect(client).toBeInstanceOf(TokenTrimmer);
+  });
+});
+
+function deepFreeze<T>(obj: T): T {
+  if (obj !== null && typeof obj === 'object') {
+    Object.freeze(obj);
+    for (const val of Object.values(obj as Record<string, unknown>)) {
+      deepFreeze(val);
+    }
+  }
+  return obj;
+}
+
+describe('prepareVercelAnthropicCache', () => {
+  it('attaches anthropic cacheControl, merges providerOptions cleanly, and canonicalizes tools without mutating inputs', () => {
+    class FakeZodSchema {
+      readonly kind = 'zod';
+      parse(v: unknown) {
+        return v;
+      }
+    }
+    const zodSchema = new FakeZodSchema();
+    const execZ = async () => 'z';
+    const execA = async () => 'a';
+
+    const original = deepFreeze({
+      model: 'claude-sonnet-4-6',
+      system: 'Static system instructions.',
+      prompt: 'Summarize changes',
+      providerOptions: {
+        openai: { reasoningEffort: 'low' },
+        anthropic: { sendReasoning: false },
+      },
+      tools: {
+        zebra_tool: {
+          description: 'Zebra',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              z_field: { type: 'string' },
+              a_field: { type: 'number' },
+            },
+            required: ['z_field', 'a_field'],
+          },
+          execute: execZ,
+        },
+        alpha_tool: {
+          description: 'Alpha',
+          inputSchema: zodSchema,
+          execute: execA,
+        },
+      },
+    });
+
+    const prepared = prepareVercelAnthropicCache(original);
+    // Unrelated providerOptions and anthropic options are preserved cleanly
+    expect(prepared.providerOptions).toEqual({
+      openai: { reasoningEffort: 'low' },
+      anthropic: {
+        sendReasoning: false,
+        cacheControl: { type: 'ephemeral' },
+      },
+    });
+
+    // Tools keys and nested plain schema keys are deterministically sorted
+    expect(Object.keys(prepared.tools)).toEqual(['alpha_tool', 'zebra_tool']);
+    expect(Object.keys(prepared.tools.zebra_tool.inputSchema.properties)).toEqual([
+      'a_field',
+      'z_field',
+    ]);
+    // Nested required array order preserved
+    expect(prepared.tools.zebra_tool.inputSchema.required).toEqual(['z_field', 'a_field']);
+    // Function handlers and non-plain schema class instances preserved by reference
+    expect(prepared.tools.zebra_tool.execute).toBe(execZ);
+    expect(prepared.tools.alpha_tool.execute).toBe(execA);
+    expect(prepared.tools.alpha_tool.inputSchema).toBe(zodSchema);
+    expect(prepared.tools.alpha_tool.inputSchema).toBeInstanceOf(FakeZodSchema);
+  });
+
+  it('supports 1h TTL, preserves existing cacheControl by default, allows override, and reports volatile markers', () => {
+    const with1h = prepareVercelAnthropicCache(
+      { model: 'claude-sonnet-4-6', prompt: 'hi' },
+      { ttl: '1h' },
+    );
+    expect(with1h.providerOptions.anthropic.cacheControl).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+
+    // Preserves existing cacheControl by default
+    const existing = {
+      model: 'claude-sonnet-4-6',
+      providerOptions: { anthropic: { cacheControl: { type: 'ephemeral', ttl: '1h' } } },
+    };
+    const preserved = prepareVercelAnthropicCache(existing, { ttl: '5m' });
+    expect(preserved.providerOptions.anthropic.cacheControl).toEqual({
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+
+    // Allows overriding when preserveExistingCacheControl: false
+    const replaced = prepareVercelAnthropicCache(existing, {
+      ttl: '5m',
+      preserveExistingCacheControl: false,
+    });
+    expect(replaced.providerOptions.anthropic.cacheControl).toEqual({ type: 'ephemeral' });
+
+    // Supports canonicalizeTools: false and onVolatileWarning
+    const warnings: string[][] = [];
+    const optOut = prepareVercelAnthropicCache(
+      {
+        system: 'Today is 2026-12-18 session_id=abc',
+        tools: { z: { description: 'z' }, a: { description: 'a' } },
+      },
+      { canonicalizeTools: false, onVolatileWarning: (m) => warnings.push(m) },
+    );
+    expect(Object.keys(optOut.tools)).toEqual(['z', 'a']);
+    expect(warnings).toEqual([['iso_date', 'session_id']]);
+  });
+});
+
+describe('extractVercelCacheHealth', () => {
+  it('extracts Anthropic providerMetadata cache counts, classifies thrash, and triggers callbacks', () => {
+    const healthEvents: ProviderCacheHealth[] = [];
+    const warnings: CacheThrashWarning[] = [];
+
+    const hit = extractVercelCacheHealth(
+      {
+        text: 'ok',
+        usage: { inputTokens: 10000, outputTokens: 200 },
+        providerMetadata: {
+          anthropic: {
+            cacheReadInputTokens: 9000,
+            cacheCreationInputTokens: 0,
+          },
+        },
+      },
+      {
+        onCacheHealth: (h) => healthEvents.push(h),
+        warnOnCacheThrash: { context: 'vercel-anth', onWarning: (w) => warnings.push(w) },
+      },
+    );
+    expect(hit).toEqual({
+      readTokens: 9000,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: null,
+      hitRatio: 1,
+      isThrashing: false,
+    });
+    expect(healthEvents).toHaveLength(1);
+    expect(warnings).toHaveLength(0);
+
+    const thrash = extractVercelCacheHealth(
+      {
+        text: 'ok',
+        providerMetadata: {
+          anthropic: {
+            cacheReadInputTokens: 500,
+            cacheCreationInputTokens: 8000,
+          },
+        },
+      },
+      {
+        onCacheHealth: (h) => healthEvents.push(h),
+        warnOnCacheThrash: { context: 'vercel-anth', onWarning: (w) => warnings.push(w) },
+      },
+    );
+    expect(thrash.status).toBe('thrash');
+    expect(thrash.isThrashing).toBe(true);
+    expect(thrash.readTokens).toBe(500);
+    expect(thrash.writeTokens).toBe(8000);
+    expect(thrash.hitRatio).toBeCloseTo(500 / 8500, 8);
+    expect(healthEvents).toHaveLength(2);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]!.message).toContain('[TokenTrimmer:vercel-anth]');
+  });
+
+  it('extracts AI SDK usage.cachedInputTokens and AI SDK v6 usage.inputTokenDetails', () => {
+    const v5 = extractVercelCacheHealth({
+      usage: { inputTokens: 10000, cachedInputTokens: 7500, outputTokens: 100 },
+    });
+    expect(v5).toEqual({
+      readTokens: 7500,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: null,
+      hitRatio: 0.75,
+      isThrashing: false,
+    });
+
+    const v6 = extractVercelCacheHealth({
+      usage: {
+        inputTokens: 12000,
+        inputTokenDetails: { cacheReadTokens: 200, cacheWriteTokens: 6000 },
+      },
+    });
+    expect(v6.status).toBe('thrash');
+    expect(v6.isThrashing).toBe(true);
+    expect(v6.readTokens).toBe(200);
+    expect(v6.writeTokens).toBe(6000);
+  });
+
+  it('extracts x-tokentrimmer-provider-cache-* response headers from results and raw Headers', () => {
+    const fromResult = extractVercelCacheHealth({
+      text: 'hi',
+      response: {
+        headers: {
+          'x-tokentrimmer-provider-cache-read-tokens': '8000',
+          'x-tokentrimmer-provider-cache-write-tokens': '0',
+          'x-tokentrimmer-provider-cache-status': 'hit',
+          'x-tokentrimmer-provider-cache-saved-usd': '0.0216',
+        },
+      },
+    });
+    expect(fromResult).toEqual({
+      readTokens: 8000,
+      writeTokens: 0,
+      status: 'hit',
+      savedUsd: 0.0216,
+      hitRatio: 1,
+      isThrashing: false,
+    });
+
+    const warnings: CacheThrashWarning[] = [];
+    const fromHeaders = extractVercelCacheHealth(
+      new Headers({
+        'X-TokenTrimmer-Provider-Cache-Read-Tokens': '100',
+        'X-TokenTrimmer-Provider-Cache-Write-Tokens': '5000',
+        'X-TokenTrimmer-Provider-Cache-Status': 'thrash',
+      }),
+      { warnOnCacheThrash: { onWarning: (w) => warnings.push(w) } },
+    );
+    expect(fromHeaders.status).toBe('thrash');
+    expect(fromHeaders.isThrashing).toBe(true);
+    expect(warnings).toHaveLength(1);
+  });
+
+  it('returns clean empty health when no cache metadata or headers exist', () => {
+    const empty = extractVercelCacheHealth({ text: 'plain', usage: { inputTokens: 100 } });
+    expect(empty).toEqual({
+      readTokens: null,
+      writeTokens: null,
+      status: null,
+      savedUsd: null,
+      hitRatio: null,
+      isThrashing: false,
+    });
   });
 });
