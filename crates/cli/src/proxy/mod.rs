@@ -3,6 +3,7 @@
 //! See `docs/superpowers/specs/2026-05-28-trackB-claude-code-codex-proxy-design.md`.
 
 pub mod config;
+pub mod env;
 pub mod forward;
 pub mod listener;
 pub mod prefix_diff;

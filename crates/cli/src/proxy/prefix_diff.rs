@@ -49,6 +49,90 @@ pub const CAUSE_HISTORY_HEAD_EVICTED: &str = "history_head_evicted";
 pub const CAUSE_PREFIX_REWRITTEN: &str = "prefix_rewritten";
 pub const CAUSE_UNKNOWN_COLD_START: &str = "unknown_cold_start";
 
+/// Plain-English explanation and concrete fix guidance for a prompt-cache miss
+/// or thrash cause code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CauseGuidance {
+    pub code: &'static str,
+    pub title: &'static str,
+    pub plain_english: &'static str,
+    pub fix_action: &'static str,
+    pub inspect_rule: Option<&'static str>,
+}
+
+/// Map a canonical prompt-cache miss cause code (such as `tools_reordered` or
+/// `system_volatile_line`) to plain-English guidance and a concrete next step.
+///
+/// Always returns a sensible fallback for unrecognized or custom cause codes.
+#[must_use]
+pub fn explain_miss_cause(cause: &str) -> CauseGuidance {
+    match cause.trim().to_ascii_lowercase().as_str() {
+        CAUSE_TOOLS_REORDERED => CauseGuidance {
+            code: CAUSE_TOOLS_REORDERED,
+            title: "Tool list changed order",
+            plain_english: "Your app sent the exact same tools in a different order than the previous turn, which forces the provider to rebuild the cached prefix from scratch.",
+            fix_action: "Sort tool definitions deterministically before sending each request, or run `tt-inspect . --fix` to catch unstable tool arrays.",
+            inspect_rule: Some("cache-non-deterministic-tools"),
+        },
+        CAUSE_TOOLS_MUTATED => CauseGuidance {
+            code: CAUSE_TOOLS_MUTATED,
+            title: "Tool definitions changed mid-session",
+            plain_english: "One or more tool names, descriptions, or schemas changed between turns, invalidating the cached prefix at the tools section.",
+            fix_action: "Keep tool schemas static across turns instead of adding, removing, or editing tools on the fly, or run `tt-inspect . --fix`.",
+            inspect_rule: Some("cache-non-deterministic-tools"),
+        },
+        CAUSE_SYSTEM_VOLATILE_LINE => CauseGuidance {
+            code: CAUSE_SYSTEM_VOLATILE_LINE,
+            title: "Changing text inside the system prompt",
+            plain_english: "A line inside your system prompt changed between turns (such as a timestamp, UUID, request ID, or turn counter), wiping out the entire cached prefix.",
+            fix_action: "Move timestamps, IDs, and other per-turn values out of the system prompt into the latest user message, or run `tt-inspect . --fix`.",
+            inspect_rule: Some("prompt-volatile-in-system-prompt"),
+        },
+        CAUSE_CACHE_CONTROL_MOVED => CauseGuidance {
+            code: CAUSE_CACHE_CONTROL_MOVED,
+            title: "Cache breakpoint moved or TTL changed",
+            plain_english: "An Anthropic cache_control marker shifted to a different block or switched TTL (such as 5m to 1h), causing the provider to miss the existing cache entry.",
+            fix_action: "Pin stable cache_control breakpoints at the end of your tools and system blocks with consistent TTLs (1h before 5m), or run `tt-inspect . --fix`.",
+            inspect_rule: Some("cache-anthropic-ttl-order-invalid"),
+        },
+        CAUSE_PROMPT_CACHE_KEY_CHANGED => CauseGuidance {
+            code: CAUSE_PROMPT_CACHE_KEY_CHANGED,
+            title: "OpenAI cache key changed between turns",
+            plain_english: "The request sent a different prompt_cache_key than the previous turn of the same conversation, routing the call away from the warm cache shard.",
+            fix_action: "Reuse one stable prompt_cache_key per conversation or workflow instead of generating a new key per turn, or run `tt-inspect . --fix`.",
+            inspect_rule: Some("cache-openai-volatile-prompt-cache-key"),
+        },
+        CAUSE_HISTORY_HEAD_EVICTED => CauseGuidance {
+            code: CAUSE_HISTORY_HEAD_EVICTED,
+            title: "Oldest chat messages were dropped from the front",
+            plain_english: "Earlier messages were trimmed or summarized from the start of the conversation history, shifting every later message and breaking the cached prefix.",
+            fix_action: "Avoid trimming from the front on every turn; keep the prefix append-only and compact history in occasional batches instead.",
+            inspect_rule: None,
+        },
+        CAUSE_PREFIX_REWRITTEN => CauseGuidance {
+            code: CAUSE_PREFIX_REWRITTEN,
+            title: "Earlier prompt content was rewritten",
+            plain_english: "Text in the system prompt, cached content handle, or an earlier message changed compared to the previous turn, invalidating everything cached after it.",
+            fix_action: "Keep earlier turns and static instructions immutable across a session, and run `tt proxy --show-prefix-diff` or `tt-inspect . --fix` to locate the edit.",
+            inspect_rule: Some("prompt-dynamic-prefix-breaks-cache"),
+        },
+        CAUSE_UNKNOWN_COLD_START => CauseGuidance {
+            code: CAUSE_UNKNOWN_COLD_START,
+            title: "Cold start or cache expired (TTL)",
+            plain_english: "The prompt prefix matched the previous turn, so the cache miss was likely caused by an idle TTL timeout or a fresh provider worker rather than a prompt change.",
+            fix_action: "No prompt bug detected; if idle gaps exceed 5 minutes on Anthropic, consider a 1h cache TTL or keep turns closer together.",
+            inspect_rule: None,
+        },
+        _ => CauseGuidance {
+            code: "unknown",
+            title: "Unrecognized cache miss cause",
+            plain_english: "A prompt-cache miss was logged with an unrecognized cause label, so the exact prefix change could not be classified automatically.",
+            fix_action: "Run `tt proxy --show-prefix-diff` to inspect live prefix divergence and `tt-inspect . --fix` to check for static caching issues.",
+            inspect_rule: None,
+        },
+    }
+}
+
 /// Wire protocol family for a proxied LLM route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RouteKind {
@@ -2086,5 +2170,97 @@ mod tests {
         assert!(!cleaned.contains("tt_live_secret"), "cleaned = {cleaned:?}");
         assert!(!cleaned.contains("550e8400-e29b"), "cleaned = {cleaned:?}");
         assert!(cleaned.contains("[REDACTED]"), "cleaned = {cleaned:?}");
+    }
+
+    #[test]
+    fn explain_miss_cause_covers_all_eight_causes_and_unknown_fallback() {
+        use std::collections::BTreeSet;
+
+        let all_causes = [
+            CAUSE_TOOLS_REORDERED,
+            CAUSE_TOOLS_MUTATED,
+            CAUSE_SYSTEM_VOLATILE_LINE,
+            CAUSE_CACHE_CONTROL_MOVED,
+            CAUSE_PROMPT_CACHE_KEY_CHANGED,
+            CAUSE_HISTORY_HEAD_EVICTED,
+            CAUSE_PREFIX_REWRITTEN,
+            CAUSE_UNKNOWN_COLD_START,
+        ];
+
+        let mut titles = BTreeSet::new();
+        let mut explanations = BTreeSet::new();
+        let mut fixes = BTreeSet::new();
+
+        for cause in all_causes {
+            let g = explain_miss_cause(cause);
+            assert_eq!(g.code, cause);
+            assert!(!g.title.trim().is_empty(), "{cause} missing title");
+            assert!(
+                !g.plain_english.trim().is_empty(),
+                "{cause} missing plain_english"
+            );
+            assert!(
+                !g.fix_action.trim().is_empty(),
+                "{cause} missing fix_action"
+            );
+            // Zero prose em-dashes in plain-English copy.
+            assert!(!g.title.contains('—'), "{cause} title contains em-dash");
+            assert!(
+                !g.plain_english.contains('—'),
+                "{cause} plain_english contains em-dash"
+            );
+            assert!(
+                !g.fix_action.contains('—'),
+                "{cause} fix_action contains em-dash"
+            );
+            // Case-insensitive and whitespace-trimmed lookup resolves identically.
+            assert_eq!(
+                explain_miss_cause(&format!("  {}  ", cause.to_uppercase())),
+                g
+            );
+
+            assert!(titles.insert(g.title), "duplicate title for {cause}");
+            assert!(
+                explanations.insert(g.plain_english),
+                "duplicate plain_english for {cause}"
+            );
+            assert!(
+                fixes.insert(g.fix_action),
+                "duplicate fix_action for {cause}"
+            );
+        }
+
+        assert_eq!(titles.len(), 8);
+        assert_eq!(explanations.len(), 8);
+        assert_eq!(fixes.len(), 8);
+
+        // Verify key static inspect rule links.
+        assert_eq!(
+            explain_miss_cause(CAUSE_TOOLS_REORDERED).inspect_rule,
+            Some("cache-non-deterministic-tools")
+        );
+        assert_eq!(
+            explain_miss_cause(CAUSE_SYSTEM_VOLATILE_LINE).inspect_rule,
+            Some("prompt-volatile-in-system-prompt")
+        );
+        assert_eq!(
+            explain_miss_cause(CAUSE_PROMPT_CACHE_KEY_CHANGED).inspect_rule,
+            Some("cache-openai-volatile-prompt-cache-key")
+        );
+        assert_eq!(
+            explain_miss_cause(CAUSE_UNKNOWN_COLD_START).inspect_rule,
+            None
+        );
+
+        // Unknown / custom cause returns a non-empty fallback without em-dashes.
+        let fallback = explain_miss_cause("some_future_cause");
+        assert_eq!(fallback.code, "unknown");
+        assert!(!fallback.title.is_empty());
+        assert!(!fallback.plain_english.is_empty());
+        assert!(!fallback.fix_action.is_empty());
+        assert!(!fallback.title.contains('—'));
+        assert!(!fallback.plain_english.contains('—'));
+        assert!(!fallback.fix_action.contains('—'));
+        assert_eq!(fallback.inspect_rule, None);
     }
 }

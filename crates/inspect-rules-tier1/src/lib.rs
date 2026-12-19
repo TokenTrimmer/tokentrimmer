@@ -1,7 +1,13 @@
 //! The Tier-1 deterministic rules that ship at launch. See
 //! `docs/01-inspect-rule-catalog.md`.
 
+pub mod catalog;
 pub mod rules;
+
+pub use catalog::{
+    lookup_rule, rule_catalog, suggest_similar_rule, RuleFilter, RuleMetadata, RULE_CATEGORIES,
+    RULE_DOCS_BASE_URL,
+};
 
 pub use rules::AgentNoTerminationConditionRule;
 pub use rules::AgentRunawayLoopTripwireRule;

@@ -7,16 +7,18 @@
 //! `# tt-inspect-ignore` / `// tt-inspect-ignore` / `<!-- tt-inspect-ignore -->`
 //! directives identically to CLI and LSP.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tt_inspect_cli::fix::{
-    default_engine, fix_source_with_options, FixOptions, TextEdit, SUPPORTED_AUTOFIX_RULES,
+    default_engine, engine_with_filter, fix_source_with_filter, FixOptions, TextEdit,
+    SUPPORTED_AUTOFIX_RULES,
 };
 use tt_inspect_core::{Engine, Finding, Language};
+use tt_inspect_rules_tier1::catalog::{lookup_rule, RuleFilter};
 
 use crate::error::McpError;
 use crate::protocol::ToolDef;
@@ -50,12 +52,18 @@ fn sanitize_ext(raw: &str) -> String {
         .collect()
 }
 
-/// Run all Tier-1 rules in memory against `source` using the caller's logical
-/// `logical_path` (no temp files written to disk). Honors inline
-/// `tt-inspect-ignore` directives identically to CLI and LSP, and returns
-/// deduplicated findings sorted deterministically by `(file, line, rule_id)`.
-fn scan_source_in_memory(source: &str, lang: Language, logical_path: &str) -> Vec<Finding> {
-    let raw = shared_engine().scan_source(source, lang, logical_path);
+/// Run the supplied `engine`'s rules in memory against `source` using the
+/// caller's logical `logical_path` (no temp files written to disk). Honors
+/// inline `tt-inspect-ignore` directives identically to CLI and LSP, and
+/// returns deduplicated findings sorted deterministically by
+/// `(file, line, rule_id)`.
+fn scan_source_in_memory(
+    engine: &Engine,
+    source: &str,
+    lang: Language,
+    logical_path: &str,
+) -> Vec<Finding> {
+    let raw = engine.scan_source(source, lang, logical_path);
     let mut findings = Vec::with_capacity(raw.len());
     let mut seen: HashSet<(String, u32, String)> = HashSet::new();
     for f in raw {
@@ -64,6 +72,27 @@ fn scan_source_in_memory(source: &str, lang: Language, logical_path: &str) -> Ve
         }
     }
     findings
+}
+
+fn build_rule_summaries(findings: &[Finding]) -> BTreeMap<String, Value> {
+    let mut summaries = BTreeMap::new();
+    for f in findings {
+        if summaries.contains_key(&f.rule_id) {
+            continue;
+        }
+        if let Some(meta) = lookup_rule(&f.rule_id) {
+            summaries.insert(
+                f.rule_id.clone(),
+                json!({
+                    "title": meta.title,
+                    "why_it_costs_money": meta.why_it_costs_money,
+                    "how_to_fix": meta.how_to_fix,
+                    "autofixable": meta.autofixable,
+                }),
+            );
+        }
+    }
+    summaries
 }
 
 fn count_autofixable(findings: &[Finding], lang: Language, fix_opts: FixOptions) -> usize {
@@ -252,6 +281,10 @@ struct Input {
     autofix: Option<bool>,
     #[serde(default)]
     default_max_tokens: Option<u32>,
+    #[serde(default)]
+    only_rules: Option<Vec<String>>,
+    #[serde(default)]
+    exclude_rules: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -315,6 +348,16 @@ impl Tool for InspectDiffTool {
                         "minimum": MIN_DEFAULT_MAX_TOKENS,
                         "maximum": MAX_DEFAULT_MAX_TOKENS,
                         "description": "Optional positive token cap (1..=200000). When set with `autofix: true`, enables opt-in autofix for `output-no-max-tokens` findings."
+                    },
+                    "only_rules": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional allowlist of Tier-1 rule IDs to scan and autofix (e.g. ['model-deprecated', 'output-n-greater-than-one']). Unknown IDs fail with a suggestion."
+                    },
+                    "exclude_rules": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional denylist of Tier-1 rule IDs to skip during scanning and autofix. Unknown IDs fail with a suggestion."
                     }
                 },
                 "required": ["file_path", "proposed_content"]
@@ -337,6 +380,15 @@ impl Tool for InspectDiffTool {
             default_max_tokens: inp.default_max_tokens,
         };
 
+        let only_vec = inp.only_rules.unwrap_or_default();
+        let exclude_vec = inp.exclude_rules.unwrap_or_default();
+        let rule_filter = if only_vec.is_empty() && exclude_vec.is_empty() {
+            None
+        } else {
+            let parsed = RuleFilter::new(only_vec, exclude_vec).map_err(McpError::InvalidParams)?;
+            (!parsed.is_empty()).then_some(parsed)
+        };
+
         let raw_ext = std::path::Path::new(&inp.file_path)
             .extension()
             .and_then(|x| x.to_str())
@@ -351,6 +403,7 @@ impl Tool for InspectDiffTool {
         let Some(lang) = Language::from_extension(&ext) else {
             return Ok(json!({
                 "findings": [],
+                "rule_summaries": {},
                 "scanned": false,
                 "detected_language": Value::Null,
                 "autofixable_count": 0,
@@ -362,7 +415,11 @@ impl Tool for InspectDiffTool {
             }));
         };
 
-        let all_findings = scan_source_in_memory(&inp.proposed_content, lang, &inp.file_path);
+        let filtered_engine = rule_filter.as_ref().map(engine_with_filter);
+        let engine: &Engine = filtered_engine.as_ref().unwrap_or_else(|| shared_engine());
+
+        let all_findings =
+            scan_source_in_memory(engine, &inp.proposed_content, lang, &inp.file_path);
 
         let changed_ranges: Option<Vec<(u32, u32)>> = if inp.changed_only.unwrap_or(false) {
             inp.original_content
@@ -386,35 +443,38 @@ impl Tool for InspectDiffTool {
         };
 
         let autofixable_count = count_autofixable(&findings, lang, fix_opts);
+        let rule_summaries = build_rule_summaries(&findings);
 
         let mut response = if inp.autofix.unwrap_or(false) {
-            let outcome = fix_source_with_options(
+            let outcome = fix_source_with_filter(
                 &inp.proposed_content,
                 lang,
                 &inp.file_path,
                 &findings,
                 fix_opts,
+                rule_filter.as_ref(),
             );
-            let remaining_findings =
-                if !outcome.applied_edits.is_empty() && outcome.fixed != inp.proposed_content {
-                    let rescanned = scan_source_in_memory(&outcome.fixed, lang, &inp.file_path);
-                    match &changed_ranges {
-                        Some(ranges) => {
-                            let adjusted = adjust_ranges_for_edits(
-                                &inp.proposed_content,
-                                ranges,
-                                &outcome.applied_edits,
-                            );
-                            rescanned
-                                .into_iter()
-                                .filter(|f| line_in_ranges(f.line, &adjusted))
-                                .collect()
-                        }
-                        None => rescanned,
+            let remaining_findings = if !outcome.applied_edits.is_empty()
+                && outcome.fixed != inp.proposed_content
+            {
+                let rescanned = scan_source_in_memory(engine, &outcome.fixed, lang, &inp.file_path);
+                match &changed_ranges {
+                    Some(ranges) => {
+                        let adjusted = adjust_ranges_for_edits(
+                            &inp.proposed_content,
+                            ranges,
+                            &outcome.applied_edits,
+                        );
+                        rescanned
+                            .into_iter()
+                            .filter(|f| line_in_ranges(f.line, &adjusted))
+                            .collect()
                     }
-                } else {
-                    findings.clone()
-                };
+                    None => rescanned,
+                }
+            } else {
+                findings.clone()
+            };
             let applied_edits: Vec<AppliedEditJson> = outcome
                 .applied_edits
                 .into_iter()
@@ -439,6 +499,7 @@ impl Tool for InspectDiffTool {
 
             json!({
                 "findings": findings,
+                "rule_summaries": rule_summaries,
                 "scanned": true,
                 "detected_language": lang,
                 "autofixable_count": autofixable_count,
@@ -452,6 +513,7 @@ impl Tool for InspectDiffTool {
         } else {
             json!({
                 "findings": findings,
+                "rule_summaries": rule_summaries,
                 "scanned": true,
                 "detected_language": lang,
                 "autofixable_count": autofixable_count,
@@ -1052,5 +1114,115 @@ def ask(msg: str):
         // Empty / all-junk extensions collapse to empty (no suffix).
         assert_eq!(sanitize_ext(""), "");
         assert_eq!(sanitize_ext("!@#$"), "");
+    }
+
+    #[tokio::test]
+    async fn only_rules_exclude_rules_and_rule_summaries_work_end_to_end() {
+        let src = r#"from openai import OpenAI
+
+client = OpenAI()
+
+def run(user_msg: str):
+    return client.chat.completions.create(
+        model="gpt-4-turbo-preview",
+        n=3,
+        max_completion_tokens=256,
+        messages=[{"role": "user", "content": user_msg}],
+    )
+"#;
+
+        // 1. only_rules restricts scan, autofix, rescan, and rule_summaries strictly to selected rules.
+        let only_out = InspectDiffTool
+            .call(json!({
+                "file_path": "src/agents/runner.py",
+                "proposed_content": src,
+                "only_rules": ["output-n-greater-than-one"],
+                "autofix": true
+            }))
+            .await
+            .unwrap();
+        let only_findings = only_out["findings"].as_array().unwrap();
+        assert_eq!(only_findings.len(), 1);
+        assert_eq!(
+            only_findings[0]["rule_id"],
+            json!("output-n-greater-than-one")
+        );
+        assert!(only_out["fixed_content"].as_str().unwrap().contains("n=1"));
+        assert!(
+            only_out["fixed_content"]
+                .as_str()
+                .unwrap()
+                .contains("\"gpt-4-turbo-preview\""),
+            "unselected model-deprecated rule must not be patched"
+        );
+        assert!(
+            only_out["remaining_findings"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "post-autofix rescan must honor only_rules: {only_out}"
+        );
+        let summaries = only_out["rule_summaries"].as_object().unwrap();
+        assert_eq!(summaries.len(), 1);
+        let n_summary = summaries
+            .get("output-n-greater-than-one")
+            .expect("rule_summaries must contain finding rule_id");
+        assert!(n_summary["title"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(n_summary["why_it_costs_money"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(n_summary["how_to_fix"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(n_summary["autofixable"], json!(true));
+
+        // 2. exclude_rules omits excluded rules from scan, autofix, and rule_summaries.
+        let excl_out = InspectDiffTool
+            .call(json!({
+                "file_path": "src/agents/runner.py",
+                "proposed_content": src,
+                "exclude_rules": ["model-deprecated"]
+            }))
+            .await
+            .unwrap();
+        let excl_ids: Vec<&str> = excl_out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["rule_id"].as_str().unwrap())
+            .collect();
+        assert!(!excl_ids.contains(&"model-deprecated"));
+        assert!(excl_ids.contains(&"output-n-greater-than-one"));
+        let excl_summaries = excl_out["rule_summaries"].as_object().unwrap();
+        assert!(!excl_summaries.contains_key("model-deprecated"));
+        assert!(excl_summaries.contains_key("output-n-greater-than-one"));
+
+        // 3. Unknown rule ID returns InvalidParams with typo suggestion.
+        let bad_err = InspectDiffTool
+            .call(json!({
+                "file_path": "src/agents/runner.py",
+                "proposed_content": src,
+                "only_rules": ["model-deprected"]
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            bad_err
+                .to_string()
+                .contains("did you mean 'model-deprecated'?"),
+            "expected suggestion in error: {bad_err}"
+        );
+
+        // 4. Empty effective rule set (only cancelled by exclude) fails closed.
+        let empty_err = InspectDiffTool
+            .call(json!({
+                "file_path": "src/agents/runner.py",
+                "proposed_content": src,
+                "only_rules": ["model-deprecated"],
+                "exclude_rules": ["model-deprecated"]
+            }))
+            .await
+            .unwrap_err();
+        assert!(empty_err.to_string().contains("0 active rules"));
     }
 }

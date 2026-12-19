@@ -16,14 +16,21 @@ use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use tt_inspect_cli::baseline;
 use tt_inspect_cli::cost_diff::CostProfileOverrides;
+use tt_inspect_cli::explain::{
+    filter_catalog, format_actionable_tips, format_rule_explanation, format_rule_list,
+    ListRulesFormat,
+};
 use tt_inspect_cli::fix::{
     format_dry_run_output, format_fix_summary, sarif_fixes_from_report, FixMode, FixOptions,
 };
-use tt_inspect_cli::git_diff::{fix_paths_scoped, scan_paths_scoped, DiffTarget, GitDiffScope};
+use tt_inspect_cli::git_diff::{
+    fix_paths_scoped_with_filter, scan_paths_scoped_with_filter, DiffTarget, GitDiffScope,
+};
 use tt_inspect_cli::init::{
     format_gitlab_ci_tip, format_lsp_guidance, InitOptions, ProviderChoice, RepoVisibility,
 };
 use tt_inspect_core::Severity;
+use tt_inspect_rules_tier1::catalog::RuleFilter;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -147,6 +154,68 @@ struct Args {
         conflicts_with_all = ["cost_diff", "changed_only", "changed_files_only"]
     )]
     staged: bool,
+
+    /// Run only the specified Tier-1 rule ID(s) (repeatable or comma-delimited).
+    #[arg(
+        long,
+        value_name = "RULE_ID",
+        value_delimiter = ',',
+        conflicts_with = "cost_diff"
+    )]
+    only: Vec<String>,
+
+    /// Exclude the specified Tier-1 rule ID(s) (repeatable or comma-delimited).
+    #[arg(
+        long,
+        value_name = "RULE_ID",
+        value_delimiter = ',',
+        conflicts_with = "cost_diff"
+    )]
+    exclude: Vec<String>,
+
+    /// List all shipped Tier-1 rules in plain English (`--format table|markdown|json`)
+    /// and exit 0.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "cost_diff",
+            "explain",
+            "fix",
+            "fix_dry_run",
+            "write_baseline",
+            "baseline",
+            "only",
+            "exclude"
+        ]
+    )]
+    list_rules: bool,
+
+    /// With `--list-rules`, show only rules with default deterministic AST autofix support.
+    #[arg(long, requires = "list_rules")]
+    autofix_only: bool,
+
+    /// With `--list-rules`, filter rules by category (`Prompt Cache`, `Agent Loops`,
+    /// `Model Routing`, `Output Limits`, `Repo Config`).
+    #[arg(long, value_name = "CAT", requires = "list_rules")]
+    category: Option<String>,
+
+    /// Print a plain-English explanation of a single rule (what it catches, why it
+    /// costs money, how to fix it) and exit 0.
+    #[arg(
+        long,
+        value_name = "RULE_ID",
+        conflicts_with_all = [
+            "cost_diff",
+            "list_rules",
+            "fix",
+            "fix_dry_run",
+            "write_baseline",
+            "baseline",
+            "only",
+            "exclude"
+        ]
+    )]
+    explain: Option<String>,
 
     /// Accepted for parity with `tt inspect --no-color`.
     #[arg(long)]
@@ -333,6 +402,35 @@ fn resolve_paths(paths: &[String]) -> Vec<String> {
     }
 }
 
+fn write_or_print(output: Option<&str>, content: &str, label: &str) -> anyhow::Result<()> {
+    match output {
+        Some(p) if !p.is_empty() && p != "-" => {
+            std::fs::write(p, content)
+                .map_err(|e| anyhow::anyhow!("failed to write {label} to {p}: {e}"))?;
+            eprintln!("wrote {label} to {p}");
+        }
+        _ => print!("{content}"),
+    }
+    Ok(())
+}
+
+fn run_list_rules(
+    category: Option<&str>,
+    autofix_only: bool,
+    format: Option<&str>,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let fmt = ListRulesFormat::resolve(format, output)?;
+    let rules = filter_catalog(category, autofix_only).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let rendered = format_rule_list(&rules, fmt);
+    write_or_print(output, &rendered, "rule list")
+}
+
+fn run_explain(rule_id: &str, output: Option<&str>) -> anyhow::Result<()> {
+    let card = format_rule_explanation(rule_id).map_err(|e| anyhow::anyhow!("{e}"))?;
+    write_or_print(output, &card, "rule explanation")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_inspect(
     paths: &[String],
@@ -345,17 +443,25 @@ fn run_inspect(
     diff_target: Option<&DiffTarget>,
     write_baseline: Option<&Path>,
     baseline_path: Option<&Path>,
+    only: &[String],
+    exclude: &[String],
 ) -> anyhow::Result<()> {
     let resolved = resolve_paths(paths);
     let path_bufs: Vec<PathBuf> = resolved.iter().map(PathBuf::from).collect();
     let out_format = inspect_output_format(format, output)?;
     let fix_opts = FixOptions { default_max_tokens };
+    let rule_filter = if only.is_empty() && exclude.is_empty() {
+        None
+    } else {
+        Some(RuleFilter::new(only.to_vec(), exclude.to_vec()).map_err(|e| anyhow::anyhow!("{e}"))?)
+    };
     let diff_scope = diff_target
         .map(|target| GitDiffScope::collect(&path_bufs, target))
         .transpose()?;
 
     if let Some(write_path) = write_baseline {
-        let findings = scan_paths_scoped(&path_bufs, diff_scope.as_ref());
+        let findings =
+            scan_paths_scoped_with_filter(&path_bufs, diff_scope.as_ref(), rule_filter.as_ref());
         let root = baseline::resolve_baseline_root(&path_bufs);
         let snapshot = baseline::build_baseline(&findings, &root);
         baseline::write_baseline(write_path, &snapshot)?;
@@ -372,7 +478,13 @@ fn run_inspect(
     let loaded_baseline = baseline_path.map(baseline::load_baseline).transpose()?;
 
     if fix_dry_run {
-        let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::DryRun, fix_opts)?;
+        let report = fix_paths_scoped_with_filter(
+            &path_bufs,
+            diff_scope.as_ref(),
+            FixMode::DryRun,
+            fix_opts,
+            rule_filter.as_ref(),
+        )?;
         let out_text = if out_format == OutputFormat::Sarif {
             let sarif_fixes = sarif_fixes_from_report(&report);
             tt_inspect_core::output::format_sarif_with_fixes(&report.initial_findings, &sarif_fixes)
@@ -394,11 +506,17 @@ fn run_inspect(
     let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
 
     let scanned_findings = if fix {
-        let report = fix_paths_scoped(&path_bufs, diff_scope.as_ref(), FixMode::Apply, fix_opts)?;
+        let report = fix_paths_scoped_with_filter(
+            &path_bufs,
+            diff_scope.as_ref(),
+            FixMode::Apply,
+            fix_opts,
+            rule_filter.as_ref(),
+        )?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
-        scan_paths_scoped(&path_bufs, diff_scope.as_ref())
+        scan_paths_scoped_with_filter(&path_bufs, diff_scope.as_ref(), rule_filter.as_ref())
     };
 
     let findings = if let Some(ref base) = loaded_baseline {
@@ -446,6 +564,11 @@ fn run_inspect(
             "{} finding(s) · {c} critical · {h} high · {m} medium · {l} low",
             findings.len()
         );
+    }
+
+    let tips = format_actionable_tips(&findings, fix);
+    if !tips.is_empty() {
+        eprint!("{tips}");
     }
 
     let above_count = findings
@@ -688,6 +811,17 @@ fn main() -> anyhow::Result<()> {
     }
 
     let args = Args::parse_from(normalize_inspect_argv(raw));
+    if args.list_rules {
+        return run_list_rules(
+            args.category.as_deref(),
+            args.autofix_only,
+            args.format.as_deref(),
+            args.output.as_deref(),
+        );
+    }
+    if let Some(rule_id) = args.explain.as_deref() {
+        return run_explain(rule_id, args.output.as_deref());
+    }
     if args.cost_diff {
         let profile_overrides = CostProfileOverrides {
             input_tokens: args.input_tokens,
@@ -721,6 +855,8 @@ fn main() -> anyhow::Result<()> {
             diff_target.as_ref(),
             args.write_baseline.as_deref(),
             args.baseline.as_deref(),
+            &args.only,
+            &args.exclude,
         )
     }
 }
@@ -1005,6 +1141,8 @@ resp = client.chat.completions.create(
             None,
             None,
             None,
+            &[],
+            &[],
         )
         .unwrap();
         let html = std::fs::read_to_string(&html_out).unwrap();
@@ -1023,6 +1161,8 @@ resp = client.chat.completions.create(
             None,
             None,
             None,
+            &[],
+            &[],
         )
         .unwrap();
         let badge: serde_json::Value =
@@ -1043,6 +1183,8 @@ resp = client.chat.completions.create(
             None,
             None,
             None,
+            &[],
+            &[],
         )
         .unwrap();
         let svg = std::fs::read_to_string(&svg_out).unwrap();
@@ -1061,6 +1203,8 @@ resp = client.chat.completions.create(
             None,
             None,
             None,
+            &[],
+            &[],
         )
         .unwrap();
         let sarif: serde_json::Value =
@@ -1231,5 +1375,163 @@ resp = client.chat.completions.create(
         let parsed_init = InitArgs::try_parse_from(init_argv).unwrap();
         assert!(parsed_init.vscode);
         assert!(InitOptions::from(&parsed_init).vscode);
+    }
+
+    #[test]
+    fn cli_parses_only_exclude_list_rules_and_explain_flags() {
+        let filter_raw: Vec<String> = [
+            "tt-inspect",
+            ".",
+            "--only",
+            "model-deprecated,output-n-greater-than-one",
+            "--only",
+            "output-no-max-tokens",
+            "--exclude",
+            "output-no-max-tokens",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = Args::try_parse_from(normalize_inspect_argv(filter_raw)).unwrap();
+        assert_eq!(
+            parsed.only,
+            vec![
+                "model-deprecated",
+                "output-n-greater-than-one",
+                "output-no-max-tokens"
+            ]
+        );
+        assert_eq!(parsed.exclude, vec!["output-no-max-tokens"]);
+
+        let list_raw: Vec<String> = [
+            "tt-inspect",
+            "--list-rules",
+            "--autofix-only",
+            "--category",
+            "Prompt Cache",
+            "--format",
+            "json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed_list = Args::try_parse_from(normalize_inspect_argv(list_raw)).unwrap();
+        assert!(parsed_list.list_rules);
+        assert!(parsed_list.autofix_only);
+        assert_eq!(parsed_list.category.as_deref(), Some("Prompt Cache"));
+        assert_eq!(parsed_list.format.as_deref(), Some("json"));
+
+        let explain_raw: Vec<String> = ["tt-inspect", "--explain", "model-deprecated"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed_explain = Args::try_parse_from(normalize_inspect_argv(explain_raw)).unwrap();
+        assert_eq!(parsed_explain.explain.as_deref(), Some("model-deprecated"));
+
+        // `--autofix-only` requires `--list-rules`.
+        let invalid_auto: Vec<String> = ["tt-inspect", "--autofix-only"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(Args::try_parse_from(normalize_inspect_argv(invalid_auto)).is_err());
+
+        // `--list-rules` conflicts with `--explain`.
+        let conflict: Vec<String> = [
+            "tt-inspect",
+            "--list-rules",
+            "--explain",
+            "model-deprecated",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(Args::try_parse_from(normalize_inspect_argv(conflict)).is_err());
+    }
+
+    #[test]
+    fn run_inspect_filters_rules_and_list_or_explain_write_clean_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let py_file = tmp.path().join("app.py");
+        std::fs::write(
+            &py_file,
+            r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4-0613",
+    n=3,
+    max_completion_tokens=256,
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#,
+        )
+        .unwrap();
+
+        let paths = vec![py_file.to_string_lossy().into_owned()];
+        let json_out = tmp.path().join("filtered.json");
+        run_inspect(
+            &paths,
+            "critical",
+            Some(json_out.to_str().unwrap()),
+            Some("json"),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &["output-n-greater-than-one".to_string()],
+            &[],
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["rule_id"], "output-n-greater-than-one");
+
+        // Unknown rule fails closed with suggestion.
+        let bad_err = run_inspect(
+            &paths,
+            "critical",
+            Some(json_out.to_str().unwrap()),
+            Some("json"),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &["model-deprected".to_string()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(bad_err
+            .to_string()
+            .contains("did you mean 'model-deprecated'?"));
+
+        // --list-rules JSON output writes all 40 rules cleanly.
+        let rules_json = tmp.path().join("rules.json");
+        run_list_rules(
+            None,
+            false,
+            Some("json"),
+            Some(rules_json.to_str().unwrap()),
+        )
+        .unwrap();
+        let rules_arr: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rules_json).unwrap()).unwrap();
+        assert_eq!(rules_arr.as_array().unwrap().len(), 40);
+
+        // --explain writes plain-English card and fails closed on typo.
+        let card_path = tmp.path().join("explain.txt");
+        run_explain("model-deprecated", Some(card_path.to_str().unwrap())).unwrap();
+        let card = std::fs::read_to_string(&card_path).unwrap();
+        assert!(card.contains("Why it costs money:"));
+        assert!(card.contains("https://tokentrimmer.com/inspect/model-deprecated"));
+
+        let explain_err = run_explain("model-deprected", None).unwrap_err();
+        assert!(explain_err
+            .to_string()
+            .contains("did you mean 'model-deprecated'?"));
     }
 }

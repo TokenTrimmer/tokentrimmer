@@ -144,6 +144,24 @@ inputs:
       `--baseline`.
     required: false
     default: ''
+  only-rules:
+    description: >-
+      Optional comma-separated list of Tier-1 rule IDs to run (passes
+      `--only <only-rules>` to static-analysis findings, inline PR annotations,
+      `--fix-dry-run` diff previews, and SARIF scans). Leave empty to run all
+      rules. Falls back gracefully if an older pinned CLI does not yet support
+      `--only`.
+    required: false
+    default: ''
+  exclude-rules:
+    description: >-
+      Optional comma-separated list of Tier-1 rule IDs to skip (passes
+      `--exclude <exclude-rules>` to static-analysis findings, inline PR
+      annotations, `--fix-dry-run` diff previews, and SARIF scans). Leave empty
+      to exclude no rules. Falls back gracefully if an older pinned CLI does not
+      yet support `--exclude`.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -263,6 +281,8 @@ runs:
         INCLUDE_FIX_PREVIEW: ${{ inputs.include-fix-preview }}
         CHANGED_ONLY: ${{ inputs.changed-only }}
         BASELINE_FILE: ${{ inputs.baseline-file }}
+        ONLY_RULES: ${{ inputs.only-rules }}
+        EXCLUDE_RULES: ${{ inputs.exclude-rules }}
       run: |
         set -euo pipefail
 
@@ -285,6 +305,15 @@ runs:
         baseline_args=()
         if [ -n "$BASELINE_FILE" ]; then
           baseline_args=(--baseline "$BASELINE_FILE")
+        fi
+
+        # Optional rule allowlist/denylist: pass --only / --exclude when configured.
+        rule_filter_args=()
+        if [ -n "$ONLY_RULES" ]; then
+          rule_filter_args+=(--only "$ONLY_RULES")
+        fi
+        if [ -n "$EXCLUDE_RULES" ]; then
+          rule_filter_args+=(--exclude "$EXCLUDE_RULES")
         fi
 
         report="$(mktemp -t tt-cost-diff.XXXXXX.md)"
@@ -324,24 +353,30 @@ runs:
 
         # Optional static-analysis findings summary (never gates the cost-diff check,
         # and degrades gracefully if an older pinned CLI lacks `--format markdown`,
-        # `--changed-only`, or `--baseline`).
+        # `--changed-only`, `--baseline`, or `--only`/`--exclude`).
         findings_count=""
         if [ "$INCLUDE_FINDINGS" = "true" ]; then
           findings_md="$(mktemp -t tt-findings.XXXXXX.md)"
           findings_err="$(mktemp -t tt-findings-err.XXXXXX.log)"
           set +e
-          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color "${changed_args[@]}" "${baseline_args[@]}" > "$findings_md" 2> "$findings_err"
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color "${changed_args[@]}" "${baseline_args[@]}" "${rule_filter_args[@]}" > "$findings_md" 2> "$findings_err"
           findings_rc=$?
           if [ "${#changed_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--changed-only|unrecognized.*--changed-only" "$findings_err"; then
             echo "::notice::Installed CLI does not support --changed-only; falling back to full-path findings scan."
             changed_args=()
-            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color "${baseline_args[@]}" > "$findings_md" 2> "$findings_err"
+            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color "${baseline_args[@]}" "${rule_filter_args[@]}" > "$findings_md" 2> "$findings_err"
             findings_rc=$?
           fi
           if [ "${#baseline_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--baseline|unrecognized.*--baseline" "$findings_err"; then
             echo "::notice::Installed CLI does not support --baseline; falling back to unbaselined findings scan."
             baseline_args=()
-            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color "${changed_args[@]}" > "$findings_md" 2> "$findings_err"
+            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color "${changed_args[@]}" "${rule_filter_args[@]}" > "$findings_md" 2> "$findings_err"
+            findings_rc=$?
+          fi
+          if [ "${#rule_filter_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--(only|exclude)|unrecognized.*--(only|exclude)" "$findings_err"; then
+            echo "::notice::Installed CLI does not support --only/--exclude; falling back to all rules for findings scan."
+            rule_filter_args=()
+            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format markdown --no-color "${changed_args[@]}" "${baseline_args[@]}" > "$findings_md" 2> "$findings_err"
             findings_rc=$?
           fi
           set -e
@@ -379,11 +414,17 @@ runs:
           fix_diff="$(mktemp -t tt-fix-preview.XXXXXX.diff)"
           fix_err="$(mktemp -t tt-fix-preview-err.XXXXXX.log)"
           set +e
-          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color "${changed_args[@]}" > "$fix_diff" 2> "$fix_err"
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color "${changed_args[@]}" "${rule_filter_args[@]}" > "$fix_diff" 2> "$fix_err"
           fix_rc=$?
           if [ "${#changed_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--changed-only|unrecognized.*--changed-only" "$fix_err"; then
             changed_args=()
-            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color > "$fix_diff" 2> "$fix_err"
+            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color "${rule_filter_args[@]}" > "$fix_diff" 2> "$fix_err"
+            fix_rc=$?
+          fi
+          if [ "${#rule_filter_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--(only|exclude)|unrecognized.*--(only|exclude)" "$fix_err"; then
+            echo "::notice::Installed CLI does not support --only/--exclude; falling back to all rules for auto-fix preview."
+            rule_filter_args=()
+            "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --fix-dry-run --no-color "${changed_args[@]}" > "$fix_diff" 2> "$fix_err"
             fix_rc=$?
           fi
           set -e
@@ -470,6 +511,8 @@ runs:
         SCAN_PATH: ${{ inputs.path }}
         CHANGED_ONLY: ${{ inputs.changed-only }}
         BASELINE_FILE: ${{ inputs.baseline-file }}
+        ONLY_RULES: ${{ inputs.only-rules }}
+        EXCLUDE_RULES: ${{ inputs.exclude-rules }}
         BASE_REF: ${{ steps.run.outputs.base-ref }}
       run: |
         set -euo pipefail
@@ -488,21 +531,35 @@ runs:
           baseline_args=(--baseline "$BASELINE_FILE")
         fi
 
+        rule_filter_args=()
+        if [ -n "$ONLY_RULES" ]; then
+          rule_filter_args+=(--only "$ONLY_RULES")
+        fi
+        if [ -n "$EXCLUDE_RULES" ]; then
+          rule_filter_args+=(--exclude "$EXCLUDE_RULES")
+        fi
+
         # Run static-analysis rules in JSON mode without gating the job so
         # private repos receive native inline PR diff annotations (zero GHAS
         # license required) while the cost-diff gate verdict stays independent.
         set +e
-        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color "${changed_args[@]}" "${baseline_args[@]}" > "$findings_json" 2> "$findings_err"
+        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color "${changed_args[@]}" "${baseline_args[@]}" "${rule_filter_args[@]}" > "$findings_json" 2> "$findings_err"
         ann_rc=$?
         if [ "${#changed_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--changed-only|unrecognized.*--changed-only" "$findings_err"; then
           changed_args=()
-          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color "${baseline_args[@]}" > "$findings_json" 2> "$findings_err"
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color "${baseline_args[@]}" "${rule_filter_args[@]}" > "$findings_json" 2> "$findings_err"
           ann_rc=$?
         fi
         if [ "${#baseline_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--baseline|unrecognized.*--baseline" "$findings_err"; then
           echo "::notice::Installed CLI does not support --baseline; falling back to unbaselined PR annotations."
           baseline_args=()
-          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color "${changed_args[@]}" > "$findings_json" 2> "$findings_err"
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color "${changed_args[@]}" "${rule_filter_args[@]}" > "$findings_json" 2> "$findings_err"
+          ann_rc=$?
+        fi
+        if [ "${#rule_filter_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--(only|exclude)|unrecognized.*--(only|exclude)" "$findings_err"; then
+          echo "::notice::Installed CLI does not support --only/--exclude; falling back to all rules for PR annotations."
+          rule_filter_args=()
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format json --fail-on critical --no-color "${changed_args[@]}" "${baseline_args[@]}" > "$findings_json" 2> "$findings_err"
           ann_rc=$?
         fi
         set -e
@@ -653,6 +710,8 @@ runs:
         SARIF_FAIL_ON: ${{ inputs.sarif-fail-on }}
         CHANGED_ONLY: ${{ inputs.changed-only }}
         BASELINE_FILE: ${{ inputs.baseline-file }}
+        ONLY_RULES: ${{ inputs.only-rules }}
+        EXCLUDE_RULES: ${{ inputs.exclude-rules }}
         BASE_REF: ${{ steps.run.outputs.base-ref }}
       run: |
         set -euo pipefail
@@ -671,6 +730,14 @@ runs:
           baseline_args=(--baseline "$BASELINE_FILE")
         fi
 
+        rule_filter_args=()
+        if [ -n "$ONLY_RULES" ]; then
+          rule_filter_args+=(--only "$ONLY_RULES")
+        fi
+        if [ -n "$EXCLUDE_RULES" ]; then
+          rule_filter_args+=(--exclude "$EXCLUDE_RULES")
+        fi
+
         # Generate SARIF WITHOUT gating so a genuine setup error fails this step
         # loudly rather than being mistaken for "findings found". The findings
         # gate is applied separately in the "Fail on findings" step below, using
@@ -678,18 +745,24 @@ runs:
         # stdout; we redirect it to the file. (Stdout is clean: the CLI silences
         # its startup log line for machine-readable stdout output.)
         set +e
-        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical "${changed_args[@]}" "${baseline_args[@]}" > "$sarif_file" 2> "$sarif_err"
+        "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical "${changed_args[@]}" "${baseline_args[@]}" "${rule_filter_args[@]}" > "$sarif_file" 2> "$sarif_err"
         sarif_rc=$?
         if [ "${#changed_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--changed-only|unrecognized.*--changed-only" "$sarif_err"; then
           echo "::notice::Installed CLI does not support --changed-only; falling back to full-path SARIF scan."
           changed_args=()
-          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical "${baseline_args[@]}" > "$sarif_file" 2> "$sarif_err"
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical "${baseline_args[@]}" "${rule_filter_args[@]}" > "$sarif_file" 2> "$sarif_err"
           sarif_rc=$?
         fi
         if [ "${#baseline_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--baseline|unrecognized.*--baseline" "$sarif_err"; then
           echo "::notice::Installed CLI does not support --baseline; falling back to unbaselined SARIF scan."
           baseline_args=()
-          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical "${changed_args[@]}" > "$sarif_file" 2> "$sarif_err"
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical "${changed_args[@]}" "${rule_filter_args[@]}" > "$sarif_file" 2> "$sarif_err"
+          sarif_rc=$?
+        fi
+        if [ "${#rule_filter_args[@]}" -gt 0 ] && grep -qiE "unexpected argument.*--(only|exclude)|unrecognized.*--(only|exclude)" "$sarif_err"; then
+          echo "::notice::Installed CLI does not support --only/--exclude; falling back to all rules for SARIF scan."
+          rule_filter_args=()
+          "${TT_BIN:?tt-cli install did not export TT_BIN}" inspect "$SCAN_PATH" --format sarif --fail-on critical "${changed_args[@]}" "${baseline_args[@]}" > "$sarif_file" 2> "$sarif_err"
           sarif_rc=$?
         fi
         set -e

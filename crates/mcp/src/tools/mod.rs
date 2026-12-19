@@ -48,6 +48,7 @@ pub mod batch_savings;
 pub mod budget_cache_health;
 pub mod compare_model_pricing;
 pub mod cost_control;
+pub mod explain_rule;
 pub mod find_route_for;
 pub mod fix_prompt_cache_payload;
 pub mod get_repo_context;

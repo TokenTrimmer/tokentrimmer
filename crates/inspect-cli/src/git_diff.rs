@@ -13,10 +13,11 @@ use std::process::Command as ProcCommand;
 
 use anyhow::Context;
 use tt_inspect_core::{Finding, Language};
+use tt_inspect_rules_tier1::catalog::RuleFilter;
 
 use crate::fix::{
-    default_engine, fix_paths_with_options, fix_source_with_options, FileFixResult, FixMode,
-    FixOptions, FixReport, SkippedFinding, TextEdit,
+    default_engine, engine_with_filter, fix_paths_with_filter, fix_source_with_filter,
+    FileFixResult, FixMode, FixOptions, FixReport, SkippedFinding, TextEdit,
 };
 
 /// How git diff scoping is requested on the CLI.
@@ -447,8 +448,11 @@ fn line_in_ranges(line: u32, ranges: &[(u32, u32)]) -> bool {
         .any(|&(start, end)| line >= start && line <= end)
 }
 
-fn scan_paths_dedup(paths: &[PathBuf]) -> Vec<Finding> {
-    let engine = default_engine();
+fn scan_paths_dedup(paths: &[PathBuf], filter: Option<&RuleFilter>) -> Vec<Finding> {
+    let engine = filter
+        .filter(|f| !f.is_empty())
+        .map(engine_with_filter)
+        .unwrap_or_else(default_engine);
     let mut findings = Vec::new();
     let mut seen: HashSet<(String, u32, String)> = HashSet::new();
     for path in paths {
@@ -471,8 +475,18 @@ fn scan_paths_dedup(paths: &[PathBuf]) -> Vec<Finding> {
 /// according to `scope`.
 #[must_use]
 pub fn scan_paths_scoped(paths: &[PathBuf], scope: Option<&GitDiffScope>) -> Vec<Finding> {
+    scan_paths_scoped_with_filter(paths, scope, None)
+}
+
+/// Like [`scan_paths_scoped`], restricting execution to rules matching `filter`.
+#[must_use]
+pub fn scan_paths_scoped_with_filter(
+    paths: &[PathBuf],
+    scope: Option<&GitDiffScope>,
+    filter: Option<&RuleFilter>,
+) -> Vec<Finding> {
     let Some(diff_scope) = scope else {
-        return scan_paths_dedup(paths);
+        return scan_paths_dedup(paths, filter);
     };
 
     let scoped_paths = diff_scope.scoped_scan_paths(paths);
@@ -480,14 +494,14 @@ pub fn scan_paths_scoped(paths: &[PathBuf], scope: Option<&GitDiffScope>) -> Vec
         return Vec::new();
     }
 
-    let raw = scan_paths_dedup(&scoped_paths);
+    let raw = scan_paths_dedup(&scoped_paths, filter);
     diff_scope.filter_findings(raw)
 }
 
 /// Compute (and optionally apply) deterministic AST-verified autofixes across
 /// `paths`, composing cleanly with incremental [`GitDiffScope`] filtering.
 ///
-/// - When `scope` is `None`, delegates to [`fix_paths_with_options`].
+/// - When `scope` is `None`, delegates to [`crate::fix::fix_paths_with_options`].
 /// - For `--changed-files-only`, restricts scanning and fixing to touched files.
 /// - For `--changed-only` / `--staged`, only findings on changed line ranges
 ///   are autofixed; untouched legacy lines in the same file remain unmodified.
@@ -497,8 +511,20 @@ pub fn fix_paths_scoped(
     mode: FixMode,
     opts: FixOptions,
 ) -> anyhow::Result<FixReport> {
+    fix_paths_scoped_with_filter(paths, scope, mode, opts, None)
+}
+
+/// Like [`fix_paths_scoped`], restricting scanning, autofixing, and post-fix
+/// rescanning to rules matching `filter`.
+pub fn fix_paths_scoped_with_filter(
+    paths: &[PathBuf],
+    scope: Option<&GitDiffScope>,
+    mode: FixMode,
+    opts: FixOptions,
+    filter: Option<&RuleFilter>,
+) -> anyhow::Result<FixReport> {
     let Some(diff_scope) = scope else {
-        return fix_paths_with_options(paths, mode, opts);
+        return fix_paths_with_filter(paths, mode, opts, filter);
     };
 
     let scoped_paths = diff_scope.scoped_scan_paths(paths);
@@ -513,11 +539,11 @@ pub fn fix_paths_scoped(
     }
 
     if diff_scope.mode == DiffFilterMode::ChangedFilesOnly {
-        return fix_paths_with_options(&scoped_paths, mode, opts);
+        return fix_paths_with_filter(&scoped_paths, mode, opts, filter);
     }
 
     // Line-scoped autofix: only patch findings that fall inside changed hunks.
-    let initial_findings = diff_scope.filter_findings(scan_paths_dedup(&scoped_paths));
+    let initial_findings = diff_scope.filter_findings(scan_paths_dedup(&scoped_paths, filter));
 
     let mut by_file: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
     for finding in &initial_findings {
@@ -576,7 +602,8 @@ pub fn fix_paths_scoped(
             }
         };
 
-        let outcome = fix_source_with_options(&original, language, file_str, file_findings, opts);
+        let outcome =
+            fix_source_with_filter(&original, language, file_str, file_findings, opts, filter);
         skipped_manual.extend(outcome.skipped_manual);
 
         if !outcome.applied_edits.is_empty() && outcome.fixed != original {
@@ -615,8 +642,11 @@ pub fn fix_paths_scoped(
         }
     }
 
-    // Re-evaluate remaining findings in the scoped line ranges.
-    let engine = default_engine();
+    // Re-evaluate remaining findings in the scoped line ranges with the same rule filter.
+    let engine = filter
+        .filter(|f| !f.is_empty())
+        .map(engine_with_filter)
+        .unwrap_or_else(default_engine);
     let mut remaining_findings: Vec<Finding> = initial_findings
         .iter()
         .filter(|f| !modified_files.contains_key(&f.file))
@@ -754,5 +784,87 @@ deleted file mode 100644
         assert!(touched.contains(&PathBuf::from("src/a.py")));
         assert!(touched.contains(&PathBuf::from("src/deleted_only.py")));
         assert!(!touched.contains(&PathBuf::from("src/removed.py")));
+    }
+
+    #[test]
+    fn scoped_scan_and_fix_honor_rule_filter_including_post_fix_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let py_file = src_dir.join("app.py");
+        std::fs::write(
+            &py_file,
+            r#"from openai import OpenAI
+
+client = OpenAI()
+
+def run(user_msg: str):
+    return client.chat.completions.create(
+        model="gpt-4-turbo-preview",
+        n=3,
+        max_completion_tokens=256,
+        messages=[{"role": "user", "content": user_msg}],
+    )
+"#,
+        )
+        .unwrap();
+
+        let diff = "\
+diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -5,0 +6,6 @@
++    return client.chat.completions.create(
++        model=\"gpt-4-turbo-preview\",
++        n=3,
++        max_completion_tokens=256,
++        messages=[{\"role\": \"user\", \"content\": user_msg}],
++    )
+";
+        let scope = GitDiffScope::from_diff_text(
+            tmp.path().to_path_buf(),
+            diff,
+            DiffFilterMode::ChangedLines,
+        );
+        let only_n = RuleFilter::new(vec!["output-n-greater-than-one".into()], vec![]).unwrap();
+
+        // Scoped scan honors filter.
+        let scanned =
+            scan_paths_scoped_with_filter(&[tmp.path().to_path_buf()], Some(&scope), Some(&only_n));
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].rule_id, "output-n-greater-than-one");
+
+        // Scoped dry-run fix patches ONLY output-n-greater-than-one and rescans with the same filter.
+        let dry = fix_paths_scoped_with_filter(
+            &[tmp.path().to_path_buf()],
+            Some(&scope),
+            FixMode::DryRun,
+            FixOptions::default(),
+            Some(&only_n),
+        )
+        .unwrap();
+        assert_eq!(dry.initial_findings.len(), 1);
+        assert_eq!(dry.file_fixes.len(), 1);
+        assert!(dry.file_fixes[0].fixed.contains("n=1"));
+        assert!(dry.file_fixes[0].fixed.contains("\"gpt-4-turbo-preview\""));
+        assert!(
+            dry.remaining_findings.is_empty(),
+            "post-fix scoped rescan must honor RuleFilter, got: {:?}",
+            dry.remaining_findings
+        );
+
+        // Scoped apply writes ONLY output-n-greater-than-one fix.
+        let applied = fix_paths_scoped_with_filter(
+            &[tmp.path().to_path_buf()],
+            Some(&scope),
+            FixMode::Apply,
+            FixOptions::default(),
+            Some(&only_n),
+        )
+        .unwrap();
+        assert!(applied.remaining_findings.is_empty());
+        let after = std::fs::read_to_string(&py_file).unwrap();
+        assert!(after.contains("n=1"));
+        assert!(after.contains("\"gpt-4-turbo-preview\""));
     }
 }

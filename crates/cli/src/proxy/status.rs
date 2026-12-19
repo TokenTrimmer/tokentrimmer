@@ -52,7 +52,7 @@ pub fn is_loopback_host(host: &str) -> bool {
     literal.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn format_url_host(host: &str) -> String {
+pub(crate) fn format_url_host(host: &str) -> String {
     let trimmed = host.trim();
     if trimmed.eq_ignore_ascii_case("localhost") {
         return "localhost".to_owned();

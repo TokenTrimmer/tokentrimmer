@@ -101,6 +101,7 @@ use tt_inspect_core::output::{
 use tt_inspect_core::parse::parse_cached;
 use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Engine, Finding, Language};
+use tt_inspect_rules_tier1::catalog::RuleFilter;
 
 /// Rule IDs with default deterministic autofix support (20 rules).
 pub const SUPPORTED_AUTOFIX_RULES: &[&str] = AUTOFIXABLE_RULE_IDS;
@@ -266,6 +267,19 @@ pub fn default_engine() -> Engine {
     engine
 }
 
+/// Build an [`Engine`] loaded only with the Tier-1 rules matching `filter`.
+#[must_use]
+pub fn engine_with_filter(filter: &RuleFilter) -> Engine {
+    if filter.is_empty() {
+        return default_engine();
+    }
+    let mut engine = Engine::new();
+    for rule in filter.filter_rules(tt_inspect_rules_tier1::all_rules()) {
+        engine.add_rule(rule);
+    }
+    engine
+}
+
 fn scan_paths_dedup(engine: &Engine, paths: &[PathBuf]) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut seen: HashSet<(String, u32, String)> = HashSet::new();
@@ -310,7 +324,21 @@ pub fn fix_paths_with_options(
     mode: FixMode,
     opts: FixOptions,
 ) -> anyhow::Result<FixReport> {
-    let engine = default_engine();
+    fix_paths_with_filter(paths, mode, opts, None)
+}
+
+/// Like [`fix_paths_with_options`], restricting initial scan, autofix edit
+/// planning, and post-fix re-scan to rules matching `filter`.
+pub fn fix_paths_with_filter(
+    paths: &[PathBuf],
+    mode: FixMode,
+    opts: FixOptions,
+    filter: Option<&RuleFilter>,
+) -> anyhow::Result<FixReport> {
+    let engine = filter
+        .filter(|f| !f.is_empty())
+        .map(engine_with_filter)
+        .unwrap_or_else(default_engine);
     let initial_findings = scan_paths_dedup(&engine, paths);
 
     let mut by_file: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
@@ -364,7 +392,8 @@ pub fn fix_paths_with_options(
             }
         };
 
-        let outcome = fix_source_with_options(&original, language, file_str, file_findings, opts);
+        let outcome =
+            fix_source_with_filter(&original, language, file_str, file_findings, opts, filter);
         skipped_manual.extend(outcome.skipped_manual);
 
         if !outcome.applied_edits.is_empty() && outcome.fixed != original {
@@ -391,7 +420,7 @@ pub fn fix_paths_with_options(
 
     let remaining_findings = match mode {
         FixMode::Apply => scan_paths_dedup(&engine, paths),
-        FixMode::DryRun => rescan_in_memory(&initial_findings, &in_memory_fixed),
+        FixMode::DryRun => rescan_in_memory(&initial_findings, &in_memory_fixed, filter),
     };
 
     Ok(FixReport {
@@ -408,20 +437,28 @@ pub fn fix_paths_with_options(
 fn rescan_in_memory(
     initial_findings: &[Finding],
     modified: &HashMap<String, (Language, String)>,
+    filter: Option<&RuleFilter>,
 ) -> Vec<Finding> {
-    let rules = tt_inspect_rules_tier1::all_rules();
+    let engine = filter
+        .filter(|f| !f.is_empty())
+        .map(engine_with_filter)
+        .unwrap_or_else(default_engine);
     let mut remaining: Vec<Finding> = initial_findings
         .iter()
         .filter(|f| !modified.contains_key(&f.file))
+        .filter(|f| filter.is_none_or(|rf| rf.matches(&f.rule_id)))
         .cloned()
+        .collect();
+    let mut seen: HashSet<(String, u32, String)> = remaining
+        .iter()
+        .map(|f| (f.file.clone(), f.line, f.rule_id.clone()))
         .collect();
 
     for (file_str, (lang, fixed_src)) in modified {
-        for rule in &rules {
-            if !rule.supported_languages().contains(lang) {
-                continue;
+        for finding in engine.scan_source(fixed_src, *lang, file_str) {
+            if seen.insert((finding.file.clone(), finding.line, finding.rule_id.clone())) {
+                remaining.push(finding);
             }
-            remaining.extend(rule.check(fixed_src, *lang, file_str));
         }
     }
 
@@ -478,6 +515,28 @@ pub fn fix_source(
     findings: &[Finding],
 ) -> SourceFixOutcome {
     fix_source_with_options(source, language, path, findings, FixOptions::default())
+}
+
+/// Like [`fix_source_with_options`], filtering `findings` through `filter` so
+/// excluded rules never emit edits or skipped-manual entries.
+#[must_use]
+pub fn fix_source_with_filter(
+    source: &str,
+    language: Language,
+    path: &str,
+    findings: &[Finding],
+    opts: FixOptions,
+    filter: Option<&RuleFilter>,
+) -> SourceFixOutcome {
+    if let Some(rf) = filter.filter(|f| !f.is_empty()) {
+        let filtered: Vec<Finding> = findings
+            .iter()
+            .filter(|f| rf.matches(&f.rule_id))
+            .cloned()
+            .collect();
+        return fix_source_with_options(source, language, path, &filtered, opts);
+    }
+    fix_source_with_options(source, language, path, findings, opts)
 }
 
 /// Compute and AST-verify deterministic autofixes for a single source string
@@ -9135,5 +9194,80 @@ export async function buildCache(doc: string) {
             "expected at least 108 fixtures fixed cleanly across all 20 autofixers, got {total_fixed}"
         );
         assert_eq!(total_expected_manual, 14);
+    }
+
+    #[test]
+    fn fix_paths_with_filter_only_scans_patches_and_rescans_selected_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let py_file = tmp.path().join("app.py");
+        let original = r#"from openai import OpenAI
+
+client = OpenAI()
+
+def run(user_msg: str):
+    return client.chat.completions.create(
+        model="gpt-4-turbo-preview",
+        n=3,
+        max_completion_tokens=256,
+        messages=[{"role": "user", "content": user_msg}],
+    )
+"#;
+        std::fs::write(&py_file, original).unwrap();
+
+        let only_n = RuleFilter::new(vec!["output-n-greater-than-one".into()], vec![]).unwrap();
+
+        // 1. Dry-run with --only output-n-greater-than-one: scans, patches, and rescans ONLY that rule.
+        let dry = fix_paths_with_filter(
+            std::slice::from_ref(&py_file),
+            FixMode::DryRun,
+            FixOptions::default(),
+            Some(&only_n),
+        )
+        .unwrap();
+        assert_eq!(dry.initial_findings.len(), 1);
+        assert_eq!(dry.initial_findings[0].rule_id, "output-n-greater-than-one");
+        assert_eq!(dry.file_fixes.len(), 1);
+        assert_eq!(dry.file_fixes[0].applied_edits.len(), 1);
+        assert_eq!(
+            dry.file_fixes[0].applied_edits[0].rule_id,
+            "output-n-greater-than-one"
+        );
+        assert!(
+            dry.file_fixes[0].fixed.contains("n=1"),
+            "n=3 must be patched in dry-run"
+        );
+        assert!(
+            dry.file_fixes[0].fixed.contains("\"gpt-4-turbo-preview\""),
+            "unselected model-deprecated rule must NOT be patched"
+        );
+        assert!(
+            dry.remaining_findings.is_empty(),
+            "rescan_in_memory must honor RuleFilter and not leak unselected rules: {:?}",
+            dry.remaining_findings
+        );
+        // Disk untouched in DryRun.
+        assert_eq!(std::fs::read_to_string(&py_file).unwrap(), original);
+
+        // 2. Apply with --only output-n-greater-than-one: writes ONLY n=1 and keeps deprecated model untouched.
+        let applied = fix_paths_with_filter(
+            std::slice::from_ref(&py_file),
+            FixMode::Apply,
+            FixOptions::default(),
+            Some(&only_n),
+        )
+        .unwrap();
+        assert!(applied.remaining_findings.is_empty());
+        let after = std::fs::read_to_string(&py_file).unwrap();
+        assert!(after.contains("n=1"));
+        assert!(after.contains("\"gpt-4-turbo-preview\""));
+
+        // 3. Exclude model-deprecated verifies remaining unselected findings are excluded.
+        let exclude_dep = RuleFilter::new(vec![], vec!["model-deprecated".into()]).unwrap();
+        let ex_engine = engine_with_filter(&exclude_dep);
+        let ex_findings = ex_engine.scan(&py_file);
+        assert!(
+            !ex_findings.iter().any(|f| f.rule_id == "model-deprecated"),
+            "excluded rule must not fire: {ex_findings:?}"
+        );
     }
 }
