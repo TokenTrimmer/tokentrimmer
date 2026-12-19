@@ -50,11 +50,11 @@ inputs:
       build the Inspect CLI when `release-tag` is not set. Mutable branch and
       tag names are deliberately rejected.
     required: false
-    # Keep this source pin in step with the action release (inspect-v0.8.0). It
+    # Keep this source pin in step with the action release (inspect-v0.11.0). It
     # is mirrored in source-build-contract.json and the shipped examples; CI
     # rejects drift. A full commit SHA is immutable even if a branch or
     # lightweight tag is later force-pushed.
-    default: 3f60c1f968b8f2deb90e3d7028ade0e3d9e7d351
+    default: cc53ded20fe839802e680f9df6bb4f4dbba2b20e
   cli-package:
     description: >-
       Cargo package built in source-build mode (`tt-inspect-cli` for the fast,
@@ -63,7 +63,7 @@ inputs:
     default: tt-inspect-cli
   release-tag:
     description: >-
-      Optional GitHub Release tag (e.g. `inspect-v0.8.0`) serving prebuilt
+      Optional GitHub Release tag (e.g. `inspect-v0.11.0`) serving prebuilt
       `tt-inspect` binaries for ~2s CI installs. Requires `release-sha256` to
       fail closed on archive verification.
     required: false
