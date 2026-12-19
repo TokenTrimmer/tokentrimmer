@@ -3,7 +3,7 @@
 //! The counter increment and first-write expiry are one Lua operation, so
 //! concurrent replicas cannot over-admit because of a read/modify/write race.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::CacheError;
@@ -17,6 +17,11 @@ if count == 1 or ttl == -1 then
 end
 return {count, ttl}
 "#;
+
+fn increment_window_script() -> &'static redis::Script {
+    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| redis::Script::new(INCREMENT_WINDOW_SCRIPT))
+}
 
 /// Result of consuming one cell from a shared fixed-window limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,12 +77,10 @@ impl RedisRateLimiter {
         let redis_key = format!("{}:{}:{}", self.namespace, scope, key);
         let window_ms = window.as_millis().clamp(1, i64::MAX as u128) as i64;
         let mut connection = self.connection.clone();
-        let (count, ttl_ms): (i64, i64) = redis::cmd("EVAL")
-            .arg(INCREMENT_WINDOW_SCRIPT)
-            .arg(1)
-            .arg(redis_key)
+        let (count, ttl_ms): (i64, i64) = increment_window_script()
+            .key(&redis_key)
             .arg(window_ms)
-            .query_async(&mut connection)
+            .invoke_async(&mut connection)
             .await?;
 
         Ok(decision_from_count(count, ttl_ms, limit.max(1)))
@@ -121,5 +124,13 @@ mod tests {
                 retry_after_secs: 1
             }
         );
+    }
+
+    #[test]
+    fn increment_window_script_is_cached_statically() {
+        let first = increment_window_script();
+        let second = increment_window_script();
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(first.get_hash().len(), 40);
     }
 }

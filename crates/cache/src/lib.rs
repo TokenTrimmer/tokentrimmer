@@ -115,6 +115,19 @@ pub struct L1PurgeResult {
 pub trait L1Cache: Send + Sync {
     /// Retrieve a cached value by its key, returning `None` if absent or expired.
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CacheError>;
+    /// Retrieve two cached values in a single round-trip when the backend
+    /// supports batched atomic reads (e.g. Redis `MGET` for keys sharing an org
+    /// hash tag). Defaults to two sequential [`L1Cache::get`] calls so mock and
+    /// in-memory implementations remain unchanged.
+    async fn get_pair(
+        &self,
+        key_a: &str,
+        key_b: &str,
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), CacheError> {
+        let a = self.get(key_a).await?;
+        let b = self.get(key_b).await?;
+        Ok((a, b))
+    }
     /// Store a value under `key` with the given TTL in seconds.
     async fn set(&self, key: &str, value: &[u8], ttl_secs: u64) -> Result<(), CacheError>;
     /// Remove a key from the cache.

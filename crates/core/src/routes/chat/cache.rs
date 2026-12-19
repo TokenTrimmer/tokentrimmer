@@ -327,67 +327,63 @@ pub(super) fn cache_override_from_header(headers: &HeaderMap) -> ApiResult<Optio
     Ok(Some(pair))
 }
 
-/// Negative-cache lookup (step 3a-neg). If a prior identical request received a
-/// deterministic 4xx that was stored under `neg:{l1_key}`, serve the cached
-/// error immediately. `None` falls through to the positive lookups. Best-effort:
-/// any cache/deserialize error is logged and treated as a miss.
-pub(super) async fn try_negative_cache_hit(
-    l1: &L1Config,
-    l1_key: &str,
+/// Outcome of the combined negative + positive L1 lookup (steps 3a-neg + 3a).
+pub(super) enum L1LookupHit {
+    /// Deterministic 4xx cached under `neg:{l1_key}` — short-circuits immediately.
+    Negative(Response),
+    /// Positive exact-match L1 hit — caller attaches pre-dispatch warnings.
+    Positive(Response),
+}
+
+/// Reconstruct a cached 4xx error response from negative-cache bytes.
+/// Deserialization failure is non-fatal (`None` falls through to positive L1).
+fn decode_negative_cache_hit(
+    neg_key: &str,
+    bytes: &[u8],
     route_matched_name: Option<&str>,
 ) -> Option<Response> {
-    let neg_key = negative_l1_key(l1_key);
-    match l1.cache.get(&neg_key).await {
-        Ok(Some(bytes)) => {
-            match serde_json::from_slice::<NegativeCacheEntry>(&bytes) {
-                Ok(neg) => {
-                    tracing::debug!(
-                        key = %neg_key,
-                        status = neg.status,
-                        "negative cache hit — short-circuiting provider call"
-                    );
-                    // Reconstruct and return the cached error response.
-                    let err_body = serde_json::json!({
-                        "error": {
-                            "message": neg.message,
-                            "type": "invalid_request_error",
-                            "code": "cached_client_error",
-                            "param": null
-                        }
-                    });
-                    let status = axum::http::StatusCode::from_u16(neg.status)
-                        .unwrap_or(axum::http::StatusCode::BAD_REQUEST);
-                    let mut resp = (status, Json(err_body)).into_response();
-                    if let Ok(v) = "neg-hit".parse() {
-                        resp.headers_mut().insert("x-tokentrimmer-cache", v);
-                    }
-                    Some(with_route_matched(resp, route_matched_name))
+    match serde_json::from_slice::<NegativeCacheEntry>(bytes) {
+        Ok(neg) => {
+            tracing::debug!(
+                key = %neg_key,
+                status = neg.status,
+                "negative cache hit — short-circuiting provider call"
+            );
+            // Reconstruct and return the cached error response.
+            let err_body = serde_json::json!({
+                "error": {
+                    "message": neg.message,
+                    "type": "invalid_request_error",
+                    "code": "cached_client_error",
+                    "param": null
                 }
-                Err(e) => {
-                    // Deserialization failure is non-fatal; fall through.
-                    tracing::warn!(
-                        error = %e,
-                        key = %neg_key,
-                        "negative cache entry deserialization failed — ignoring"
-                    );
-                    None
-                }
+            });
+            let status = axum::http::StatusCode::from_u16(neg.status)
+                .unwrap_or(axum::http::StatusCode::BAD_REQUEST);
+            let mut resp = (status, Json(err_body)).into_response();
+            if let Ok(v) = "neg-hit".parse() {
+                resp.headers_mut().insert("x-tokentrimmer-cache", v);
             }
+            Some(with_route_matched(resp, route_matched_name))
         }
-        Ok(None) => None,
         Err(e) => {
-            tracing::debug!(error = %e, "negative cache lookup error — ignoring");
+            // Deserialization failure is non-fatal; fall through.
+            tracing::warn!(
+                error = %e,
+                key = %neg_key,
+                "negative cache entry deserialization failed — ignoring"
+            );
             None
         }
     }
 }
 
-/// L1 exact-match lookup (step 3a, positive — runs after the negative cache).
-/// `None` falls through to L2.
+/// Decode a positive L1 cache payload, recording hit/miss metrics and spawning
+/// the request log on a hit.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn try_l1_hit(
-    l1: &L1Config,
+fn decode_positive_l1_hit(
     l1_key: &str,
+    pos_bytes: Option<Vec<u8>>,
     ctx: &RequestContext,
     tracker: Option<&tokio_util::task::TaskTracker>,
     request_log_writer: Option<&std::sync::Arc<dyn RequestLogWriter>>,
@@ -401,8 +397,8 @@ pub(super) async fn try_l1_hit(
     retrieval_tokens_saved: i64,
     route_matched_name: Option<&str>,
 ) -> Option<Response> {
-    match l1.cache.get(l1_key).await {
-        Ok(Some(bytes)) => match L1Entry::from_bytes(&bytes) {
+    match pos_bytes {
+        Some(bytes) => match L1Entry::from_bytes(&bytes) {
             Ok(entry) => {
                 metrics::counter!("cache_lookups_total", "tier" => "l1", "result" => "hit")
                     .increment(1);
@@ -437,16 +433,67 @@ pub(super) async fn try_l1_hit(
                 None
             }
         },
-        Ok(None) => {
+        None => {
             metrics::counter!("cache_lookups_total", "tier" => "l1", "result" => "miss")
                 .increment(1);
             None
         }
+    }
+}
+
+/// Combined negative-cache and positive L1 exact-match lookup (steps 3a-neg + 3a).
+///
+/// Fetches `neg:{l1_key}` and `{l1_key}` in a single [`L1Cache::get_pair`] call
+/// (one Redis `MGET` + one RTT instead of two sequential lookups). Negative-cache
+/// hits take precedence over positive hits; corrupt entries and cache errors fall
+/// through best-effort.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_l1_lookup(
+    l1: &L1Config,
+    l1_key: &str,
+    ctx: &RequestContext,
+    tracker: Option<&tokio_util::task::TaskTracker>,
+    request_log_writer: Option<&std::sync::Arc<dyn RequestLogWriter>>,
+    trace_id: Uuid,
+    requested_model: &str,
+    request_started: Instant,
+    matched_route_id: Option<Uuid>,
+    matched_route_version_id: Option<i64>,
+    route_paused: bool,
+    route_decision_outcome: Option<&'static str>,
+    retrieval_tokens_saved: i64,
+    route_matched_name: Option<&str>,
+) -> Option<L1LookupHit> {
+    let neg_key = negative_l1_key(l1_key);
+    let (neg_bytes, pos_bytes) = match l1.cache.get_pair(&neg_key, l1_key).await {
+        Ok(pair) => pair,
         Err(e) => {
             tracing::warn!(error = %e, "l1 lookup failed");
-            None
+            return None;
+        }
+    };
+    if let Some(bytes) = neg_bytes {
+        if let Some(resp) = decode_negative_cache_hit(&neg_key, &bytes, route_matched_name) {
+            return Some(L1LookupHit::Negative(resp));
         }
     }
+    decode_positive_l1_hit(
+        l1_key,
+        pos_bytes,
+        ctx,
+        tracker,
+        request_log_writer,
+        trace_id,
+        requested_model,
+        request_started,
+        matched_route_id,
+        matched_route_version_id,
+        route_paused,
+        route_decision_outcome,
+        retrieval_tokens_saved,
+        route_matched_name,
+    )
+    .map(L1LookupHit::Positive)
 }
 
 /// The L2 [`tt_cache::TaskClass`] for a `POST /v1/chat/completions` request.

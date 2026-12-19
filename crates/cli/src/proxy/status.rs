@@ -273,6 +273,7 @@ mod tests {
             last_model: Some("claude-sonnet-4-6".into()),
             top_miss_cause: None,
             last_prefix_diff_summary: None,
+            canonicalized_requests: 0,
         }
     }
 

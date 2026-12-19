@@ -1,7 +1,8 @@
 //! Formatting helpers that turn a slice of [`Finding`]s into a human-readable
 //! markdown report, a machine-readable JSON array, a SARIF 2.1.0 log, a
-//! self-contained HTML audit report, a Shields.io endpoint JSON badge, or an
-//! inline SVG status badge.
+//! self-contained HTML audit report, a Shields.io endpoint JSON badge, an
+//! inline SVG status badge, GitHub Actions workflow commands (`github`/`gha`),
+//! or grep/editor-friendly single-line compact diagnostics (`compact`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -917,6 +918,120 @@ pub fn format_html(findings: &[Finding]) -> String {
     )
 }
 
+/// Escape a GitHub Actions workflow-command message payload per the Actions
+/// toolkit specification (`%` → `%25`, `\r` → `%0D`, `\n` → `%0A`).
+fn escape_github_data(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Escape a GitHub Actions workflow-command parameter value (`file`, `title`,
+/// etc.) per the Actions toolkit specification (`%`, `\r`, `\n`, `:`, `,`).
+fn escape_github_property(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            ':' => out.push_str("%3A"),
+            ',' => out.push_str("%2C"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn github_command_level(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical | Severity::High => "error",
+        Severity::Medium => "warning",
+        Severity::Low => "notice",
+    }
+}
+
+fn sort_findings_deterministic(findings: &[Finding]) -> Vec<&Finding> {
+    let mut ordered: Vec<&Finding> = findings.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.file
+            .replace('\\', "/")
+            .cmp(&b.file.replace('\\', "/"))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| b.severity.weight().cmp(&a.severity.weight()))
+    });
+    ordered
+}
+
+/// Render `findings` as native GitHub Actions workflow commands:
+///
+/// - `Critical` / `High` → `::error file=...,line=...,title=...::...`
+/// - `Medium` → `::warning file=...,line=...,title=...::...`
+/// - `Low` → `::notice file=...,line=...,title=...::...`
+///
+/// Strictly escapes `%`, `\r`, `\n` (and `:`, `,` inside parameter values) per
+/// the GitHub Actions workflow command specification. Emits an empty string
+/// when `findings` is empty.
+#[must_use]
+pub fn format_github(findings: &[Finding]) -> String {
+    if findings.is_empty() {
+        return String::new();
+    }
+
+    let ordered = sort_findings_deterministic(findings);
+    let mut out = String::new();
+    for f in ordered {
+        let level = github_command_level(f.severity);
+        let file = escape_github_property(&f.file.replace('\\', "/"));
+        let line = f.line.max(1);
+        let title = escape_github_property(&f.rule_id);
+        let raw_msg = match f.fix_hint.as_deref().map(str::trim) {
+            Some(hint) if !hint.is_empty() => format!("{} (Fix: {hint})", f.message),
+            _ => f.message.clone(),
+        };
+        let msg = escape_github_data(&raw_msg);
+        let _ = writeln!(
+            out,
+            "::{level} file={file},line={line},title={title}::{msg}"
+        );
+    }
+    out
+}
+
+/// Render `findings` in grep/editor-friendly single-line format:
+///
+/// `path:line: [severity] rule_id: message`
+///
+/// Findings are sorted deterministically by `(file, line, rule_id)`. Emits an
+/// empty string when `findings` is empty.
+#[must_use]
+pub fn format_compact(findings: &[Finding]) -> String {
+    if findings.is_empty() {
+        return String::new();
+    }
+
+    let ordered = sort_findings_deterministic(findings);
+    let mut out = String::new();
+    for f in ordered {
+        let sev = severity_label(f.severity);
+        let clean_msg = f.message.split_whitespace().collect::<Vec<_>>().join(" ");
+        let _ = writeln!(
+            out,
+            "{}:{}: [{sev}] {}: {clean_msg}",
+            f.file, f.line, f.rule_id
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,5 +1380,86 @@ mod tests {
         assert!(is_rule_autofixable("langgraph-recursion-limit-unbounded"));
         assert!(is_rule_autofixable("gemini-cached-content-excessive-ttl"));
         assert!(!is_rule_autofixable("output-no-max-tokens"));
+    }
+
+    #[test]
+    fn github_format_maps_severities_sorts_deterministically_and_escapes_spec_chars() {
+        assert_eq!(format_github(&[]), "");
+
+        let findings = vec![
+            Finding {
+                rule_id: "low-rule".to_string(),
+                severity: Severity::Low,
+                file: "src/z.py".to_string(),
+                line: 9,
+                message: "Low note".to_string(),
+                confidence: 0.9,
+                fix_hint: None,
+            },
+            Finding {
+                rule_id: "crit:rule,1%".to_string(),
+                severity: Severity::Critical,
+                file: "src\\dir,1:2%3\r\n.py".to_string(),
+                line: 0,
+                message: "Save 50%\r\nNext line".to_string(),
+                confidence: 0.95,
+                fix_hint: Some("Use 100%\nfix".to_string()),
+            },
+            finding("high-rule", Severity::High, "src/a.py", 12),
+            finding("med-rule", Severity::Medium, "src/b.py", 3),
+        ];
+
+        let out = format_github(&findings);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4);
+
+        // Sorted deterministically by (file, line, rule_id).
+        assert_eq!(
+            lines[0],
+            "::error file=src/a.py,line=12,title=high-rule::high-rule fired (Fix: do the thing)"
+        );
+        assert_eq!(
+            lines[1],
+            "::warning file=src/b.py,line=3,title=med-rule::med-rule fired (Fix: do the thing)"
+        );
+        assert_eq!(
+            lines[2],
+            "::error file=src/dir%2C1%3A2%253%0D%0A.py,line=1,title=crit%3Arule%2C1%25::Save 50%25%0D%0ANext line (Fix: Use 100%25%0Afix)"
+        );
+        assert_eq!(
+            lines[3],
+            "::notice file=src/z.py,line=9,title=low-rule::Low note"
+        );
+    }
+
+    #[test]
+    fn compact_format_emits_sorted_single_line_grep_entries() {
+        assert_eq!(format_compact(&[]), "");
+
+        let findings = vec![
+            Finding {
+                rule_id: "r-b".to_string(),
+                severity: Severity::Medium,
+                file: "src/b.ts".to_string(),
+                line: 20,
+                message: "Line one\n  line two\r\nline three".to_string(),
+                confidence: 0.9,
+                fix_hint: Some("ignored in compact".to_string()),
+            },
+            finding("r-a", Severity::Critical, "src/a.py", 4),
+            finding("r-c", Severity::High, "src/a.py", 15),
+            finding("r-d", Severity::Low, "src/a.py", 4),
+        ];
+
+        let out = format_compact(&findings);
+        assert_eq!(
+            out,
+            concat!(
+                "src/a.py:4: [critical] r-a: r-a fired\n",
+                "src/a.py:4: [low] r-d: r-d fired\n",
+                "src/a.py:15: [high] r-c: r-c fired\n",
+                "src/b.ts:20: [medium] r-b: Line one line two line three\n",
+            )
+        );
     }
 }

@@ -308,8 +308,13 @@ pub fn format_startup_banner(
         }
         None => String::new(),
     };
+    let canonicalize_desc = if cfg.canonicalize_tools {
+        " · canonicalize-tools"
+    } else {
+        ""
+    };
     format!(
-        "{title} listening on http://{listen_addr} (mode: {}{budget_desc})\n  \
+        "{title} listening on http://{listen_addr} (mode: {}{budget_desc}{canonicalize_desc})\n  \
          routes: /v1/messages, /v1/chat/completions, /v1/responses, /v1beta/models (Claude Code + Codex CLI + Gemini CLI)\n  \
          ANTHROPIC_BASE_URL=http://{listen_addr}\n  \
          OPENAI_BASE_URL=http://{listen_addr}/v1\n  \
@@ -435,6 +440,16 @@ pub fn format_summary(r: &Rollup, log_path: &Path, session_budget_usd: Option<f6
                 format_usd(r.thrash_write_surcharge_usd),
             );
         }
+    }
+    if let Some((cause, count)) = r.top_miss_cause() {
+        push_summary_row(&mut out, "Top miss cause:", format!("{cause} (×{count})"));
+    }
+    if r.canonicalized_requests > 0 {
+        push_summary_row(
+            &mut out,
+            "Tools stabilized:",
+            format!("{} req", r.canonicalized_requests),
+        );
     }
     if r.measured_request_deltas == 0 {
         push_summary_row(&mut out, "Signed request delta:", "not measured");
@@ -980,6 +995,35 @@ mod tests {
                 explain_miss_cause("tools_reordered").fix_action
             )),
             "fallback_block = {fallback_block}"
+        );
+    }
+
+    #[test]
+    fn summary_shows_top_miss_cause_and_stabilized_tools_only_when_present() {
+        use std::collections::BTreeMap;
+
+        let empty = Rollup::default();
+        let empty_summary = format_summary(&empty, &PathBuf::from("/tmp/s.jsonl"), None);
+        assert!(!empty_summary.contains("Top miss cause:"));
+        assert!(!empty_summary.contains("Tools stabilized:"));
+
+        let mut causes = BTreeMap::new();
+        causes.insert("tools_reordered".to_owned(), 3);
+        let active = Rollup {
+            requests: 5,
+            total_cost_usd: 0.42,
+            cache_miss_cause_counts: causes,
+            canonicalized_requests: 4,
+            ..Default::default()
+        };
+        let summary = format_summary(&active, &PathBuf::from("/tmp/s.jsonl"), None);
+        assert!(
+            summary.contains("Top miss cause:") && summary.contains("tools_reordered (×3)"),
+            "summary =\n{summary}"
+        );
+        assert!(
+            summary.contains("Tools stabilized:") && summary.contains("4 req"),
+            "summary =\n{summary}"
         );
     }
 }

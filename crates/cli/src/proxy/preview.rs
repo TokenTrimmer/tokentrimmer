@@ -151,6 +151,7 @@ mod tests {
             enforce_session_budget: false,
             no_color: false,
             show_prefix_diff: false,
+            canonicalize_tools: false,
         }
     }
 

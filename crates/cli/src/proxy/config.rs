@@ -100,6 +100,7 @@ pub struct Config {
     pub enforce_session_budget: bool,
     pub no_color: bool,
     pub show_prefix_diff: bool,
+    pub canonicalize_tools: bool,
 }
 
 impl Config {
@@ -130,6 +131,7 @@ impl Config {
             enforce_session_budget: false,
             no_color: false,
             show_prefix_diff: false,
+            canonicalize_tools: false,
         }
     }
 
@@ -150,6 +152,11 @@ impl Config {
 
     pub fn with_show_prefix_diff(mut self, show_prefix_diff: bool) -> Self {
         self.show_prefix_diff = show_prefix_diff;
+        self
+    }
+
+    pub fn with_canonicalize_tools(mut self, canonicalize_tools: bool) -> Self {
+        self.canonicalize_tools = canonicalize_tools;
         self
     }
 
@@ -263,9 +270,13 @@ mod tests {
         assert_eq!(cfg.session_budget_usd, None);
         assert!(!cfg.enforce_session_budget);
         assert!(!cfg.no_color);
+        assert!(!cfg.canonicalize_tools);
 
-        let custom = cfg.with_upstream_gemini("http://127.0.0.1:4000");
+        let custom = cfg
+            .with_upstream_gemini("http://127.0.0.1:4000")
+            .with_canonicalize_tools(true);
         assert_eq!(custom.upstream_gemini, "http://127.0.0.1:4000");
+        assert!(custom.canonicalize_tools);
     }
 
     #[test]

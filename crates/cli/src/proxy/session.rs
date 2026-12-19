@@ -232,6 +232,7 @@ pub struct Rollup {
     pub last_provider_cache_status: Option<String>,
     pub last_model: Option<String>,
     pub budget_rejections: u32,
+    pub canonicalized_requests: u32,
     pub last_prefix_diff_summary: Option<String>,
     pub last_prefix_diff_snippet: Option<String>,
 }
@@ -262,6 +263,7 @@ impl Default for Rollup {
             last_provider_cache_status: None,
             last_model: None,
             budget_rejections: 0,
+            canonicalized_requests: 0,
             last_prefix_diff_summary: None,
             last_prefix_diff_snippet: None,
         }
@@ -348,6 +350,8 @@ pub struct ProxyStatusSnapshot {
     pub last_model: Option<String>,
     pub top_miss_cause: Option<String>,
     pub last_prefix_diff_summary: Option<String>,
+    #[serde(default)]
+    pub canonicalized_requests: u64,
 }
 
 /// Build a strictly value-free [`ProxyStatusSnapshot`] from an in-memory
@@ -387,6 +391,7 @@ pub fn build_status_snapshot(rollup: &Rollup, config: &Config) -> ProxyStatusSna
         last_model: rollup.last_model.clone(),
         top_miss_cause: rollup.top_miss_cause().map(|(cause, _)| cause.to_owned()),
         last_prefix_diff_summary: rollup.last_prefix_diff_summary.clone(),
+        canonicalized_requests: u64::from(rollup.canonicalized_requests),
     }
 }
 
@@ -554,6 +559,11 @@ impl SessionLog {
     pub fn record_budget_rejection(&self) {
         let mut r = self.rollup.lock().unwrap();
         r.budget_rejections += 1;
+    }
+
+    pub fn record_canonicalized_request(&self) {
+        let mut r = self.rollup.lock().unwrap();
+        r.canonicalized_requests += 1;
     }
 
     /// Record the latest in-memory prefix-diff diagnostic for live HUD display.

@@ -60,9 +60,11 @@ enum Command {
         /// Defaults to `.` when omitted.
         #[arg(default_value = ".")]
         path: String,
-        /// Fail the process if any finding meets or exceeds this severity.
-        #[arg(long, default_value = "high")]
-        fail_on: String,
+        /// Fail the process if any finding meets or exceeds this severity
+        /// (`critical` | `high` | `medium` | `low` | `none`; defaults to
+        /// `.tokentrimmer/inspect.toml` or `high`).
+        #[arg(long)]
+        fail_on: Option<String>,
         /// Output destination. Omitted or "-" writes to stdout.
         /// A path ending in ".json" writes JSON, ".sarif" writes SARIF,
         /// ".html"/".htm" writes HTML, ".svg" writes SVG; any other path
@@ -70,11 +72,27 @@ enum Command {
         #[arg(long)]
         output: Option<String>,
         /// Output format for rule findings: `md` / `markdown` (default), `json`,
-        /// `sarif` (SARIF 2.1.0), `html`, `badge` (Shields.io endpoint JSON), or
-        /// `svg`. When set, overrides the format inferred from `--output`.
+        /// `sarif` (SARIF 2.1.0), `html`, `badge` (Shields.io endpoint JSON),
+        /// `svg`, `github` / `gha` (GitHub Actions annotations), or `compact`.
+        /// When set, overrides the format inferred from `--output`.
         /// Ignored in `--cost-diff` / `--suggest-plan` mode.
         #[arg(long)]
         format: Option<String>,
+        /// Explicit path to a `.tokentrimmer/inspect.toml` config file
+        /// (overrides automatic upward discovery).
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = ["no_config", "cost_diff", "suggest_plan", "list_rules", "explain"]
+        )]
+        config: Option<std::path::PathBuf>,
+        /// Disable loading `.tokentrimmer/inspect.toml` (ignores any discovered
+        /// repository config file).
+        #[arg(
+            long,
+            conflicts_with_all = ["config", "cost_diff", "suggest_plan", "list_rules", "explain"]
+        )]
+        no_config: bool,
         /// Cost-diff mode: instead of running rules, estimate the projected
         /// per-call cost change of LLM model ids added/removed in `git diff
         /// <base> -- <path>`. Reuses the pricing catalog; no cloud dependency.
@@ -619,8 +637,14 @@ enum Command {
         /// Never written to session JSONL logs.
         #[arg(long)]
         show_prefix_diff: bool,
-        /// Optional proxy subcommand (e.g. `tt proxy report`). With no action,
-        /// runs the local proxy listener.
+        /// Opt-in prompt-cache stabilizer: stably sort `tools[]` and
+        /// canonicalize nested tool schema keys on `/v1/messages`,
+        /// `/v1/chat/completions`, and `/v1/responses` before forwarding
+        /// upstream (default: off, byte-identical passthrough).
+        #[arg(long)]
+        canonicalize_tools: bool,
+        /// Optional proxy subcommand (e.g. `tt proxy run`, `tt proxy report`).
+        /// With no action, runs the local proxy listener.
         #[command(subcommand)]
         action: Option<ProxyAction>,
     },
@@ -830,6 +854,54 @@ enum ProxyAction {
         /// Print unset commands to clear the proxy environment variables.
         #[arg(long)]
         unset: bool,
+    },
+    /// Run a command inside a one-shot ephemeral loopback proxy session
+    /// (binds `127.0.0.1:0` by default, scopes provider base URLs to the child,
+    /// prints an end-of-session spend/cache summary to stderr, and exits with
+    /// the child's exact exit code).
+    Run {
+        /// Optional session spend ceiling in USD.
+        #[arg(long, alias = "session-budget-usd", value_name = "USD")]
+        budget: Option<f64>,
+        /// Reject new LLM calls locally with HTTP 402 once cumulative session
+        /// spend meets or exceeds `--budget`.
+        #[arg(long, alias = "enforce-session-budget", requires = "budget")]
+        enforce_budget: bool,
+        /// Upstream and credential contract (`bypass`, `gateway`, `hybrid`).
+        /// Defaults to `bypass` when no `TT_API_KEY` / login token is present,
+        /// or `gateway` when configured.
+        #[arg(long, value_enum)]
+        mode: Option<tt_cli::proxy::config::Mode>,
+        /// Show redacted prefix-diff details beneath the end-of-session stderr
+        /// summary when prompt-cache thrashing occurs.
+        #[arg(long)]
+        show_prefix_diff: bool,
+        /// Opt-in prompt-cache stabilizer: stably sort `tools[]` and
+        /// canonicalize nested tool schema keys before forwarding upstream.
+        #[arg(long)]
+        canonicalize_tools: bool,
+        /// Loopback port to bind (default: `0` for an ephemeral free port).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Loopback IP address to bind (default: `127.0.0.1`).
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long)]
+        tt_api_key: Option<String>,
+        #[arg(long)]
+        tt_api_base: Option<String>,
+        /// Override the upstream Google Gemini base URL for `/v1beta/models/*`.
+        #[arg(long, env = "TT_PROXY_UPSTREAM_GEMINI")]
+        upstream_gemini: Option<String>,
+        /// Override the session log directory (default: `~/.tokentrimmer/sessions`).
+        #[arg(long, value_name = "DIR")]
+        session_log: Option<String>,
+        /// Disable best-effort gateway cost preview headers.
+        #[arg(long)]
+        no_preview: bool,
+        /// Command and arguments to execute (`-- <COMMAND> [ARGS...]`).
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
 }
 
@@ -1234,6 +1306,8 @@ async fn main() -> anyhow::Result<()> {
             fail_on,
             output,
             format,
+            config,
+            no_config,
             cost_diff,
             base,
             fail_on_cost_increase,
@@ -1301,6 +1375,8 @@ async fn main() -> anyhow::Result<()> {
                 && !staged
                 && only.is_empty()
                 && exclude.is_empty()
+                && config.is_none()
+                && !no_config
             {
                 tt_inspect_cli::lsp::run_stdio()?;
             } else if cost_diff {
@@ -1329,14 +1405,6 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await?;
             } else {
-                let rule_filter = if only.is_empty() && exclude.is_empty() {
-                    None
-                } else {
-                    Some(
-                        tt_inspect_rules_tier1::RuleFilter::new(only, exclude)
-                            .map_err(|e| anyhow::anyhow!("{e}"))?,
-                    )
-                };
                 let diff_target = if staged {
                     Some(tt_inspect_cli::git_diff::DiffTarget::Staged)
                 } else if let Some(base_ref) = changed_only {
@@ -1348,7 +1416,7 @@ async fn main() -> anyhow::Result<()> {
                 };
                 run_inspect(
                     &path,
-                    &fail_on,
+                    fail_on.as_deref(),
                     output.as_deref(),
                     format.as_deref(),
                     fix,
@@ -1357,7 +1425,10 @@ async fn main() -> anyhow::Result<()> {
                     diff_target.as_ref(),
                     write_baseline.as_deref(),
                     baseline.as_deref(),
-                    rule_filter.as_ref(),
+                    &only,
+                    &exclude,
+                    config.as_deref(),
+                    no_config,
                 )?;
             }
         }
@@ -2083,6 +2154,62 @@ async fn main() -> anyhow::Result<()> {
             tt_cli::proxy::env::run_env(shell, &host, port, unset)?;
         }
         Command::Proxy {
+            action:
+                Some(ProxyAction::Run {
+                    budget,
+                    enforce_budget,
+                    mode,
+                    show_prefix_diff,
+                    canonicalize_tools,
+                    port,
+                    bind,
+                    tt_api_key,
+                    tt_api_base,
+                    upstream_gemini,
+                    session_log,
+                    no_preview,
+                    command,
+                }),
+            ..
+        } => {
+            use tt_cli::proxy::{
+                config::{validate_session_budget_usd, Config},
+                run::{resolve_run_mode, run_with_config},
+            };
+            if let Some(budget_usd) = budget {
+                if let Err(err) = validate_session_budget_usd(budget_usd) {
+                    anyhow::bail!("{err}");
+                }
+            }
+            let bind_addr: std::net::IpAddr = bind.parse().context("invalid --bind address")?;
+            let ctx = tt_cli::context::ResolvedContext::load(tt_api_key, tt_api_base)?;
+            let api_key = ctx.api_key_string();
+            let resolved_mode = resolve_run_mode(mode, api_key.is_some());
+            let no_color = cli.no_color || std::env::var_os("NO_COLOR").is_some();
+            let mut cfg = Config::build(
+                port,
+                bind_addr,
+                resolved_mode,
+                api_key,
+                true,
+                no_preview,
+                session_log.map(std::path::PathBuf::from),
+            )
+            .with_session_budget_usd(budget)
+            .with_enforce_session_budget(enforce_budget)
+            .with_no_color(no_color)
+            .with_show_prefix_diff(show_prefix_diff)
+            .with_canonicalize_tools(canonicalize_tools);
+            if let Some(gemini_url) = upstream_gemini {
+                cfg = cfg.with_upstream_gemini(gemini_url);
+            }
+            cfg.gateway_base_url = ctx.base_url;
+            let outcome = run_with_config(cfg, &command, true).await?;
+            if outcome.exit_code != 0 {
+                std::process::exit(outcome.exit_code);
+            }
+        }
+        Command::Proxy {
             port,
             bind,
             mode,
@@ -2095,6 +2222,7 @@ async fn main() -> anyhow::Result<()> {
             session_budget_usd,
             enforce_session_budget,
             show_prefix_diff,
+            canonicalize_tools,
             action: None,
         } => {
             use tt_cli::proxy::{
@@ -2130,7 +2258,8 @@ async fn main() -> anyhow::Result<()> {
             .with_session_budget_usd(session_budget_usd)
             .with_enforce_session_budget(enforce_session_budget)
             .with_no_color(no_color)
-            .with_show_prefix_diff(show_prefix_diff);
+            .with_show_prefix_diff(show_prefix_diff)
+            .with_canonicalize_tools(canonicalize_tools);
             if let Some(gemini_url) = upstream_gemini {
                 cfg = cfg.with_upstream_gemini(gemini_url);
             }
@@ -3557,6 +3686,10 @@ enum OutputFormat {
     Badge,
     /// Inline SVG status badge — only valid for `tt inspect` rule findings.
     Svg,
+    /// GitHub Actions workflow commands — only valid for `tt inspect` rule findings.
+    Github,
+    /// Grep/editor-friendly single-line compact format — only valid for `tt inspect` rule findings.
+    Compact,
 }
 
 /// Infer the desired output format from the destination path.
@@ -3642,11 +3775,18 @@ where
         return false;
     }
 
-    // Machine-readable iff --format is json/sarif/html/badge/svg (path
+    // Machine-readable iff --format is json/sarif/html/badge/svg/github/gha/compact (path
     // inference is moot here since the report is going to stdout, not a file).
     matches!(
         format.as_deref().map(str::to_lowercase).as_deref(),
-        Some("json") | Some("sarif") | Some("html") | Some("badge") | Some("svg")
+        Some("json")
+            | Some("sarif")
+            | Some("html")
+            | Some("badge")
+            | Some("svg")
+            | Some("github")
+            | Some("gha")
+            | Some("compact")
     )
 }
 
@@ -3706,7 +3846,7 @@ where
         .collect();
     matches!(
         non_flag.as_slice(),
-        [sub, action, ..] if sub.as_str() == "proxy" && matches!(action.as_str(), "report" | "status" | "env")
+        [sub, action, ..] if sub.as_str() == "proxy" && matches!(action.as_str(), "report" | "status" | "env" | "run")
     )
 }
 
@@ -3759,8 +3899,10 @@ fn inspect_output_format(
             "html" => Ok(OutputFormat::Html),
             "badge" => Ok(OutputFormat::Badge),
             "svg" => Ok(OutputFormat::Svg),
+            "github" | "gha" => Ok(OutputFormat::Github),
+            "compact" => Ok(OutputFormat::Compact),
             other => anyhow::bail!(
-                "unknown --format {other:?} (expected one of: md, json, sarif, html, badge, svg)"
+                "unknown --format {other:?} (expected one of: md, json, sarif, html, badge, svg, github, compact)"
             ),
         };
     }
@@ -3783,7 +3925,7 @@ fn inspect_output_format(
 #[allow(clippy::too_many_arguments)]
 fn run_inspect(
     path: &str,
-    fail_on: &str,
+    fail_on: Option<&str>,
     output: Option<&str>,
     format: Option<&str>,
     fix: bool,
@@ -3792,29 +3934,55 @@ fn run_inspect(
     diff_target: Option<&tt_inspect_cli::git_diff::DiffTarget>,
     write_baseline: Option<&std::path::Path>,
     baseline_path: Option<&std::path::Path>,
-    rule_filter: Option<&tt_inspect_rules_tier1::RuleFilter>,
+    only: &[String],
+    exclude: &[String],
+    config_path: Option<&std::path::Path>,
+    no_config: bool,
 ) -> anyhow::Result<()> {
     use tt_inspect_cli::baseline::{
         apply_baseline, build_baseline, load_baseline, resolve_baseline_root,
         write_baseline as persist_baseline,
     };
+    use tt_inspect_cli::config::{load_for_paths, resolve_settings, CliOverrides, FailOn};
     use tt_inspect_cli::fix::{
         format_dry_run_output, format_fix_summary, sarif_fixes_from_report, FixMode, FixOptions,
     };
     use tt_inspect_cli::git_diff::{
-        fix_paths_scoped_with_filter, scan_paths_scoped_with_filter, GitDiffScope,
+        fix_paths_scoped_with_filter_and_ignore, scan_paths_scoped_with_filter_and_ignore,
+        GitDiffScope,
     };
     use tt_inspect_core::Severity;
 
     let path_bufs = vec![PathBuf::from(path)];
     let out_format = inspect_output_format(format, output)?;
-    let fix_opts = FixOptions { default_max_tokens };
+    let loaded_config = load_for_paths(&path_bufs, config_path, no_config)?;
+    let settings = resolve_settings(
+        &CliOverrides {
+            fail_on,
+            only,
+            exclude,
+            default_max_tokens,
+            baseline: baseline_path,
+            write_baseline,
+        },
+        loaded_config.as_ref(),
+    )?;
+    let fix_opts = FixOptions {
+        default_max_tokens: settings.default_max_tokens,
+    };
+    let rule_filter = settings.rule_filter.as_ref();
+    let path_ignore = settings.path_ignore.as_ref();
     let diff_scope = diff_target
         .map(|target| GitDiffScope::collect(&path_bufs, target))
         .transpose()?;
 
     if let Some(target_path) = write_baseline {
-        let findings = scan_paths_scoped_with_filter(&path_bufs, diff_scope.as_ref(), rule_filter);
+        let findings = scan_paths_scoped_with_filter_and_ignore(
+            &path_bufs,
+            diff_scope.as_ref(),
+            rule_filter,
+            path_ignore,
+        );
         let root = resolve_baseline_root(&path_bufs);
         let snapshot = build_baseline(&findings, &root);
         persist_baseline(target_path, &snapshot)?;
@@ -3827,15 +3995,20 @@ fn run_inspect(
         return Ok(());
     }
 
-    let loaded_baseline = baseline_path.map(load_baseline).transpose()?;
+    let loaded_baseline = settings
+        .baseline_path
+        .as_deref()
+        .map(load_baseline)
+        .transpose()?;
 
     if fix_dry_run {
-        let report = fix_paths_scoped_with_filter(
+        let report = fix_paths_scoped_with_filter_and_ignore(
             &path_bufs,
             diff_scope.as_ref(),
             FixMode::DryRun,
             fix_opts,
             rule_filter,
+            path_ignore,
         )?;
         let out_text = if out_format == OutputFormat::Sarif {
             let sarif_fixes = sarif_fixes_from_report(&report);
@@ -3857,20 +4030,24 @@ fn run_inspect(
         return Ok(());
     }
 
-    let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
-
     let scanned_findings = if fix {
-        let report = fix_paths_scoped_with_filter(
+        let report = fix_paths_scoped_with_filter_and_ignore(
             &path_bufs,
             diff_scope.as_ref(),
             FixMode::Apply,
             fix_opts,
             rule_filter,
+            path_ignore,
         )?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
-        scan_paths_scoped_with_filter(&path_bufs, diff_scope.as_ref(), rule_filter)
+        scan_paths_scoped_with_filter_and_ignore(
+            &path_bufs,
+            diff_scope.as_ref(),
+            rule_filter,
+            path_ignore,
+        )
     };
 
     let findings = if let Some(ref baseline) = loaded_baseline {
@@ -3893,6 +4070,8 @@ fn run_inspect(
         OutputFormat::Html => tt_inspect_core::output::format_html(&findings),
         OutputFormat::Badge => tt_inspect_core::output::format_badge(&findings),
         OutputFormat::Svg => tt_inspect_core::output::format_svg(&findings),
+        OutputFormat::Github => tt_inspect_core::output::format_github(&findings),
+        OutputFormat::Compact => tt_inspect_core::output::format_compact(&findings),
         OutputFormat::Markdown => tt_inspect_core::output::format_markdown(&findings),
     };
 
@@ -3933,18 +4112,20 @@ fn run_inspect(
         eprint!("{tips}");
     }
 
-    let above: Vec<_> = findings
-        .iter()
-        .filter(|f| f.severity.weight() >= fail_on_sev.weight())
-        .collect();
+    if let FailOn::Severity(fail_on_sev) = settings.fail_on {
+        let above: Vec<_> = findings
+            .iter()
+            .filter(|f| settings.fail_on.triggers(f.severity))
+            .collect();
 
-    if !above.is_empty() {
-        anyhow::bail!(
-            "{} finding(s) at or above {:?} severity \
-             (use --fail-on critical to disable gating)",
-            above.len(),
-            fail_on_sev,
-        );
+        if !above.is_empty() {
+            anyhow::bail!(
+                "{} finding(s) at or above {:?} severity \
+                 (use --fail-on none to disable gating)",
+                above.len(),
+                fail_on_sev,
+            );
+        }
     }
 
     Ok(())
@@ -4097,7 +4278,9 @@ fn run_cost_diff(
         | OutputFormat::Sarif
         | OutputFormat::Html
         | OutputFormat::Badge
-        | OutputFormat::Svg => {
+        | OutputFormat::Svg
+        | OutputFormat::Github
+        | OutputFormat::Compact => {
             let mut md = tt_cli::cost_diff::format_markdown_with_profile(&report, &profile);
             // Append any budget-violation section (empty string when none).
             md.push_str(&tt_cli::budgets::format_violations_with_mode(
@@ -5252,5 +5435,148 @@ mod mcp_install_cli_flag_tests {
             }
             _ => panic!("expected Command::Inspect"),
         }
+    }
+
+    #[test]
+    fn proxy_run_canonicalize_tools_and_inspect_config_formats_parse_cleanly() {
+        let proxy_canon = Cli::try_parse_from(["tt", "proxy", "--canonicalize-tools"])
+            .expect("tt proxy --canonicalize-tools must parse");
+        match proxy_canon.command {
+            Command::Proxy {
+                canonicalize_tools,
+                action: None,
+                ..
+            } => assert!(canonicalize_tools),
+            _ => panic!("expected Command::Proxy listener"),
+        }
+
+        let run_defaults = Cli::try_parse_from(["tt", "proxy", "run", "--", "claude", "--print"])
+            .expect("tt proxy run defaults must parse");
+        match run_defaults.command {
+            Command::Proxy {
+                action:
+                    Some(ProxyAction::Run {
+                        budget,
+                        enforce_budget,
+                        mode,
+                        show_prefix_diff,
+                        canonicalize_tools,
+                        port,
+                        command,
+                        ..
+                    }),
+                ..
+            } => {
+                assert!(budget.is_none());
+                assert!(!enforce_budget);
+                assert!(mode.is_none());
+                assert!(!show_prefix_diff);
+                assert!(!canonicalize_tools);
+                assert_eq!(port, 0);
+                assert_eq!(command, vec!["claude".to_string(), "--print".to_string()]);
+            }
+            _ => panic!("expected Command::Proxy Run"),
+        }
+
+        let run_full = Cli::try_parse_from([
+            "tt",
+            "proxy",
+            "run",
+            "--budget",
+            "2.50",
+            "--enforce-budget",
+            "--mode",
+            "bypass",
+            "--show-prefix-diff",
+            "--canonicalize-tools",
+            "--port",
+            "0",
+            "--",
+            "python3",
+            "-c",
+            "print(1)",
+        ])
+        .expect("tt proxy run full flags must parse");
+        match run_full.command {
+            Command::Proxy {
+                action:
+                    Some(ProxyAction::Run {
+                        budget,
+                        enforce_budget,
+                        mode,
+                        show_prefix_diff,
+                        canonicalize_tools,
+                        port,
+                        command,
+                        ..
+                    }),
+                ..
+            } => {
+                assert_eq!(budget, Some(2.50));
+                assert!(enforce_budget);
+                assert_eq!(mode, Some(tt_cli::proxy::config::Mode::Bypass));
+                assert!(show_prefix_diff);
+                assert!(canonicalize_tools);
+                assert_eq!(port, 0);
+                assert_eq!(command, vec!["python3", "-c", "print(1)"]);
+            }
+            _ => panic!("expected Command::Proxy Run"),
+        }
+
+        // `tt proxy run` silences startup stdout tracing so child stdout stays pristine.
+        assert!(proxy_report_emits_to_stdout([
+            "tt", "proxy", "run", "--", "echo", "hi"
+        ]));
+
+        // `tt inspect` config + github/gha/compact formats.
+        let insp = Cli::try_parse_from([
+            "tt",
+            "inspect",
+            ".",
+            "--config",
+            "custom.toml",
+            "--format",
+            "gha",
+            "--fail-on",
+            "none",
+        ])
+        .expect("tt inspect --config --format gha must parse");
+        match insp.command {
+            Command::Inspect {
+                config,
+                no_config,
+                format,
+                fail_on,
+                ..
+            } => {
+                assert_eq!(config.as_deref(), Some(std::path::Path::new("custom.toml")));
+                assert!(!no_config);
+                assert_eq!(format.as_deref(), Some("gha"));
+                assert_eq!(fail_on.as_deref(), Some("none"));
+            }
+            _ => panic!("expected Command::Inspect"),
+        }
+
+        assert_eq!(
+            inspect_output_format(Some("github"), None).unwrap(),
+            OutputFormat::Github
+        );
+        assert_eq!(
+            inspect_output_format(Some("gha"), None).unwrap(),
+            OutputFormat::Github
+        );
+        assert_eq!(
+            inspect_output_format(Some("compact"), None).unwrap(),
+            OutputFormat::Compact
+        );
+        assert!(inspect_emits_machine_output_to_stdout([
+            "tt", "inspect", ".", "--format", "github"
+        ]));
+        assert!(inspect_emits_machine_output_to_stdout([
+            "tt", "inspect", ".", "--format", "gha"
+        ]));
+        assert!(inspect_emits_machine_output_to_stdout([
+            "tt", "inspect", ".", "--format", "compact"
+        ]));
     }
 }

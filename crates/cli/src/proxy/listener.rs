@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::{
     body::Body,
@@ -13,6 +14,8 @@ use axum::{
 };
 use thiserror::Error;
 use tokio::signal;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::proxy::config::Config;
 use crate::proxy::prefix_diff::PrefixTracker;
@@ -82,37 +85,125 @@ async fn get_status(State(state): State<anthropic::AppState>, req: Request<Body>
     (StatusCode::OK, headers, Json(snapshot)).into_response()
 }
 
-pub async fn run(config: Config) -> Result<(), ListenerError> {
+/// A live, already-bound local proxy listener spawned on the Tokio runtime.
+///
+/// Shared by both long-lived `tt proxy` and one-shot `tt proxy run -- <cmd>`
+/// so both modes execute the exact same Axum router, credential policy,
+/// budget-enforcement, canonicalization, and telemetry pipeline.
+pub struct BoundListener {
+    addr: SocketAddr,
+    log: Arc<SessionLog>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: JoinHandle<Result<(), ListenerError>>,
+}
+
+impl BoundListener {
+    /// Actual bound local socket address (resolving ephemeral port `0`).
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Shared in-memory + JSONL session log handle for this listener.
+    #[must_use]
+    pub fn log(&self) -> &Arc<SessionLog> {
+        &self.log
+    }
+
+    /// Trigger graceful shutdown and wait for the listener task to drain.
+    pub async fn shutdown(mut self) -> Result<(), ListenerError> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        match self.handle.await {
+            Ok(result) => result,
+            Err(join_err) => Err(ListenerError::Io(std::io::Error::other(format!(
+                "proxy listener task failed: {join_err}"
+            )))),
+        }
+    }
+
+    /// Trigger graceful shutdown and wait up to `timeout` for active
+    /// connections to drain before aborting any lingering sockets.
+    pub async fn shutdown_with_timeout(mut self, timeout: Duration) -> Result<(), ListenerError> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        match tokio::time::timeout(timeout, &mut self.handle).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(join_err)) => Err(ListenerError::Io(std::io::Error::other(format!(
+                "proxy listener task failed: {join_err}"
+            )))),
+            Err(_) => {
+                self.handle.abort();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Bind `config.bind` (including ephemeral `127.0.0.1:0`), initialize the
+/// session log, and spawn the Axum proxy listener in the background.
+pub async fn spawn_bound(mut config: Config) -> Result<BoundListener, ListenerError> {
     let log = SessionLog::new(&config.session_log_dir)
         .map_err(|e| ListenerError::SessionLog(e.to_string()))?;
     let log = Arc::new(log);
+    let http = build_http_client()?;
+
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let listen_addr = listener.local_addr()?;
+    config.bind = listen_addr;
+
     let state = anthropic::AppState {
-        config: Arc::new(config.clone()),
-        http: build_http_client()?,
+        config: Arc::new(config),
+        http,
         log: log.clone(),
         prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
     };
 
     let app = build_router(state);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
-    tracing::info!(addr=%config.bind, "tt proxy listening");
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    let listen_addr = listener.local_addr().unwrap_or(config.bind);
-    if !config.no_tui {
-        let hud = crate::proxy::tui::HudConfig::from_config(&config);
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .map_err(ListenerError::Io)
+    });
+
+    Ok(BoundListener {
+        addr: listen_addr,
+        log,
+        shutdown_tx: Some(shutdown_tx),
+        handle,
+    })
+}
+
+pub async fn run(config: Config) -> Result<(), ListenerError> {
+    let no_tui = config.no_tui;
+    let session_budget_usd = config.session_budget_usd;
+    let hud = crate::proxy::tui::HudConfig::from_config(&config);
+
+    let bound = spawn_bound(config.clone()).await?;
+    let listen_addr = bound.addr();
+    let log = bound.log().clone();
+    tracing::info!(addr = %listen_addr, "tt proxy listening");
+
+    if !no_tui {
         crate::proxy::tui::print_startup_banner(listen_addr, &config, log.path(), hud);
     }
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_then_banner(
-        log,
-        config.no_tui,
-        config.session_budget_usd,
-    ))
-    .await?;
-    Ok(())
+
+    wait_for_shutdown_signal().await;
+    let result = bound.shutdown_with_timeout(Duration::from_secs(2)).await;
+    if !no_tui {
+        crate::proxy::tui::print_summary(&log.snapshot(), log.path(), session_budget_usd);
+    }
+    result
 }
 
 /// Model API redirects are unnecessary and unsafe for a credential-forwarding
@@ -125,7 +216,7 @@ fn build_http_client() -> Result<reqwest::Client, ListenerError> {
         .map_err(ListenerError::HttpClient)
 }
 
-async fn shutdown_then_banner(log: Arc<SessionLog>, no_tui: bool, session_budget_usd: Option<f64>) {
+async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
         let _ = signal::ctrl_c().await;
     };
@@ -140,9 +231,6 @@ async fn shutdown_then_banner(log: Arc<SessionLog>, no_tui: bool, session_budget
     let term = std::future::pending::<()>();
 
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
-    if !no_tui {
-        crate::proxy::tui::print_summary(&log.snapshot(), log.path(), session_budget_usd);
-    }
 }
 
 #[cfg(test)]

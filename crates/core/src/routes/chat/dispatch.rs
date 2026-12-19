@@ -724,15 +724,12 @@ async fn complete_once_with_retry_policy(
     //     Best-effort: any Redis error falls through to L2/provider.
     let l1_key = state.l1.as_ref().map(|_| namespaced_l1_key(ctx, &req));
 
-    // 3a/3a-neg. Negative cache, then L1 exact-match. Gated on cache
-    // eligibility + tt_extras.cache mode; best-effort (errors fall through).
+    // 3a/3a-neg. Combined negative + positive L1 exact-match lookup in a single
+    // `get_pair` round-trip. Gated on cache eligibility + tt_extras.cache mode;
+    // best-effort (errors fall through).
     if cache_behavior.do_lookup {
         if let (Some(l1), Some(key)) = (state.l1.as_ref(), l1_key.as_ref()) {
-            if let Some(resp) = try_negative_cache_hit(l1, key, route_matched_name.as_deref()).await
-            {
-                return Ok(CompletionOutcome::CacheHit(resp));
-            }
-            if let Some(mut resp) = try_l1_hit(
+            match try_l1_lookup(
                 l1,
                 key,
                 ctx,
@@ -750,17 +747,21 @@ async fn complete_once_with_retry_policy(
             )
             .await
             {
-                // A validated switch is the ONLY thing ever inserted
-                // under a switched key (3e suppresses fail-open bodies),
-                // so a hit here is genuinely switched — advertise it
-                // exactly like the dispatch path. Other pre-dispatch
-                // tokens (route_paused / redacted / shaping skips)
-                // survive on hit responses too.
-                if let Some(plan) = format_switch_plan.as_ref() {
-                    warnings.push(format!("format_switch:{}", plan.label));
+                Some(L1LookupHit::Negative(resp)) => return Ok(CompletionOutcome::CacheHit(resp)),
+                Some(L1LookupHit::Positive(mut resp)) => {
+                    // A validated switch is the ONLY thing ever inserted
+                    // under a switched key (3e suppresses fail-open bodies),
+                    // so a hit here is genuinely switched — advertise it
+                    // exactly like the dispatch path. Other pre-dispatch
+                    // tokens (route_paused / redacted / shaping skips)
+                    // survive on hit responses too.
+                    if let Some(plan) = format_switch_plan.as_ref() {
+                        warnings.push(format!("format_switch:{}", plan.label));
+                    }
+                    attach_warning_tokens(resp.headers_mut(), &warnings);
+                    return Ok(CompletionOutcome::CacheHit(resp));
                 }
-                attach_warning_tokens(resp.headers_mut(), &warnings);
-                return Ok(CompletionOutcome::CacheHit(resp));
+                None => {}
             }
         }
     }

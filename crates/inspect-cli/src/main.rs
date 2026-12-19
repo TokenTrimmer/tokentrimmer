@@ -15,6 +15,7 @@ use std::process::Command as ProcCommand;
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use tt_inspect_cli::baseline;
+use tt_inspect_cli::config::{load_for_paths, resolve_settings, CliOverrides, FailOn};
 use tt_inspect_cli::cost_diff::CostProfileOverrides;
 use tt_inspect_cli::explain::{
     filter_catalog, format_actionable_tips, format_rule_explanation, format_rule_list,
@@ -24,13 +25,13 @@ use tt_inspect_cli::fix::{
     format_dry_run_output, format_fix_summary, sarif_fixes_from_report, FixMode, FixOptions,
 };
 use tt_inspect_cli::git_diff::{
-    fix_paths_scoped_with_filter, scan_paths_scoped_with_filter, DiffTarget, GitDiffScope,
+    fix_paths_scoped_with_filter_and_ignore, scan_paths_scoped_with_filter_and_ignore, DiffTarget,
+    GitDiffScope,
 };
 use tt_inspect_cli::init::{
     format_gitlab_ci_tip, format_lsp_guidance, InitOptions, ProviderChoice, RepoVisibility,
 };
 use tt_inspect_core::Severity;
-use tt_inspect_rules_tier1::catalog::RuleFilter;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -46,18 +47,37 @@ struct Args {
     paths: Vec<String>,
 
     /// Fail the process if any finding meets or exceeds this severity
-    /// (`low` | `medium` | `high` | `critical`).
-    #[arg(long, default_value = "high")]
-    fail_on: String,
+    /// (`critical` | `high` | `medium` | `low` | `none`; defaults to
+    /// `.tokentrimmer/inspect.toml` or `high`).
+    #[arg(long)]
+    fail_on: Option<String>,
 
     /// Output destination. Omitted or "-" writes to stdout.
     #[arg(long)]
     output: Option<String>,
 
     /// Output format for rule findings: `markdown` / `md` (default), `json`,
-    /// `sarif`, `html`, `badge` (Shields.io endpoint JSON), or `svg`.
+    /// `sarif`, `html`, `badge` (Shields.io endpoint JSON), `svg`,
+    /// `github` / `gha` (GitHub Actions annotations), or `compact`.
     #[arg(long)]
     format: Option<String>,
+
+    /// Explicit path to a `.tokentrimmer/inspect.toml` config file
+    /// (overrides automatic upward discovery).
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["no_config", "cost_diff", "list_rules", "explain"]
+    )]
+    config: Option<PathBuf>,
+
+    /// Disable loading `.tokentrimmer/inspect.toml` (ignores any discovered
+    /// repository config file).
+    #[arg(
+        long,
+        conflicts_with_all = ["config", "cost_diff", "list_rules", "explain"]
+    )]
+    no_config: bool,
 
     /// Cost-diff mode: estimate projected per-call cost delta of model ids
     /// added/removed in `git diff <base> -- <path...>`.
@@ -362,6 +382,8 @@ enum OutputFormat {
     Html,
     Badge,
     Svg,
+    Github,
+    Compact,
 }
 
 fn output_format_for(output: Option<&str>) -> OutputFormat {
@@ -386,8 +408,10 @@ fn inspect_output_format(
             "html" => Ok(OutputFormat::Html),
             "badge" => Ok(OutputFormat::Badge),
             "svg" => Ok(OutputFormat::Svg),
+            "github" | "gha" => Ok(OutputFormat::Github),
+            "compact" => Ok(OutputFormat::Compact),
             other => anyhow::bail!(
-                "unknown --format '{other}' (expected: md, json, sarif, html, badge, svg)"
+                "unknown --format '{other}' (expected: md, json, sarif, html, badge, svg, github, compact)"
             ),
         },
         None => Ok(output_format_for(output)),
@@ -434,7 +458,7 @@ fn run_explain(rule_id: &str, output: Option<&str>) -> anyhow::Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn run_inspect(
     paths: &[String],
-    fail_on: &str,
+    fail_on: Option<&str>,
     output: Option<&str>,
     format: Option<&str>,
     fix: bool,
@@ -445,23 +469,44 @@ fn run_inspect(
     baseline_path: Option<&Path>,
     only: &[String],
     exclude: &[String],
+    config_path: Option<&Path>,
+    no_config: bool,
 ) -> anyhow::Result<()> {
     let resolved = resolve_paths(paths);
     let path_bufs: Vec<PathBuf> = resolved.iter().map(PathBuf::from).collect();
     let out_format = inspect_output_format(format, output)?;
-    let fix_opts = FixOptions { default_max_tokens };
-    let rule_filter = if only.is_empty() && exclude.is_empty() {
-        None
-    } else {
-        Some(RuleFilter::new(only.to_vec(), exclude.to_vec()).map_err(|e| anyhow::anyhow!("{e}"))?)
+
+    // Fail-closed: load & validate `.tokentrimmer/inspect.toml` (or explicit --config)
+    // before scanning, autofixing, or loading baselines.
+    let loaded_config = load_for_paths(&path_bufs, config_path, no_config)?;
+    let settings = resolve_settings(
+        &CliOverrides {
+            fail_on,
+            only,
+            exclude,
+            default_max_tokens,
+            baseline: baseline_path,
+            write_baseline,
+        },
+        loaded_config.as_ref(),
+    )?;
+
+    let fix_opts = FixOptions {
+        default_max_tokens: settings.default_max_tokens,
     };
+    let rule_filter = settings.rule_filter.as_ref();
+    let path_ignore = settings.path_ignore.as_ref();
     let diff_scope = diff_target
         .map(|target| GitDiffScope::collect(&path_bufs, target))
         .transpose()?;
 
     if let Some(write_path) = write_baseline {
-        let findings =
-            scan_paths_scoped_with_filter(&path_bufs, diff_scope.as_ref(), rule_filter.as_ref());
+        let findings = scan_paths_scoped_with_filter_and_ignore(
+            &path_bufs,
+            diff_scope.as_ref(),
+            rule_filter,
+            path_ignore,
+        );
         let root = baseline::resolve_baseline_root(&path_bufs);
         let snapshot = baseline::build_baseline(&findings, &root);
         baseline::write_baseline(write_path, &snapshot)?;
@@ -475,15 +520,20 @@ fn run_inspect(
     }
 
     // Fail-closed: load and validate baseline before scanning or autofixing.
-    let loaded_baseline = baseline_path.map(baseline::load_baseline).transpose()?;
+    let loaded_baseline = settings
+        .baseline_path
+        .as_deref()
+        .map(baseline::load_baseline)
+        .transpose()?;
 
     if fix_dry_run {
-        let report = fix_paths_scoped_with_filter(
+        let report = fix_paths_scoped_with_filter_and_ignore(
             &path_bufs,
             diff_scope.as_ref(),
             FixMode::DryRun,
             fix_opts,
-            rule_filter.as_ref(),
+            rule_filter,
+            path_ignore,
         )?;
         let out_text = if out_format == OutputFormat::Sarif {
             let sarif_fixes = sarif_fixes_from_report(&report);
@@ -503,20 +553,24 @@ fn run_inspect(
         return Ok(());
     }
 
-    let fail_on_sev = Severity::from_str_ci(fail_on).unwrap_or(Severity::High);
-
     let scanned_findings = if fix {
-        let report = fix_paths_scoped_with_filter(
+        let report = fix_paths_scoped_with_filter_and_ignore(
             &path_bufs,
             diff_scope.as_ref(),
             FixMode::Apply,
             fix_opts,
-            rule_filter.as_ref(),
+            rule_filter,
+            path_ignore,
         )?;
         eprint!("{}", format_fix_summary(&report));
         report.remaining_findings
     } else {
-        scan_paths_scoped_with_filter(&path_bufs, diff_scope.as_ref(), rule_filter.as_ref())
+        scan_paths_scoped_with_filter_and_ignore(
+            &path_bufs,
+            diff_scope.as_ref(),
+            rule_filter,
+            path_ignore,
+        )
     };
 
     let findings = if let Some(ref base) = loaded_baseline {
@@ -538,6 +592,8 @@ fn run_inspect(
         OutputFormat::Html => tt_inspect_core::output::format_html(&findings),
         OutputFormat::Badge => tt_inspect_core::output::format_badge(&findings),
         OutputFormat::Svg => tt_inspect_core::output::format_svg(&findings),
+        OutputFormat::Github => tt_inspect_core::output::format_github(&findings),
+        OutputFormat::Compact => tt_inspect_core::output::format_compact(&findings),
         OutputFormat::Markdown => tt_inspect_core::output::format_markdown(&findings),
     };
 
@@ -571,15 +627,17 @@ fn run_inspect(
         eprint!("{tips}");
     }
 
-    let above_count = findings
-        .iter()
-        .filter(|f| f.severity.weight() >= fail_on_sev.weight())
-        .count();
-    if above_count > 0 {
-        anyhow::bail!(
-            "{above_count} finding(s) at or above {fail_on_sev:?} severity \
-             (use --fail-on critical to disable gating)"
-        );
+    if let FailOn::Severity(fail_on_sev) = settings.fail_on {
+        let above_count = findings
+            .iter()
+            .filter(|f| settings.fail_on.triggers(f.severity))
+            .count();
+        if above_count > 0 {
+            anyhow::bail!(
+                "{above_count} finding(s) at or above {fail_on_sev:?} severity \
+                 (use --fail-on none to disable gating)"
+            );
+        }
     }
     Ok(())
 }
@@ -639,7 +697,9 @@ fn run_cost_diff(
         | OutputFormat::Sarif
         | OutputFormat::Html
         | OutputFormat::Badge
-        | OutputFormat::Svg => {
+        | OutputFormat::Svg
+        | OutputFormat::Github
+        | OutputFormat::Compact => {
             let mut md = tt_inspect_cli::cost_diff::format_markdown_with_profile(&report, &profile);
             md.push_str(&tt_inspect_cli::budgets::format_violations_with_mode(
                 &budget_violations,
@@ -846,7 +906,7 @@ fn main() -> anyhow::Result<()> {
         );
         run_inspect(
             &args.paths,
-            &args.fail_on,
+            args.fail_on.as_deref(),
             args.output.as_deref(),
             args.format.as_deref(),
             args.fix,
@@ -857,6 +917,8 @@ fn main() -> anyhow::Result<()> {
             args.baseline.as_deref(),
             &args.only,
             &args.exclude,
+            args.config.as_deref(),
+            args.no_config,
         )
     }
 }
@@ -907,6 +969,18 @@ mod tests {
         assert_eq!(
             inspect_output_format(Some("svg"), None).unwrap(),
             OutputFormat::Svg
+        );
+        assert_eq!(
+            inspect_output_format(Some("github"), None).unwrap(),
+            OutputFormat::Github
+        );
+        assert_eq!(
+            inspect_output_format(Some("GHA"), None).unwrap(),
+            OutputFormat::Github
+        );
+        assert_eq!(
+            inspect_output_format(Some("compact"), None).unwrap(),
+            OutputFormat::Compact
         );
         assert_eq!(
             inspect_output_format(None, Some("audit.html")).unwrap(),
@@ -984,7 +1058,7 @@ mod tests {
         assert!(init_argv_if_requested(&direct_raw).is_none());
         let direct = Args::try_parse_from(normalize_inspect_argv(direct_raw)).unwrap();
         assert_eq!(resolve_paths(&direct.paths), vec!["."]);
-        assert_eq!(direct.fail_on, "medium");
+        assert_eq!(direct.fail_on.as_deref(), Some("medium"));
         assert!(!direct.cost_diff);
 
         // No explicit path defaults to ".".
@@ -1132,7 +1206,7 @@ resp = client.chat.completions.create(
         let html_out = tmp.path().join("report.html");
         run_inspect(
             &paths,
-            "critical",
+            Some("critical"),
             Some(html_out.to_str().unwrap()),
             Some("html"),
             false,
@@ -1143,6 +1217,8 @@ resp = client.chat.completions.create(
             None,
             &[],
             &[],
+            None,
+            true,
         )
         .unwrap();
         let html = std::fs::read_to_string(&html_out).unwrap();
@@ -1152,7 +1228,7 @@ resp = client.chat.completions.create(
         let badge_out = tmp.path().join("badge.json");
         run_inspect(
             &paths,
-            "critical",
+            Some("critical"),
             Some(badge_out.to_str().unwrap()),
             Some("badge"),
             false,
@@ -1163,6 +1239,8 @@ resp = client.chat.completions.create(
             None,
             &[],
             &[],
+            None,
+            true,
         )
         .unwrap();
         let badge: serde_json::Value =
@@ -1174,7 +1252,7 @@ resp = client.chat.completions.create(
         let svg_out = tmp.path().join("badge.svg");
         run_inspect(
             &paths,
-            "critical",
+            Some("critical"),
             Some(svg_out.to_str().unwrap()),
             Some("svg"),
             false,
@@ -1185,6 +1263,8 @@ resp = client.chat.completions.create(
             None,
             &[],
             &[],
+            None,
+            true,
         )
         .unwrap();
         let svg = std::fs::read_to_string(&svg_out).unwrap();
@@ -1194,7 +1274,7 @@ resp = client.chat.completions.create(
         let sarif_out = tmp.path().join("fixes.sarif");
         run_inspect(
             &paths,
-            "critical",
+            Some("critical"),
             Some(sarif_out.to_str().unwrap()),
             Some("sarif"),
             false,
@@ -1205,6 +1285,8 @@ resp = client.chat.completions.create(
             None,
             &[],
             &[],
+            None,
+            true,
         )
         .unwrap();
         let sarif: serde_json::Value =
@@ -1470,7 +1552,7 @@ resp = client.chat.completions.create(
         let json_out = tmp.path().join("filtered.json");
         run_inspect(
             &paths,
-            "critical",
+            Some("critical"),
             Some(json_out.to_str().unwrap()),
             Some("json"),
             false,
@@ -1481,6 +1563,8 @@ resp = client.chat.completions.create(
             None,
             &["output-n-greater-than-one".to_string()],
             &[],
+            None,
+            true,
         )
         .unwrap();
         let parsed: serde_json::Value =
@@ -1492,7 +1576,7 @@ resp = client.chat.completions.create(
         // Unknown rule fails closed with suggestion.
         let bad_err = run_inspect(
             &paths,
-            "critical",
+            Some("critical"),
             Some(json_out.to_str().unwrap()),
             Some("json"),
             false,
@@ -1503,6 +1587,8 @@ resp = client.chat.completions.create(
             None,
             &["model-deprected".to_string()],
             &[],
+            None,
+            true,
         )
         .unwrap_err();
         assert!(bad_err
@@ -1533,5 +1619,154 @@ resp = client.chat.completions.create(
         assert!(explain_err
             .to_string()
             .contains("did you mean 'model-deprecated'?"));
+    }
+
+    #[test]
+    fn run_inspect_discovers_config_applies_ignore_paths_cli_precedence_and_emits_github_and_compact(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".tokentrimmer")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("ignored")).unwrap();
+        std::fs::write(
+            tmp.path().join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("AGENTS.md"), "# guide\n").unwrap();
+
+        let bad_code = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4-0613",
+    n=3,
+    max_completion_tokens=256,
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        std::fs::write(tmp.path().join("src/app.py"), bad_code).unwrap();
+        std::fs::write(tmp.path().join("ignored/legacy.py"), bad_code).unwrap();
+        std::fs::write(
+            tmp.path().join(".tokentrimmer/inspect.toml"),
+            r#"
+exclude = ["model-deprecated"]
+ignore_paths = ["ignored/**"]
+fail_on = "none"
+"#,
+        )
+        .unwrap();
+
+        let paths = vec![tmp.path().to_string_lossy().into_owned()];
+
+        // 1. Auto-discovered config suppresses `model-deprecated`, ignores `ignored/**`,
+        //    sets fail_on = "none" (exits Ok despite High finding), and emits GitHub format.
+        let gh_out = tmp.path().join("out.gha");
+        run_inspect(
+            &paths,
+            None,
+            Some(gh_out.to_str().unwrap()),
+            Some("gha"),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let gh = std::fs::read_to_string(&gh_out).unwrap();
+        assert!(gh.contains("::warning file="), "gh = {gh}");
+        assert!(gh.contains("title=output-n-greater-than-one"), "gh = {gh}");
+        assert!(
+            !gh.contains("model-deprecated"),
+            "excluded rule leaked: {gh}"
+        );
+        assert!(!gh.contains("legacy.py"), "ignored path leaked: {gh}");
+
+        // 2. Compact format emits one line per finding.
+        let compact_out = tmp.path().join("out.compact");
+        run_inspect(
+            &paths,
+            None,
+            Some(compact_out.to_str().unwrap()),
+            Some("compact"),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let compact = std::fs::read_to_string(&compact_out).unwrap();
+        assert_eq!(compact.lines().count(), 1, "compact = {compact}");
+        assert!(compact.contains("[medium] output-n-greater-than-one:"));
+
+        // 3. Explicit CLI `--fail-on medium` overrides config `fail_on = "none"`.
+        let err = run_inspect(
+            &paths,
+            Some("medium"),
+            Some(compact_out.to_str().unwrap()),
+            Some("compact"),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("at or above Medium"));
+
+        // 4. `--no-config` ignores `.tokentrimmer/inspect.toml` (so `legacy.py` and `model-deprecated` appear).
+        let no_cfg_out = tmp.path().join("out-nocfg.compact");
+        run_inspect(
+            &paths,
+            Some("none"),
+            Some(no_cfg_out.to_str().unwrap()),
+            Some("compact"),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            true,
+        )
+        .unwrap();
+        let no_cfg = std::fs::read_to_string(&no_cfg_out).unwrap();
+        assert!(no_cfg.contains("legacy.py"), "no_cfg = {no_cfg}");
+        assert!(no_cfg.contains("model-deprecated"), "no_cfg = {no_cfg}");
+
+        // 5. CLI flags `--config` and `--no-config` parse and conflict properly.
+        let cfg_raw: Vec<String> = ["tt-inspect", ".", "--config", "custom.toml"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let parsed = Args::try_parse_from(normalize_inspect_argv(cfg_raw)).unwrap();
+        assert_eq!(parsed.config, Some(PathBuf::from("custom.toml")));
+        assert!(!parsed.no_config);
+
+        let conflict_raw: Vec<String> =
+            ["tt-inspect", ".", "--config", "custom.toml", "--no-config"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        assert!(Args::try_parse_from(normalize_inspect_argv(conflict_raw)).is_err());
     }
 }
