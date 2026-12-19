@@ -3,6 +3,7 @@
 //! Shared between the standalone `tt-inspect` binary (used in CI / GitHub
 //! Actions without compiling the full gateway stack) and the unified `tt` CLI.
 
+pub mod baseline;
 pub mod budgets;
 pub mod cost_diff;
 pub mod fix;

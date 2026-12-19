@@ -129,6 +129,7 @@ fn lsp_full_stdio_session_openai_quickfix_and_fix_all_to_zero_diagnostics() {
     let init_resp = read_message(&mut reader).unwrap().expect("init response");
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["capabilities"]["textDocumentSync"], 1);
+    assert_eq!(init_resp["result"]["capabilities"]["hoverProvider"], true);
     let kinds = init_resp["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"]
         .as_array()
         .expect("codeActionKinds array");
@@ -198,6 +199,11 @@ resp = client.chat.completions.create(
     for d in diags {
         assert_eq!(d["source"], "tt-inspect");
         assert!(d["severity"].as_u64().is_some_and(|s| (1..=3).contains(&s)));
+        let rule_code = d["code"].as_str().expect("diagnostic code string");
+        assert_eq!(
+            d["codeDescription"]["href"].as_str(),
+            Some(format!("https://tokentrimmer.com/inspect/{rule_code}").as_str())
+        );
     }
 
     // 4. codeAction -> verify per-finding Quick Fix + aggregate source.fixAll.tokentrimmer.
@@ -226,15 +232,34 @@ resp = client.chat.completions.create(
     let actions = action_resp["result"].as_array().unwrap();
 
     let quickfixes: Vec<&Value> = actions.iter().filter(|a| a["kind"] == "quickfix").collect();
+    let preferred_quickfixes: Vec<&Value> = quickfixes
+        .iter()
+        .copied()
+        .filter(|a| a["isPreferred"] == true)
+        .collect();
+    let suppress_quickfixes: Vec<&Value> = quickfixes
+        .iter()
+        .copied()
+        .filter(|a| a["isPreferred"] == false)
+        .collect();
     assert!(
-        quickfixes.len() >= 3,
-        "expected >= 3 quickfix actions, got {}",
-        quickfixes.len()
+        preferred_quickfixes.len() >= 3,
+        "expected >= 3 preferred quickfix actions, got {}",
+        preferred_quickfixes.len()
+    );
+    assert_eq!(
+        suppress_quickfixes.len(),
+        diags.len(),
+        "every diagnostic must also emit a secondary tt-inspect-ignore suppress action"
     );
     for qf in &quickfixes {
-        assert_eq!(qf["isPreferred"], true);
         let edits = qf["edit"]["changes"][&uri].as_array().unwrap();
         assert!(!edits.is_empty());
+    }
+    for sqf in &suppress_quickfixes {
+        assert!(sqf["title"]
+            .as_str()
+            .is_some_and(|t| t.contains("tt-inspect-ignore")));
     }
 
     let fix_all = actions
@@ -886,4 +911,564 @@ resp = client.chat.completions.create(
         !after.iter().any(|f| f.rule_id == "model-deprecated"),
         "inline ignore must suppress model-deprecated: {after:?}"
     );
+}
+
+#[test]
+fn lsp_hover_and_inline_ignore_code_actions_work_end_to_end() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
+    std::fs::write(
+        ws.path().join("pyproject.toml"),
+        "[project]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("AGENTS.md"), "# Agent rules\n").unwrap();
+    let py_path = ws.path().join("loop_agent.py");
+    std::fs::write(&py_path, "").unwrap();
+    let py_uri = path_to_file_uri(&py_path);
+
+    let ts_path = ws.path().join("app.ts");
+    std::fs::write(&ts_path, "").unwrap();
+    let ts_uri = path_to_file_uri(&ts_path);
+
+    let mut child = Command::new(tt_inspect_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tt-inspect lsp");
+
+    let mut writer = BufWriter::new(child.stdin.take().unwrap());
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    write_message(
+        &mut writer,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    )
+    .unwrap();
+    let init_resp = read_message(&mut reader).unwrap().unwrap();
+    assert_eq!(init_resp["result"]["capabilities"]["hoverProvider"], true);
+
+    // Python file with:
+    // - Line 0: import anthropic
+    // - Line 1: clean comment line with NO findings and NO catalog models -> hover returns null
+    // - Line 2: clean constant with current catalog model `claude-sonnet-4-6` (0 findings!)
+    // - Line 3: deprecated catalog model `gpt-4o` (deprecated in pricing catalog)
+    // - Line 6: non-autofixable `while True:` with trailing comment -> forces insert-above ignore!
+    let py_src = "\
+import anthropic
+# clean comment line with no findings or models
+PRIMARY_MODEL = \"claude-sonnet-4-6\"
+LEGACY_MODEL = \"gpt-4o\"
+client = anthropic.Anthropic()
+
+def agent_loop():
+    while True:  # existing comment forces insert-above
+        resp = client.messages.create(
+            model=\"claude-sonnet-4-6\",
+            max_tokens=512,
+            messages=[{\"role\": \"user\", \"content\": \"tick\"}],
+        )
+        execute_tool(resp)
+";
+
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": py_uri,
+                    "languageId": "python",
+                    "version": 1,
+                    "text": py_src
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let pub_diag = read_message(&mut reader).unwrap().unwrap();
+    let diags = pub_diag["params"]["diagnostics"].as_array().unwrap();
+    let loop_diag = diags
+        .iter()
+        .find(|d| d["code"] == "agent-runaway-loop-tripwire")
+        .expect("expected non-autofixable agent-runaway-loop-tripwire diagnostic");
+    assert_eq!(
+        loop_diag["codeDescription"]["href"],
+        "https://tokentrimmer.com/inspect/agent-runaway-loop-tripwire"
+    );
+    let loop_line = loop_diag["range"]["start"]["line"].as_u64().unwrap();
+
+    // 1. Hover on line 1 (no findings, no catalog models) -> null.
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": py_uri },
+                "position": { "line": 1, "character": 2 }
+            }
+        }),
+    )
+    .unwrap();
+    let empty_hover = read_message(&mut reader).unwrap().unwrap();
+    assert_eq!(empty_hover["id"], 10);
+    assert!(empty_hover["result"].is_null());
+
+    // 2. Hover on clean line 2 (`PRIMARY_MODEL = "claude-sonnet-4-6"`, zero findings!) -> pricing card.
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": py_uri },
+                "position": { "line": 2, "character": 20 }
+            }
+        }),
+    )
+    .unwrap();
+    let model_hover = read_message(&mut reader).unwrap().unwrap();
+    let model_md = model_hover["result"]["contents"]["value"].as_str().unwrap();
+    assert_eq!(model_hover["result"]["contents"]["kind"], "markdown");
+    assert!(model_md.contains("claude-sonnet-4-6"), "{model_md}");
+    assert!(model_md.contains("$3.00/1M"), "{model_md}");
+    assert!(model_md.contains("$0.30/1M"), "{model_md}");
+    assert!(model_md.contains("$3.75/1M"), "{model_md}");
+    assert!(model_md.contains("$15.00/1M"), "{model_md}");
+    assert!(model_md.contains("2,048 tokens"), "{model_md}");
+    assert!(model_md.contains("5m: 2 turns"), "{model_md}");
+    assert!(model_md.contains("1h: 3 turns"), "{model_md}");
+    assert!(model_md.contains("Verified:"), "{model_md}");
+
+    // 3. Hover on deprecated catalog model line 3 (`gpt-4o`) -> shows Deprecated warning.
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": py_uri },
+                "position": { "line": 3, "character": 18 }
+            }
+        }),
+    )
+    .unwrap();
+    let dep_hover = read_message(&mut reader).unwrap().unwrap();
+    let dep_md = dep_hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(dep_md.contains("gpt-4o"), "{dep_md}");
+    assert!(dep_md.contains("Deprecated"), "{dep_md}");
+
+    // 4. Hover on finding line (`agent-runaway-loop-tripwire`) -> rule info + docs link.
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": py_uri },
+                "position": { "line": loop_line, "character": 4 }
+            }
+        }),
+    )
+    .unwrap();
+    let finding_hover = read_message(&mut reader).unwrap().unwrap();
+    let finding_md = finding_hover["result"]["contents"]["value"]
+        .as_str()
+        .unwrap();
+    assert!(
+        finding_md.contains("agent-runaway-loop-tripwire"),
+        "{finding_md}"
+    );
+    assert!(
+        finding_md.contains(
+            "[Rule docs ↗](https://tokentrimmer.com/inspect/agent-runaway-loop-tripwire)"
+        ),
+        "{finding_md}"
+    );
+    assert!(finding_md.contains("Auto-fix:"), "{finding_md}");
+
+    // 5. CodeAction on non-autofixable finding line (with existing trailing `#` comment) ->
+    //    emits non-preferred suppress quickfix that inserts `# tt-inspect-ignore` ABOVE matching indent!
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": py_uri },
+                "range": {
+                    "start": { "line": loop_line, "character": 0 },
+                    "end": { "line": loop_line, "character": 20 }
+                },
+                "context": { "only": ["quickfix"] }
+            }
+        }),
+    )
+    .unwrap();
+    let action_resp = read_message(&mut reader).unwrap().unwrap();
+    let actions = action_resp["result"].as_array().unwrap();
+    let suppress_action = actions
+        .iter()
+        .find(|a| {
+            a["title"] == "TokenTrimmer: Suppress agent-runaway-loop-tripwire on this line (tt-inspect-ignore)"
+        })
+        .expect("expected suppress code action on non-autofixable finding");
+    assert_eq!(suppress_action["kind"], "quickfix");
+    assert_eq!(suppress_action["isPreferred"], false);
+
+    let suppress_edits = suppress_action["edit"]["changes"][&py_uri]
+        .as_array()
+        .unwrap();
+    let suppressed_py = apply_lsp_edits(py_src, suppress_edits);
+    assert!(
+        suppressed_py.contains("    # tt-inspect-ignore: agent-runaway-loop-tripwire\n    while True:  # existing comment"),
+        "expected indented comment-only line inserted above:\n{suppressed_py}"
+    );
+
+    // Send didChange with suppressed Python source -> diagnostic disappears!
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": py_uri, "version": 2 },
+                "contentChanges": [{ "text": suppressed_py }]
+            }
+        }),
+    )
+    .unwrap();
+    let after_py = read_message(&mut reader).unwrap().unwrap();
+    let remaining_codes: Vec<&str> = after_py["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(
+        !remaining_codes.contains(&"agent-runaway-loop-tripwire"),
+        "suppress edit must eliminate agent-runaway-loop-tripwire; remaining: {remaining_codes:?}"
+    );
+
+    // 6. TypeScript inline suppress quickfix (no trailing comment -> appends `  // tt-inspect-ignore: ...`).
+    let ts_src = "import OpenAI from \"openai\";\nconst c = new OpenAI();\nconst r = await c.chat.completions.create({\n  model: \"gpt-4-0613\",\n  prompt_cache_key: \"ts-v1\",\n  max_completion_tokens: 128,\n  messages: [{ role: \"user\", content: \"hi\" }],\n});\n";
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": ts_uri,
+                    "languageId": "typescript",
+                    "version": 1,
+                    "text": ts_src
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let ts_diag_msg = read_message(&mut reader).unwrap().unwrap();
+    let ts_diags = ts_diag_msg["params"]["diagnostics"].as_array().unwrap();
+    let ts_dep = ts_diags
+        .iter()
+        .find(|d| d["code"] == "model-deprecated")
+        .expect("expected TS model-deprecated");
+    let ts_line = ts_dep["range"]["start"]["line"].as_u64().unwrap();
+
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": ts_uri },
+                "range": {
+                    "start": { "line": ts_line, "character": 0 },
+                    "end": { "line": ts_line, "character": 30 }
+                },
+                "context": { "only": ["quickfix"] }
+            }
+        }),
+    )
+    .unwrap();
+    let ts_actions_resp = read_message(&mut reader).unwrap().unwrap();
+    let ts_suppress = ts_actions_resp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| {
+            a["isPreferred"] == false
+                && a["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("model-deprecated"))
+        })
+        .expect("expected TS suppress action");
+    let ts_suppressed = apply_lsp_edits(
+        ts_src,
+        ts_suppress["edit"]["changes"][&ts_uri].as_array().unwrap(),
+    );
+    assert!(
+        ts_suppressed.contains("  // tt-inspect-ignore: model-deprecated\n"),
+        "expected inline TS comment:\n{ts_suppressed}"
+    );
+
+    write_message(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": ts_uri, "version": 2 },
+                "contentChanges": [{ "text": ts_suppressed }]
+            }
+        }),
+    )
+    .unwrap();
+    let ts_after = read_message(&mut reader).unwrap().unwrap();
+    assert_eq!(
+        ts_after["params"]["diagnostics"].as_array().unwrap().len(),
+        0,
+        "TS inline suppress edit must eliminate diagnostic: {}",
+        ts_after["params"]["diagnostics"]
+    );
+
+    write_message(
+        &mut writer,
+        &json!({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null}),
+    )
+    .unwrap();
+    let _ = read_message(&mut reader).unwrap().unwrap();
+    write_message(
+        &mut writer,
+        &json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+    )
+    .unwrap();
+    drop(writer);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn cli_baseline_ratchet_mode_and_multi_turn_cost_diff_end_to_end() {
+    let repo = init_temp_git_repo();
+    let src = repo.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let app_py = src.join("app.py");
+    let v1 = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4-0613",
+    prompt_cache_key="v1",
+    max_completion_tokens=256,
+    n=3,
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+    std::fs::write(&app_py, v1).unwrap();
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "initial"]);
+
+    // 1. --write-baseline writes .tokentrimmer/baseline.json and exits 0 even with High findings.
+    let write_out = Command::new(tt_inspect_bin())
+        .current_dir(repo.path())
+        .args([".", "--write-baseline"])
+        .output()
+        .expect("run --write-baseline");
+    assert!(
+        write_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+    let baseline_path = repo.path().join(".tokentrimmer/baseline.json");
+    assert!(baseline_path.is_file());
+    let base_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&baseline_path).unwrap()).unwrap();
+    assert_eq!(base_json["schema_version"], 1);
+    assert!(!base_json["entries"].as_array().unwrap().is_empty());
+
+    // 2. Shift lines down by inserting header comments -> --baseline still suppresses everything & exits 0!
+    let v2 = format!("# shifted 1\n# shifted 2\n{v1}");
+    std::fs::write(&app_py, &v2).unwrap();
+    let check_shifted = Command::new(tt_inspect_bin())
+        .current_dir(repo.path())
+        .args([
+            ".",
+            "--baseline",
+            ".tokentrimmer/baseline.json",
+            "--format",
+            "json",
+            "--fail-on",
+            "low",
+        ])
+        .output()
+        .expect("run --baseline after line shift");
+    assert!(
+        check_shifted.status.success(),
+        "baselined shifted lines should exit 0; stderr: {}",
+        String::from_utf8_lossy(&check_shifted.stderr)
+    );
+    let shifted_remaining: Vec<Value> = serde_json::from_slice(&check_shifted.stdout).unwrap();
+    assert!(shifted_remaining.is_empty());
+    let shifted_stderr = String::from_utf8_lossy(&check_shifted.stderr);
+    assert!(
+        shifted_stderr.contains("baseline:") && shifted_stderr.contains("suppressed"),
+        "expected baseline summary on stderr: {shifted_stderr}"
+    );
+
+    // 3. Fix `n=3` -> `n=1` in app.py (resolved!) and add a NEW Medium finding (`n=5`) in a new file
+    //    -> fails under `--fail-on medium` AND reports 1 resolved on stderr.
+    let v3 = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4-0613",
+    prompt_cache_key="v1",
+    max_completion_tokens=256,
+    n=1,
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+    std::fs::write(&app_py, v3).unwrap();
+    let new_py = src.join("new_call.py");
+    let new_call = r#"from openai import OpenAI
+client = OpenAI()
+resp2 = client.chat.completions.create(
+    model="claude-sonnet-4-6",
+    prompt_cache_key="v2",
+    max_completion_tokens=256,
+    n=5,
+    messages=[{"role": "user", "content": "new"}],
+)
+"#;
+    std::fs::write(&new_py, new_call).unwrap();
+    // Stage new_py so `git diff HEAD` sees it for the cost-diff check below too.
+    run_git(repo.path(), &["add", "src/new_call.py"]);
+    let check_new = Command::new(tt_inspect_bin())
+        .current_dir(repo.path())
+        .args([
+            ".",
+            "--baseline",
+            ".tokentrimmer/baseline.json",
+            "--format",
+            "json",
+            "--fail-on",
+            "medium",
+        ])
+        .output()
+        .expect("run --baseline with new finding");
+    assert!(
+        !check_new.status.success(),
+        "new Medium finding must fail under --fail-on medium even with --baseline"
+    );
+    let new_remaining: Vec<Value> = serde_json::from_slice(&check_new.stdout).unwrap();
+    assert!(new_remaining
+        .iter()
+        .any(|f| f["rule_id"] == "output-n-greater-than-one"));
+    let new_stderr = String::from_utf8_lossy(&check_new.stderr);
+    assert!(
+        new_stderr.contains("1 resolved (run --write-baseline to ratchet)"),
+        "expected resolved ratchet notice: {new_stderr}"
+    );
+
+    // 4. Fail-closed on missing or bad baseline file.
+    let bad_base = Command::new(tt_inspect_bin())
+        .current_dir(repo.path())
+        .args([".", "--baseline", "does-not-exist.json"])
+        .output()
+        .expect("run --baseline missing");
+    assert!(!bad_base.status.success());
+
+    // 5. Multi-turn cache-aware --cost-diff via CLI flags (Markdown + JSON).
+    let cd_md = Command::new(tt_inspect_bin())
+        .current_dir(repo.path())
+        .args([
+            ".",
+            "--cost-diff",
+            "--base",
+            "HEAD",
+            "--input-tokens",
+            "10000",
+            "--output-tokens",
+            "1000",
+            "--turns",
+            "10",
+            "--cache-hit-rate",
+            "0.8",
+        ])
+        .output()
+        .expect("run multi-turn --cost-diff");
+    assert!(
+        cd_md.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cd_md.stderr)
+    );
+    let cd_md_str = String::from_utf8_lossy(&cd_md.stdout);
+    assert!(cd_md_str.contains("Projected cost increase"), "{cd_md_str}");
+    assert!(cd_md_str.contains("$/session (cached)"), "{cd_md_str}");
+    assert!(
+        cd_md_str.contains("10 turns · 80% cached input"),
+        "{cd_md_str}"
+    );
+
+    let cd_json = Command::new(tt_inspect_bin())
+        .current_dir(repo.path())
+        .args([
+            ".",
+            "--cost-diff",
+            "--base",
+            "HEAD",
+            "--input-tokens",
+            "10000",
+            "--output-tokens",
+            "1000",
+            "--turns",
+            "10",
+            "--cache-hit-rate",
+            "0.8",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run multi-turn --cost-diff json");
+    assert!(cd_json.status.success());
+    let cd_val: Value = serde_json::from_slice(&cd_json.stdout).unwrap();
+    let sonnet = cd_val["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "claude-sonnet-4-6")
+        .expect("claude-sonnet-4-6 in cost-diff JSON");
+    assert!(
+        sonnet["projected_session_cached_usd"].as_f64().unwrap()
+            < sonnet["projected_session_uncached_usd"].as_f64().unwrap()
+    );
+    assert!(cd_val["net_projected_cached_usd"].as_f64().unwrap() > 0.0);
+
+    // 6. `tt-inspect init --vscode` with `.gitlab-ci.yml` prints LSP guidance and GitLab tip.
+    std::fs::write(repo.path().join(".gitlab-ci.yml"), "stages:\n  - test\n").unwrap();
+    let init_out = Command::new(tt_inspect_bin())
+        .current_dir(repo.path())
+        .args(["init", "--vscode"])
+        .output()
+        .expect("run tt-inspect init --vscode");
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+    assert!(init_stdout.contains(".vscode/tasks.json"), "{init_stdout}");
+    assert!(init_stdout.contains("tt-inspect lsp"), "{init_stdout}");
+    assert!(init_stdout.contains(".gitlab-ci.yml"), "{init_stdout}");
+    assert!(repo.path().join(".vscode/tasks.json").is_file());
 }

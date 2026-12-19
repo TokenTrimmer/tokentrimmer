@@ -7,11 +7,14 @@
 //! zero extra Cargo dependencies.
 //!
 //! Supported lifecycle & document features:
-//! - `initialize` / `initialized` (`textDocumentSync: Full` [1],
+//! - `initialize` / `initialized` (`textDocumentSync: Full` [1], `hoverProvider: true`,
 //!   `codeActionProvider: { codeActionKinds: ["quickfix", "source.fixAll.tokentrimmer"] }`)
 //! - `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didSave`,
-//!   `textDocument/didClose` → `textDocument/publishDiagnostics`
-//! - `textDocument/codeAction` → per-finding `quickfix` (`isPreferred: true`)
+//!   `textDocument/didClose` → `textDocument/publishDiagnostics` (with `codeDescription.href`)
+//! - `textDocument/hover` → rule explanations, autofix status, clickable rule docs,
+//!   and embedded catalog pricing / cache break-even cards for models on the hovered line
+//! - `textDocument/codeAction` → per-finding AST `quickfix` (`isPreferred: true`),
+//!   inline/above `tt-inspect-ignore` suppression `quickfix` (`isPreferred: false`),
 //!   + aggregate `source.fixAll.tokentrimmer` using [`crate::fix::fix_source_with_options`]
 //! - `shutdown` / `exit`
 
@@ -24,8 +27,10 @@ use serde_json::{json, Value};
 use tt_inspect_core::{Finding, Language, Severity};
 
 use crate::fix::{default_engine, fix_source_with_options, FixOptions, TextEdit};
+use crate::pricing::{self, LookupHit};
 
 const LSP_SOURCE: &str = "tt-inspect";
+const RULE_DOCS_BASE_URL: &str = "https://tokentrimmer.com/inspect";
 const CODE_ACTION_KIND_QUICKFIX: &str = "quickfix";
 const CODE_ACTION_KIND_FIX_ALL: &str = "source.fixAll.tokentrimmer";
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
@@ -344,9 +349,303 @@ fn diagnostic_to_json(source: &str, finding: &Finding) -> Value {
         "range": range,
         "severity": lsp_severity(finding.severity),
         "code": finding.rule_id,
+        "codeDescription": {
+            "href": format!("{RULE_DOCS_BASE_URL}/{}", finding.rule_id),
+        },
         "source": LSP_SOURCE,
         "message": message,
     })
+}
+
+fn severity_label(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "Critical",
+        Severity::High => "High",
+        Severity::Medium => "Medium",
+        Severity::Low => "Low",
+    }
+}
+
+fn format_rate_per_m(rate: f64) -> String {
+    if !rate.is_finite() {
+        return "N/A".to_string();
+    }
+    let s = format!("{rate:.6}");
+    let trimmed = s.trim_end_matches('0');
+    let decimal_digits = trimmed
+        .split_once('.')
+        .map(|(_, frac)| frac.len())
+        .unwrap_or(0);
+    if decimal_digits <= 2 {
+        format!("${rate:.2}")
+    } else {
+        format!("${trimmed}")
+    }
+}
+
+fn format_thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let chunks: Vec<&str> = digits
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+        .collect();
+    chunks.join(",")
+}
+
+fn format_finding_hover(finding: &Finding) -> String {
+    let sev = severity_label(finding.severity);
+    let docs_url = format!("{RULE_DOCS_BASE_URL}/{}", finding.rule_id);
+    let autofix = if tt_inspect_core::output::is_rule_autofixable(&finding.rule_id) {
+        "available (`Quick Fix` / `tt-inspect --fix`)"
+    } else {
+        "manual"
+    };
+
+    let mut md = format!("**{sev}** · `{}`\n\n{}", finding.rule_id, finding.message);
+    if let Some(hint) = finding.fix_hint.as_deref().map(str::trim) {
+        if !hint.is_empty() {
+            md.push_str(&format!("\n\n**Fix hint:** {hint}"));
+        }
+    }
+    md.push_str(&format!(
+        "\n\n**Auto-fix:** {autofix} · [Rule docs ↗]({docs_url})"
+    ));
+    md
+}
+
+fn format_model_pricing_hover(model: &str, hit: &LookupHit) -> String {
+    let mut lines = Vec::new();
+    let header = if hit.deprecated {
+        format!(
+            "**Model:** `{model}` (`{}`) · ⚠️ **Deprecated**",
+            hit.provider
+        )
+    } else {
+        format!("**Model:** `{model}` (`{}`)", hit.provider)
+    };
+    lines.push(header);
+
+    if hit.deprecated {
+        lines.push(
+            "⚠️ Marked deprecated in the TokenTrimmer pricing catalog — consider migrating to a current flagship or mini model.".to_string(),
+        );
+    }
+
+    lines.push(format!(
+        "- **Input:** {}/1M",
+        format_rate_per_m(hit.input_per_m)
+    ));
+
+    if let Some(cached) = hit.cached_input_per_m {
+        if hit.input_per_m > 0.0 && cached < hit.input_per_m {
+            let discount_pct = ((1.0 - (cached / hit.input_per_m)) * 100.0).round() as u32;
+            lines.push(format!(
+                "- **Cached read:** {}/1M ({discount_pct}% off)",
+                format_rate_per_m(cached)
+            ));
+        } else {
+            lines.push(format!(
+                "- **Cached read:** {}/1M",
+                format_rate_per_m(cached)
+            ));
+        }
+    } else {
+        lines.push("- **Cached read:** N/A".to_string());
+    }
+
+    if let Some(write_5m) = hit.cache_write_per_m {
+        let write_1h = 2.0 * hit.input_per_m;
+        lines.push(format!(
+            "- **Cache write (5m / 1h):** {}/1M / {}/1M",
+            format_rate_per_m(write_5m),
+            format_rate_per_m(write_1h)
+        ));
+    } else if hit.cached_input_per_m.is_some() {
+        lines.push(format!(
+            "- **Cache write (5m / 1h):** {}/1M (auto, no write surcharge)",
+            format_rate_per_m(hit.input_per_m)
+        ));
+    } else {
+        lines.push("- **Cache write (5m / 1h):** N/A".to_string());
+    }
+
+    lines.push(format!(
+        "- **Output:** {}/1M",
+        format_rate_per_m(hit.output_per_m)
+    ));
+
+    if let Some(min_tokens) = hit.prompt_cache_min_tokens {
+        lines.push(format!(
+            "- **Min cache prefix:** {} tokens",
+            format_thousands(min_tokens)
+        ));
+    }
+
+    if let Some((turns_5m, turns_1h)) = pricing::break_even_turns(hit) {
+        if let Some(t1h) = turns_1h {
+            lines.push(format!(
+                "- **Break-even:** 5m: {turns_5m} turns · 1h: {t1h} turns"
+            ));
+        } else {
+            lines.push(format!("- **Break-even:** {turns_5m} turns (auto)"));
+        }
+    }
+
+    if let Some(verified) = hit.verified_at.as_deref() {
+        let date = verified.split('T').next().unwrap_or(verified);
+        if let Some(src) = hit.source.as_deref() {
+            lines.push(format!("- **Verified:** {date} (`{src}`)"));
+        } else {
+            lines.push(format!("- **Verified:** {date}"));
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Locate the byte offsets `(line_start, line_content_end, line_eol)` for a
+/// 1-based line number in `source`. `line_content_end` excludes any trailing
+/// `\r` or `\n`.
+fn line_byte_bounds(source: &str, line_1based: u32) -> Option<(usize, usize, &'static str)> {
+    let target_idx = line_1based.saturating_sub(1) as usize;
+    let default_eol = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let bytes = source.as_bytes();
+    let mut cur_idx = 0usize;
+    let mut line_start = 0usize;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if cur_idx == target_idx {
+                let (content_end, eol) = if idx > line_start && bytes[idx - 1] == b'\r' {
+                    (idx - 1, "\r\n")
+                } else {
+                    (idx, "\n")
+                };
+                return Some((line_start, content_end, eol));
+            }
+            cur_idx += 1;
+            line_start = idx + 1;
+        }
+    }
+
+    if cur_idx == target_idx && line_start <= bytes.len() {
+        let content_end = if bytes.len() > line_start && bytes[bytes.len() - 1] == b'\r' {
+            bytes.len() - 1
+        } else {
+            bytes.len()
+        };
+        return Some((line_start, content_end, default_eol));
+    }
+
+    None
+}
+
+fn line_has_trailing_comment_or_multiline_risk(line: &str, language: Language) -> bool {
+    if line.trim_end().ends_with('\\') {
+        return true;
+    }
+
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Triple-quoted strings in Python or backtick template literals in JS/TS
+        // can span multiple lines, so appending an inline comment is unsafe.
+        if b == b'`' {
+            return true;
+        }
+        if (b == b'"' || b == b'\'') && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b {
+            return true;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+
+        match language {
+            Language::Python => {
+                if b == b'#' {
+                    return true;
+                }
+            }
+            Language::Typescript | Language::Javascript => {
+                if (b == b'/' && i + 1 < len && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*'))
+                    || (b == b'*' && i + 1 < len && bytes[i + 1] == b'/')
+                {
+                    return true;
+                }
+            }
+            Language::Markdown => return true,
+        }
+        i += 1;
+    }
+
+    // An unclosed string literal on this line means appending inline is unsafe.
+    quote.is_some()
+}
+
+fn ignore_comment_for(language: Language, rule_id: &str) -> String {
+    match language {
+        Language::Python => format!("# tt-inspect-ignore: {rule_id}"),
+        Language::Typescript | Language::Javascript => format!("// tt-inspect-ignore: {rule_id}"),
+        Language::Markdown => format!("<!-- tt-inspect-ignore: {rule_id} -->"),
+    }
+}
+
+fn build_suppress_lsp_edit(
+    source: &str,
+    line_1based: u32,
+    rule_id: &str,
+    language: Language,
+) -> Option<Value> {
+    let (line_start, content_end, eol) = line_byte_bounds(source, line_1based.max(1))?;
+    let line_text = &source[line_start..content_end];
+    let comment = ignore_comment_for(language, rule_id);
+
+    let insert_above = language == Language::Markdown
+        || line_text.contains("tt-inspect-ignore")
+        || line_has_trailing_comment_or_multiline_risk(line_text, language);
+
+    let (pos, new_text) = if insert_above {
+        let indent_len = line_text.len() - line_text.trim_start_matches([' ', '\t']).len();
+        let indent = &line_text[..indent_len];
+        (
+            byte_offset_to_lsp_pos(source, line_start),
+            format!("{indent}{comment}{eol}"),
+        )
+    } else {
+        (
+            byte_offset_to_lsp_pos(source, content_end),
+            format!("  {comment}"),
+        )
+    };
+
+    Some(json!({
+        "range": LspRange { start: pos, end: pos },
+        "newText": new_text,
+    }))
 }
 
 fn text_edits_to_lsp(source: &str, edits: &[TextEdit]) -> Vec<Value> {
@@ -410,6 +709,7 @@ impl LspServer {
                         "result": {
                             "capabilities": {
                                 "textDocumentSync": 1,
+                                "hoverProvider": true,
                                 "codeActionProvider": {
                                     "codeActionKinds": [
                                         CODE_ACTION_KIND_QUICKFIX,
@@ -459,6 +759,17 @@ impl LspServer {
             "textDocument/didClose" => {
                 if let Some(p) = params {
                     self.handle_did_close(p, writer)?;
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(req_id) = id {
+                    let hover = params.map(|p| self.compute_hover(p)).unwrap_or(Value::Null);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": hover,
+                    });
+                    write_message(writer, &resp)?;
                 }
             }
             "textDocument/codeAction" => {
@@ -628,6 +939,62 @@ impl LspServer {
         publish_diagnostics(writer, uri, Vec::new())
     }
 
+    fn compute_hover(&self, params: &Value) -> Value {
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return Value::Null;
+        };
+        let Some(doc) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        let Some(line_0based) = params
+            .get("position")
+            .and_then(|p| p.get("line"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            return Value::Null;
+        };
+
+        let Some(raw_line) = doc.text.split('\n').nth(line_0based as usize) else {
+            return Value::Null;
+        };
+        let line_text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line_1based = line_0based.saturating_add(1);
+
+        let line_findings: Vec<&Finding> = doc
+            .findings
+            .iter()
+            .filter(|f| f.line == line_1based)
+            .collect();
+        let models = pricing::find_catalog_models_in_line(line_text);
+
+        if line_findings.is_empty() && models.is_empty() {
+            return Value::Null;
+        }
+
+        let mut sections: Vec<String> = Vec::new();
+        for finding in &line_findings {
+            sections.push(format_finding_hover(finding));
+        }
+        for (model, hit) in &models {
+            sections.push(format_model_pricing_hover(model, hit));
+        }
+
+        let md = sections.join("\n\n---\n\n");
+        let range = line_range_utf16(&doc.text, line_1based);
+        json!({
+            "contents": {
+                "kind": "markdown",
+                "value": md,
+            },
+            "range": range,
+        })
+    }
+
     fn compute_code_actions(&self, params: &Value) -> Vec<Value> {
         let Some(uri) = params
             .get("textDocument")
@@ -677,6 +1044,7 @@ impl LspServer {
                     }
                 }
 
+                let diag = diagnostic_to_json(&doc.text, finding);
                 let outcome = fix_source_with_options(
                     &doc.text,
                     language,
@@ -684,24 +1052,40 @@ impl LspServer {
                     std::slice::from_ref(finding),
                     fix_opts,
                 );
-                if outcome.applied_edits.is_empty() {
-                    continue;
+                if !outcome.applied_edits.is_empty() {
+                    let summary = outcome.applied_edits[0].description.clone();
+                    let lsp_edits = text_edits_to_lsp(&doc.text, &outcome.applied_edits);
+                    actions.push(json!({
+                        "title": format!("TokenTrimmer: {summary} ({})", finding.rule_id),
+                        "kind": CODE_ACTION_KIND_QUICKFIX,
+                        "isPreferred": true,
+                        "diagnostics": [diag.clone()],
+                        "edit": {
+                            "changes": {
+                                uri: lsp_edits
+                            }
+                        }
+                    }));
                 }
 
-                let summary = outcome.applied_edits[0].description.clone();
-                let lsp_edits = text_edits_to_lsp(&doc.text, &outcome.applied_edits);
-                let diag = diagnostic_to_json(&doc.text, finding);
-                actions.push(json!({
-                    "title": format!("TokenTrimmer: {summary} ({})", finding.rule_id),
-                    "kind": CODE_ACTION_KIND_QUICKFIX,
-                    "isPreferred": true,
-                    "diagnostics": [diag],
-                    "edit": {
-                        "changes": {
-                            uri: lsp_edits
+                if let Some(suppress_edit) =
+                    build_suppress_lsp_edit(&doc.text, finding.line, &finding.rule_id, language)
+                {
+                    actions.push(json!({
+                        "title": format!(
+                            "TokenTrimmer: Suppress {} on this line (tt-inspect-ignore)",
+                            finding.rule_id
+                        ),
+                        "kind": CODE_ACTION_KIND_QUICKFIX,
+                        "isPreferred": false,
+                        "diagnostics": [diag],
+                        "edit": {
+                            "changes": {
+                                uri: [suppress_edit]
+                            }
                         }
-                    }
-                }));
+                    }));
+                }
             }
         }
 
@@ -846,5 +1230,75 @@ mod tests {
             );
         }
         assert_eq!(detect_language_from_uri("file:///a.rs", None), None);
+    }
+
+    #[test]
+    fn diagnostic_includes_code_description_href() {
+        let finding = Finding {
+            rule_id: "model-deprecated".to_string(),
+            severity: Severity::Medium,
+            file: "app.py".to_string(),
+            line: 1,
+            message: "Deprecated model".to_string(),
+            confidence: 0.95,
+            fix_hint: Some("Switch to gpt-5.4".to_string()),
+        };
+        let diag = diagnostic_to_json("model = \"gpt-4-0613\"\n", &finding);
+        assert_eq!(
+            diag["codeDescription"]["href"],
+            "https://tokentrimmer.com/inspect/model-deprecated"
+        );
+    }
+
+    #[test]
+    fn suppress_edit_handles_inline_above_markdown_crlf_and_comments() {
+        let apply = |src: &str, edit: &Value| -> String {
+            let range: LspRange = serde_json::from_value(edit["range"].clone()).unwrap();
+            let new_text = edit["newText"].as_str().unwrap();
+            let mut out = src.to_string();
+            apply_incremental_change(&mut out, range, new_text);
+            out
+        };
+
+        // Python inline before CRLF.
+        let py_crlf = "x = 1\r\n    model=\"gpt-4\"\r\n";
+        let edit_py = build_suppress_lsp_edit(py_crlf, 2, "model-deprecated", Language::Python)
+            .expect("py edit");
+        assert_eq!(
+            apply(py_crlf, &edit_py),
+            "x = 1\r\n    model=\"gpt-4\"  # tt-inspect-ignore: model-deprecated\r\n"
+        );
+
+        // Python with existing comment -> insert above matching indent.
+        let py_comment = "def f():\n    while True:  # loop\n        pass\n";
+        let edit_above = build_suppress_lsp_edit(
+            py_comment,
+            2,
+            "agent-runaway-loop-tripwire",
+            Language::Python,
+        )
+        .expect("above edit");
+        assert_eq!(
+            apply(py_comment, &edit_above),
+            "def f():\n    # tt-inspect-ignore: agent-runaway-loop-tripwire\n    while True:  # loop\n        pass\n"
+        );
+
+        // TS line with URL string ("https://...") is NOT a comment -> inline append works cleanly.
+        let ts_url = "  const url = \"https://api.example.com\";\n";
+        let edit_ts =
+            build_suppress_lsp_edit(ts_url, 1, "some-rule", Language::Typescript).expect("ts edit");
+        assert_eq!(
+            apply(ts_url, &edit_ts),
+            "  const url = \"https://api.example.com\";  // tt-inspect-ignore: some-rule\n"
+        );
+
+        // Markdown always inserts `<!-- tt-inspect-ignore: ... -->` on the line above.
+        let md = "  Use gpt-4-0613 here.\n";
+        let edit_md =
+            build_suppress_lsp_edit(md, 1, "prompt-rule", Language::Markdown).expect("md edit");
+        assert_eq!(
+            apply(md, &edit_md),
+            "  <!-- tt-inspect-ignore: prompt-rule -->\n  Use gpt-4-0613 here.\n"
+        );
     }
 }

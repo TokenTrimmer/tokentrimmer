@@ -117,6 +117,7 @@ mod tests {
             models: vec![],
             unknown_models: vec![],
             net_projected_usd: -0.0025,
+            net_projected_cached_usd: -0.0025,
             added_calls: vec![],
         };
         let findings = vec![];
@@ -133,6 +134,7 @@ mod tests {
             models: vec![],
             unknown_models: vec![],
             net_projected_usd: 0.005,
+            net_projected_cached_usd: 0.005,
             added_calls: vec![],
         };
         let findings = vec![Finding {

@@ -20,6 +20,7 @@
 //! a blocker. Unconfigured (no key) → the key-validity check is skipped with a
 //! clear "run `tt login`" hint, not a failure.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
@@ -32,7 +33,10 @@ use chrono::{NaiveDate, Utc};
 use serde::Deserialize;
 
 use crate::mcp_install::{config_path_for, is_tokentrimmer_configured, McpClient};
-use crate::proxy::session::{classify_provider_cache_status, normalize_provider_cache_status};
+use crate::proxy::session::{
+    classify_provider_cache_status, normalize_provider_cache_status, ProxyStatusSnapshot,
+};
+use crate::proxy::status as proxy_status;
 use crate::ui;
 use crate::{capabilities, context};
 
@@ -168,7 +172,7 @@ pub async fn run() -> anyhow::Result<()> {
     check_mcp_config();
 
     // ── 6. Local `tt proxy` environment sanity check ───────────────────────
-    check_proxy_env();
+    check_proxy_env().await;
 
     // ── 7. `tt-inspect` availability on PATH ───────────────────────────────
     check_tt_inspect();
@@ -422,6 +426,24 @@ pub fn format_proxy_env_entry(entry: &ProxyEnvEntry) -> String {
     }
 }
 
+/// Format the human-facing diagnostic message for one local proxy env entry,
+/// appending a concise `live: ...` summary when a reachable loopback listener
+/// responded to `GET /__tt/status` with a valid [`ProxyStatusSnapshot`].
+#[must_use]
+pub fn format_proxy_env_entry_with_status(
+    entry: &ProxyEnvEntry,
+    live_status: Option<&ProxyStatusSnapshot>,
+) -> String {
+    let base = format_proxy_env_entry(entry);
+    if entry.reachable {
+        if let Some(snapshot) = live_status {
+            let summary = proxy_status::format_statusline(snapshot);
+            return format!("{base} — live: {summary}");
+        }
+    }
+    base
+}
+
 fn probe_loopback_port(host: &str, port: u16) -> bool {
     let Ok(addrs) = (host, port).to_socket_addrs() else {
         return false;
@@ -434,7 +456,7 @@ fn probe_loopback_port(host: &str, port: u16) -> bool {
     false
 }
 
-fn check_proxy_env() {
+async fn check_proxy_env() {
     let anthropic = std::env::var("ANTHROPIC_BASE_URL").ok();
     let openai = std::env::var("OPENAI_BASE_URL").ok();
     let gemini = std::env::var("GOOGLE_GEMINI_BASE_URL").ok();
@@ -451,8 +473,24 @@ fn check_proxy_env() {
         );
         return;
     }
+    let mut probed_status: HashMap<(String, u16), Option<ProxyStatusSnapshot>> = HashMap::new();
     for entry in entries {
-        let msg = format_proxy_env_entry(&entry);
+        let live_status = if entry.reachable {
+            let key = (entry.target.host.clone(), entry.target.port);
+            if let Some(cached) = probed_status.get(&key) {
+                cached.clone()
+            } else {
+                let fetched = proxy_status::fetch_status(&entry.target.host, entry.target.port)
+                    .await
+                    .ok()
+                    .flatten();
+                probed_status.insert(key, fetched.clone());
+                fetched
+            }
+        } else {
+            None
+        };
+        let msg = format_proxy_env_entry_with_status(&entry, live_status.as_ref());
         if entry.reachable {
             ui::ok(&msg);
         } else {
@@ -962,9 +1000,7 @@ mod tests {
         // 4. Healthy cache session without thrash → Healthy ok line.
         std::fs::write(
             &log_path,
-            concat!(
-                "{\"cost_usd\":0.02,\"provider_cache_read_tokens\":9000,\"provider_cache_write_tokens\":1000,\"provider_cache_status\":\"hit-and-write\",\"provider_cache_saved_usd\":0.0243}\n"
-            ),
+            "{\"cost_usd\":0.02,\"provider_cache_read_tokens\":9000,\"provider_cache_write_tokens\":1000,\"provider_cache_status\":\"hit-and-write\",\"provider_cache_saved_usd\":0.0243}\n",
         )
         .unwrap();
         let healthy = read_session_cache_health(dir.path(), today, MAX_SESSION_LOG_BYTES);
@@ -977,5 +1013,119 @@ mod tests {
             }
             other => panic!("expected Healthy diagnosis, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_env_live_status_enriches_tt_proxy_and_ignores_non_tt_listeners() {
+        use crate::proxy::config::{Config, Mode};
+        use crate::proxy::listener::build_router;
+        use crate::proxy::prefix_diff::PrefixTracker;
+        use crate::proxy::routes::anthropic::AppState;
+        use crate::proxy::session::{LogLine, RequestDeltaEstimate, SessionLog};
+        use httpmock::prelude::*;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::{Arc, Mutex};
+
+        // 1. Live `tt proxy` listener populates `live: tt ...`.
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+        log.append(&LogLine {
+            timestamp: "2026-12-19T00:00:00Z".into(),
+            mode: "bypass",
+            route: "POST /v1/messages",
+            model: Some("claude-sonnet-4-6"),
+            input_tokens: Some(10_000),
+            output_tokens: Some(200),
+            cost_usd: Some(0.42),
+            preview_cost_usd: None,
+            cache_layer: None,
+            suggested_route: None,
+            suggested_savings_usd: None,
+            realized_savings_usd: None,
+            request_delta_estimate: RequestDeltaEstimate::Unmeasured,
+            trace_id: None,
+            provider_cache_read_tokens: Some(9_100),
+            provider_cache_write_tokens: Some(900),
+            provider_cache_status: Some("hit-and-write"),
+            provider_cache_saved_usd: Some(0.18),
+            cache_write_surcharge_usd: None,
+            cache_miss_cause: None,
+            first_divergent_section: None,
+        })
+        .unwrap();
+
+        let cfg = Config::build(
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Mode::Bypass,
+            None,
+            true,
+            true,
+            Some(dir.path().to_path_buf()),
+        )
+        .with_session_budget_usd(Some(5.0));
+        let state = AppState {
+            config: Arc::new(cfg),
+            http: reqwest::Client::new(),
+            log,
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let live_entry = ProxyEnvEntry {
+            target: LocalProxyTarget {
+                env_var: "ANTHROPIC_BASE_URL",
+                url: format!("http://127.0.0.1:{port}"),
+                host: "127.0.0.1".into(),
+                port,
+            },
+            reachable: true,
+        };
+        let fetched = proxy_status::fetch_status(&live_entry.target.host, live_entry.target.port)
+            .await
+            .ok()
+            .flatten();
+        let msg = format_proxy_env_entry_with_status(&live_entry, fetched.as_ref());
+        assert!(
+            msg.contains("live: tt $0.42/$5.00 (8%) · cache 91% (+$0.18)"),
+            "msg = {msg}"
+        );
+        handle.abort();
+
+        // 2. Non-TokenTrimmer loopback listener degrades cleanly without `live:`.
+        let other = MockServer::start_async().await;
+        let _m = other
+            .mock_async(|when, then| {
+                when.method(GET).path("/__tt/status");
+                then.status(404).body("not found");
+            })
+            .await;
+        let non_tt_entry = ProxyEnvEntry {
+            target: LocalProxyTarget {
+                env_var: "OPENAI_BASE_URL",
+                url: format!("http://127.0.0.1:{}/v1", other.port()),
+                host: "127.0.0.1".into(),
+                port: other.port(),
+            },
+            reachable: true,
+        };
+        let non_tt_status =
+            proxy_status::fetch_status(&non_tt_entry.target.host, non_tt_entry.target.port)
+                .await
+                .ok()
+                .flatten();
+        assert_eq!(non_tt_status, None);
+        let non_tt_msg = format_proxy_env_entry_with_status(&non_tt_entry, non_tt_status.as_ref());
+        assert!(!non_tt_msg.contains("live:"), "msg = {non_tt_msg}");
+        assert!(non_tt_msg.contains("reachable"), "msg = {non_tt_msg}");
     }
 }

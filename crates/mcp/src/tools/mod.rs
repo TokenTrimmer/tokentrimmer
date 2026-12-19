@@ -46,6 +46,7 @@ pub mod add_route;
 pub mod apply_plan;
 pub mod batch_savings;
 pub mod budget_cache_health;
+pub mod compare_model_pricing;
 pub mod cost_control;
 pub mod find_route_for;
 pub mod fix_prompt_cache_payload;

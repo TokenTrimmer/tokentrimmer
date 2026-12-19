@@ -162,7 +162,8 @@ pub fn format_hud_line(r: &Rollup, hud: HudConfig) -> String {
 
     let has_provider_cache = r.provider_cache_read_tokens > 0
         || r.provider_cache_write_tokens > 0
-        || r.provider_cache_saved_usd > 0.0;
+        || r.provider_cache_saved_usd > 0.0
+        || r.thrash_write_surcharge_usd > 0.0;
 
     let tail_segment = if has_provider_cache {
         let ratio_pct = r.provider_cache_hit_ratio().unwrap_or(0.0) * 100.0;
@@ -182,8 +183,13 @@ pub fn format_hud_line(r: &Rollup, hud: HudConfig) -> String {
                 _ => paint(use_color, ANSI_CYAN, "WRITE"),
             }
         };
+        let waste_suffix = if r.thrash_write_surcharge_usd > 0.0 {
+            format!(" · waste ${:.4}", r.thrash_write_surcharge_usd)
+        } else {
+            String::new()
+        };
         format!(
-            "cache {ratio_pct:.0}% ({read_compact}r/{write_compact}w · saved ${:.4}) {badge}",
+            "cache {ratio_pct:.0}% ({read_compact}r/{write_compact}w · saved ${:.4}{waste_suffix}) {badge}",
             r.provider_cache_saved_usd
         )
     } else {
@@ -389,6 +395,7 @@ pub fn format_summary(r: &Rollup, log_path: &Path, session_budget_usd: Option<f6
         || r.provider_cache_write_tokens > 0
         || r.provider_cache_saved_usd > 0.0
         || r.provider_cache_thrash_events > 0
+        || r.thrash_write_surcharge_usd > 0.0
     {
         let ratio_pct = r.provider_cache_hit_ratio().unwrap_or(0.0) * 100.0;
         push_summary_row(
@@ -410,6 +417,13 @@ pub fn format_summary(r: &Rollup, log_path: &Path, session_budget_usd: Option<f6
             "Cache thrash events:",
             r.provider_cache_thrash_events,
         );
+        if r.thrash_write_surcharge_usd > 0.0 {
+            push_summary_row(
+                &mut out,
+                "Thrash write waste:",
+                format_usd(r.thrash_write_surcharge_usd),
+            );
+        }
     }
     if r.measured_request_deltas == 0 {
         push_summary_row(&mut out, "Signed request delta:", "not measured");
@@ -800,5 +814,59 @@ mod tests {
         assert!(tty_out.starts_with("\r\x1b[2K"));
         assert!(tty_out.contains("prefix diff:"));
         assert!(tty_out.contains("- Current time: 2026-12-18T10:00:00Z"));
+    }
+
+    #[test]
+    fn hud_and_summary_render_thrash_waste_only_when_nonzero() {
+        let zero_waste = Rollup {
+            requests: 4,
+            total_cost_usd: 0.25,
+            provider_cache_read_tokens: 9_000,
+            provider_cache_write_tokens: 1_000,
+            provider_cache_saved_usd: 0.0243,
+            thrash_write_surcharge_usd: 0.0,
+            last_provider_cache_status: Some("hit-and-write".into()),
+            ..Default::default()
+        };
+        let zero_hud = format_hud_line(&zero_waste, hud(false, false, None, false));
+        assert!(
+            zero_hud.contains("cache 90% (9.0kr/1.0kw · saved $0.0243) HIT+W"),
+            "hud = {zero_hud}"
+        );
+        assert!(
+            !zero_hud.contains("waste"),
+            "zero waste must not alter HUD output: {zero_hud}"
+        );
+        let zero_summary = format_summary(&zero_waste, &PathBuf::from("/tmp/s.jsonl"), None);
+        assert!(
+            !zero_summary.contains("Thrash write waste:"),
+            "zero waste must not emit Thrash write waste row:\n{zero_summary}"
+        );
+
+        let with_waste = Rollup {
+            requests: 6,
+            total_cost_usd: 1.14,
+            provider_cache_read_tokens: 1_800,
+            provider_cache_write_tokens: 8_200,
+            provider_cache_thrash_events: 3,
+            provider_cache_saved_usd: 0.0054,
+            thrash_write_surcharge_usd: 0.0912,
+            last_provider_cache_status: Some("thrash".into()),
+            ..Default::default()
+        };
+        let waste_hud = format_hud_line(&with_waste, hud(false, false, None, false));
+        assert!(
+            waste_hud.contains("cache 18% (1.8kr/8.2kw · saved $0.0054 · waste $0.0912) THRASH ×3"),
+            "hud = {waste_hud}"
+        );
+        let waste_summary = format_summary(&with_waste, &PathBuf::from("/tmp/s.jsonl"), None);
+        assert!(
+            waste_summary.contains("Thrash write waste:"),
+            "summary =\n{waste_summary}"
+        );
+        assert!(
+            waste_summary.contains("$0.0912"),
+            "summary =\n{waste_summary}"
+        );
     }
 }

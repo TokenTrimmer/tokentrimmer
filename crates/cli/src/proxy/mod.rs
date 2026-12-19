@@ -10,5 +10,6 @@ pub mod preview;
 pub mod report;
 pub mod routes;
 pub mod session;
+pub mod status;
 pub mod stream_observe;
 pub mod tui;

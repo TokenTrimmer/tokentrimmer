@@ -151,6 +151,7 @@ pub(crate) fn observe_or_log_response(
             provider_cache_write_tokens: accounting.provider_cache_write_tokens,
             provider_cache_status: accounting.provider_cache_status.as_deref(),
             provider_cache_saved_usd: accounting.provider_cache_saved_usd,
+            cache_write_surcharge_usd: None,
             cache_miss_cause: diagnostic.as_ref().map(|d| d.cause.clone()),
             first_divergent_section: diagnostic
                 .as_ref()
