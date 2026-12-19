@@ -14,16 +14,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use tt_inspect_core::{Finding, Language, Rule, Severity};
 use walkdir::WalkDir;
 
 /// Fires once per scan when the repo has LLM imports but no agent config file.
 pub struct ConfigNoAgentsMdRule {
-    /// `true` once the pre-scan has run.
-    prescan_done: AtomicBool,
-    /// Set by the pre-scan: did the project root contain any agents file?
-    has_agents_file: AtomicBool,
+    /// Cached result of the one-time project-root pre-scan (blocks concurrent
+    /// rayon threads until the first caller finishes walking the root).
+    has_agents_file: OnceLock<bool>,
     /// Set to `true` after the finding has been emitted (idempotent).
     fired: AtomicBool,
 }
@@ -32,8 +32,7 @@ impl ConfigNoAgentsMdRule {
     /// Create a new instance of this rule.
     pub fn new() -> Self {
         Self {
-            prescan_done: AtomicBool::new(false),
-            has_agents_file: AtomicBool::new(false),
+            has_agents_file: OnceLock::new(),
             fired: AtomicBool::new(false),
         }
     }
@@ -98,20 +97,15 @@ impl ConfigNoAgentsMdRule {
             })
     }
 
-    /// Ensure the one-time agents-file pre-scan has run. Safe to call from
-    /// any thread; only the first caller does the walkdir.
-    fn ensure_prescan(&self, hint_path: &str) {
-        if self
-            .prescan_done
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-        let root = Self::detect_project_root(hint_path);
-        if Self::project_has_agents_file(&root) {
-            self.has_agents_file.store(true, Ordering::SeqCst);
-        }
+    /// Ensure the one-time agents-file pre-scan has run and return whether an
+    /// agents file was found. Safe and race-free across concurrent rayon
+    /// threads: `OnceLock::get_or_init` synchronizes all callers on the first
+    /// walkdir result.
+    fn has_agents_file(&self, hint_path: &str) -> bool {
+        *self.has_agents_file.get_or_init(|| {
+            let root = Self::detect_project_root(hint_path);
+            Self::project_has_agents_file(&root)
+        })
     }
 }
 
@@ -170,13 +164,9 @@ impl Rule for ConfigNoAgentsMdRule {
         }
 
         // One-time project-root pre-scan: looks for AGENTS.md / CLAUDE.md /
-        // .cursorrules anywhere in the project root. Order-independent —
-        // unlike the previous incremental observation which would fire
-        // before the walker had reached the agents file.
-        self.ensure_prescan(path);
-
-        // If pre-scan found an agents file, this project is already configured.
-        if self.has_agents_file.load(Ordering::Relaxed) {
+        // .cursorrules anywhere in the project root. Order-independent and
+        // synchronized across threads via `OnceLock`.
+        if self.has_agents_file(path) {
             return vec![];
         }
 

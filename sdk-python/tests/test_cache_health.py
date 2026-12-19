@@ -16,6 +16,8 @@ import respx
 import tokentrimmer
 from tokentrimmer import (
     CacheThrashWarning,
+    GeminiCacheWarning,
+    PreparedGeminiCache,
     ProviderCacheHealth,
     StreamCost,
     TokenTrimmer,
@@ -25,6 +27,7 @@ from tokentrimmer import (
     extract_provider_cache_health,
     extract_provider_cache_health_from_usage,
     prepare_anthropic_cache,
+    prepare_gemini_cache,
     prepare_openai_cache,
     provider_cache_health_from_stream,
     warn_on_cache_thrash,
@@ -2083,3 +2086,252 @@ async def test_wrap_gemini_sync_and_async_aio():
     assert wrapped.api_key == "AIza-fake"
     assert wrapped.models.count_tokens() == {"total_tokens": 123}
     assert warnings == []
+
+
+def test_prepare_gemini_cache_parity_and_non_mutation():
+    assert tokentrimmer.prepare_gemini_cache is prepare_gemini_cache
+
+    original = {
+        "model": "gemini-2.5-flash",
+        "systemInstruction": "Static system instructions for repository analysis.",
+        "tools": [
+            {"googleSearch": {}},
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "zeta",
+                        "description": "Zeta tool",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "required": ["z_arg", "a_arg"],
+                            "properties": {
+                                "z_arg": {"type": "STRING"},
+                                "a_arg": {"type": "NUMBER", "enum": [3, 1, 2]},
+                            },
+                        },
+                    },
+                    {
+                        "name": "alpha",
+                        "description": "Alpha tool",
+                    },
+                ]
+            },
+        ],
+        "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+    }
+    snapshot = copy.deepcopy(original)
+
+    prepared = prepare_gemini_cache(original)
+    assert isinstance(prepared, PreparedGeminiCache)
+    assert original == snapshot
+    assert prepared.warnings == []
+    assert prepared.volatile_markers == []
+    assert prepared.cached_content is None
+
+    # Exact byte-for-byte parity with TypeScript prepareGeminiCache!
+    expected_tools_json = (
+        '[{"functionDeclarations":[{"description":"Alpha tool","name":"alpha"},'
+        '{"description":"Zeta tool","name":"zeta","parameters":{"properties":'
+        '{"a_arg":{"enum":[3,1,2],"type":"NUMBER"},"z_arg":{"type":"STRING"}},'
+        '"required":["z_arg","a_arg"],"type":"OBJECT"}}]},{"googleSearch":{}}]'
+    )
+    actual_tools_json = json.dumps(
+        prepared.payload["tools"], separators=(",", ":"), ensure_ascii=False
+    )
+    assert actual_tools_json == expected_tools_json
+
+
+def test_prepare_gemini_cache_volatile_warnings_and_cached_content_ttl_guards():
+    callbacks: list[list[str]] = []
+    volatile = prepare_gemini_cache(
+        {
+            "model": "gemini-2.5-flash",
+            "system_instruction": {
+                "role": "user",
+                "parts": [
+                    {"text": "Static rules."},
+                    {
+                        "text": (
+                            "Generated 2026-12-18T14:22:01Z trace "
+                            "550e8400-e29b-41d4-a716-446655440000 session_id=s1"
+                        )
+                    },
+                ],
+            },
+        },
+        on_volatile_warning=callbacks.append,
+    )
+    assert volatile.volatile_markers == ["iso_date", "uuid", "session_id"]
+    assert callbacks == [["iso_date", "uuid", "session_id"]]
+    assert len(volatile.warnings) == 1
+    assert isinstance(volatile.warnings[0], GeminiCacheWarning)
+    assert volatile.warnings[0].code == "volatile_system_instruction"
+    assert volatile.warnings[0].markers == ("iso_date", "uuid", "session_id")
+
+    base = {
+        "model": "gemini-2.5-flash",
+        "systemInstruction": "You are a deterministic code reviewer.",
+        "tools": [
+            {
+                "functionDeclarations": [
+                    {"name": "b_tool", "description": "B"},
+                    {"name": "a_tool", "description": "A"},
+                ]
+            }
+        ],
+        "contents": "Shared codebase context",
+    }
+
+    # 1. Default TTL ("3600s") when build_cached_content=True and ttl omitted
+    defaulted = prepare_gemini_cache(base, build_cached_content=True)
+    expected_cached_json = (
+        '{"contents":[{"parts":[{"text":"Shared codebase context"}],"role":"user"}],'
+        '"model":"gemini-2.5-flash",'
+        '"systemInstruction":{"parts":[{"text":"You are a deterministic code reviewer."}]},'
+        '"tools":[{"functionDeclarations":[{"description":"A","name":"a_tool"},{"description":"B","name":"b_tool"}]}],'
+        '"ttl":"3600s"}'
+    )
+    assert (
+        json.dumps(defaulted.cached_content, separators=(",", ":"), ensure_ascii=False)
+        == expected_cached_json
+    )
+    assert [w.code for w in defaulted.warnings] == ["ttl_defaulted"]
+    assert defaulted.warnings[0].applied_ttl == "3600s"
+
+    # 2. Valid explicit TTL ("2h" -> "7200s")
+    explicit = prepare_gemini_cache(
+        base, build_cached_content=True, ttl="2h", display_name="repo-context-v1"
+    )
+    assert explicit.cached_content is not None
+    assert explicit.cached_content["ttl"] == "7200s"
+    assert explicit.cached_content["displayName"] == "repo-context-v1"
+    assert explicit.warnings == []
+
+    # 3. TTL exceeding 24h ("48h") -> clamped to "86400s" with warning
+    clamped = prepare_gemini_cache(base, ttl="48h")
+    assert clamped.cached_content is not None
+    assert clamped.cached_content["ttl"] == "86400s"
+    assert len(clamped.warnings) == 1
+    assert clamped.warnings[0].code == "ttl_clamped_max_24h"
+    assert clamped.warnings[0].original_ttl == "48h"
+    assert clamped.warnings[0].applied_ttl == "86400s"
+
+    # 4. Invalid / non-positive TTL -> defaulted to "3600s" with warning
+    invalid = prepare_gemini_cache(base, build_cached_content=True, ttl=-5)
+    assert invalid.cached_content is not None
+    assert invalid.cached_content["ttl"] == "3600s"
+    assert invalid.warnings[0].code == "ttl_invalid_defaulted"
+
+
+@pytest.mark.asyncio
+async def test_wrap_gemini_canonicalizes_tools_warns_volatile_and_does_not_mutate():
+    seen_sync: list[dict] = []
+    seen_async: list[dict] = []
+
+    class FakeSyncModels:
+        def generate_content(self, **kwargs):
+            seen_sync.append(kwargs)
+            return SimpleNamespace(
+                text="ok",
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=4000, cached_content_token_count=3000
+                ),
+            )
+
+        def generate_content_stream(self, **kwargs):
+            seen_sync.append(kwargs)
+            return iter(
+                [
+                    SimpleNamespace(
+                        text="chunk",
+                        usage_metadata=SimpleNamespace(
+                            prompt_token_count=4000, cached_content_token_count=3000
+                        ),
+                    )
+                ]
+            )
+
+    class FakeAsyncModels:
+        async def generate_content(self, **kwargs):
+            seen_async.append(kwargs)
+            return SimpleNamespace(
+                text="ok",
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=4000, cached_content_token_count=3000
+                ),
+            )
+
+    fake_client = SimpleNamespace(
+        models=FakeSyncModels(),
+        aio=SimpleNamespace(models=FakeAsyncModels()),
+    )
+
+    volatile_events: list[list[str]] = []
+    wrapped = wrap_gemini(fake_client, on_volatile_warning=volatile_events.append)
+
+    caller_config = {
+        "system_instruction": "Rules for today 2026-12-18 request_id=abc",
+        "tools": [
+            {"googleSearch": {}},
+            {
+                "function_declarations": [
+                    {
+                        "name": "zeta_fn",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {"z": {"type": "STRING"}, "a": {"type": "NUMBER"}},
+                        },
+                    },
+                    {"name": "alpha_fn", "description": "Alpha"},
+                ]
+            },
+        ],
+    }
+    config_snapshot = copy.deepcopy(caller_config)
+
+    wrapped.models.generate_content(
+        model="gemini-2.5-flash", contents="hello", config=caller_config
+    )
+    assert caller_config == config_snapshot
+    assert volatile_events == [["iso_date", "request_id"]]
+    sent_tools = seen_sync[0]["config"]["tools"]
+    assert list(sent_tools[0].keys()) == ["function_declarations"]
+    assert [d["name"] for d in sent_tools[0]["function_declarations"]] == ["alpha_fn", "zeta_fn"]
+    assert list(sent_tools[0]["function_declarations"][1]["parameters"]["properties"].keys()) == [
+        "a",
+        "z",
+    ]
+
+    # Async aio path also canonicalizes without mutation
+    await wrapped.aio.models.generate_content(
+        model="gemini-2.5-flash", contents="hello", config=caller_config
+    )
+    assert [
+        d["name"] for d in seen_async[0]["config"]["tools"][0]["function_declarations"]
+    ] == ["alpha_fn", "zeta_fn"]
+
+    # Opting out with canonicalize_tools=False preserves caller tool order
+    seen_opt_out: list[dict] = []
+    opt_out = wrap_gemini(
+        SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=lambda **kw: (seen_opt_out.append(kw), SimpleNamespace(text="ok"))[1]
+            )
+        ),
+        canonicalize_tools=False,
+    )
+    opt_out.models.generate_content(
+        model="gemini-2.5-flash", contents="hello", config=caller_config
+    )
+    assert list(seen_opt_out[0]["config"]["tools"][0].keys()) == ["googleSearch"]
+
+    # Mixed callable / non-mapping tools in Python google-genai never crash
+    def my_tool(x: int) -> int:
+        return x
+
+    wrapped.models.generate_content(
+        model="gemini-2.5-flash",
+        contents="hi",
+        config={"tools": [my_tool]},
+    )
+    assert seen_sync[-1]["config"]["tools"] == [my_tool]

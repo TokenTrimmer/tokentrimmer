@@ -20,7 +20,9 @@ pub use rules::ConfigAgentsMdContainsSecretsRule;
 pub use rules::ConfigAgentsMdTooLongRule;
 pub use rules::ConfigNoAgentsMdRule;
 pub use rules::ConversationUnboundedHistoryRule;
+pub use rules::GeminiCachedContentExcessiveTtlRule;
 pub use rules::InlineDataOffloadCandidateRule;
+pub use rules::LanggraphRecursionLimitUnboundedRule;
 pub use rules::LibAnthropicSdkNoCacheControlRule;
 pub use rules::McpToolSchemaBloatRule;
 pub use rules::ModelDeprecatedRule;
@@ -28,6 +30,7 @@ pub use rules::ModelFlagshipForClassificationRule;
 pub use rules::ModelFlagshipForExtractionRule;
 pub use rules::ModelReasoningEffortDefaultHighRule;
 pub use rules::ModelThinkingBudgetExcessiveRule;
+pub use rules::OpenaiReasoningDeprecatedMaxTokensRule;
 pub use rules::OpenaiResponsesStoreDefaultTrueRule;
 pub use rules::OpenaiStreamMissingIncludeUsageRule;
 pub use rules::OutputNGreaterThanOneRule;
@@ -38,6 +41,8 @@ pub use rules::PromptNoOutputConstraintRule;
 pub use rules::PromptVerboseFewShotRule;
 pub use rules::PromptVolatileInSystemPromptRule;
 pub use rules::RawDocumentToVisionModelRule;
+pub use rules::VercelAiAnthropicCacheMissingRule;
+pub use rules::VercelAiUnboundedToolStepsRule;
 
 use tt_inspect_core::{Finding, Language, Rule, Severity};
 
@@ -93,6 +98,15 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(CacheOpenaiVolatilePromptCacheKeyRule::new()),
         Box::new(CacheAnthropicBelowMinTokensRule::new()),
         Box::new(CacheOpenaiPromptCacheRetentionEligibleRule::new()),
+        // Wave-10A-2 2026 framework/SDK Tier-1 rules (#36-#40): OpenAI
+        // reasoning deprecated max_tokens, Vercel AI unbounded tool steps &
+        // Anthropic cache missing, LangGraph/AgentExecutor recursion bounds,
+        // and Gemini CachedContent excessive/omitted TTL.
+        Box::new(OpenaiReasoningDeprecatedMaxTokensRule::new()),
+        Box::new(VercelAiUnboundedToolStepsRule::new()),
+        Box::new(VercelAiAnthropicCacheMissingRule::new()),
+        Box::new(LanggraphRecursionLimitUnboundedRule::new()),
+        Box::new(GeminiCachedContentExcessiveTtlRule::new()),
     ]
 }
 

@@ -372,7 +372,23 @@ function extractToolName(tool: unknown): string | null {
  */
 export function canonicalizeTools<T extends readonly unknown[]>(tools: T): T {
   const decorated = tools.map((tool, index) => {
-    const canonical = canonicalizeValue(tool);
+    let canonical = canonicalizeValue(tool);
+    if (isPlainRecord(canonical)) {
+      let rec: Record<string, unknown> = canonical;
+      if (Array.isArray(rec.functionDeclarations)) {
+        rec = {
+          ...rec,
+          functionDeclarations: canonicalizeTools(rec.functionDeclarations),
+        };
+      }
+      if (Array.isArray(rec.function_declarations)) {
+        rec = {
+          ...rec,
+          function_declarations: canonicalizeTools(rec.function_declarations),
+        };
+      }
+      canonical = rec;
+    }
     const name = extractToolName(canonical);
     const serialized = JSON.stringify(canonical) ?? '';
     return { canonical, name, serialized, index };
@@ -458,8 +474,74 @@ export interface WrapOpenAIOptions extends PrepareOpenAICacheOptions {
   onCacheHealth?: (health: ProviderCacheHealth) => void;
 }
 
+/** Structured warning code emitted by {@link prepareGeminiCache}. */
+export type GeminiCacheWarningCode =
+  | 'volatile_system_instruction'
+  | 'ttl_defaulted'
+  | 'ttl_clamped_max_24h'
+  | 'ttl_invalid_defaulted';
+
+/** Structured warning emitted by {@link prepareGeminiCache}. */
+export interface GeminiCacheWarning {
+  code: GeminiCacheWarningCode;
+  message: string;
+  /** Detected volatile marker ids when `code === 'volatile_system_instruction'`. */
+  markers?: string[];
+  /** Original caller-supplied TTL before defaulting/clamping, when applicable. */
+  originalTtl?: string | number;
+  /** Applied safe TTL string (e.g. `'3600s'` or `'86400s'`), when applicable. */
+  appliedTtl?: string;
+}
+
+/** Options controlling {@link prepareGeminiCache}. */
+export interface PrepareGeminiCacheOptions {
+  /** Whether to deterministically canonicalize `tools` and `functionDeclarations` / `function_declarations`. Default: `true`. */
+  canonicalizeTools?: boolean;
+  /**
+   * Optional callback invoked when volatile markers (ISO dates/timestamps, UUIDs,
+   * `current_time`, `request_id`, `session_id`) are detected in `systemInstruction`
+   * or `system_instruction`.
+   */
+  onVolatileWarning?: (markers: string[]) => void;
+  /**
+   * When `true`, builds a safe Gemini `CachedContent` creation payload in
+   * `cachedContent` with default `ttl: '3600s'` (clamped to `<= '86400s'`).
+   * Automatically enabled if `ttl` or `displayName` is specified unless explicitly set to `false`.
+   */
+  buildCachedContent?: boolean;
+  /**
+   * Explicit TTL for `CachedContent` creation (e.g. `'3600s'`, `'2h'`, or
+   * numeric seconds `3600`). Defaults to `'3600s'`; clamped to max `'86400s'` (24h).
+   */
+  ttl?: string | number;
+  /** Optional `displayName` attached to the built `CachedContent` payload. */
+  displayName?: string;
+  /** Optional `model` override for the built `CachedContent` payload. */
+  model?: string;
+}
+
+/** Structured result returned by {@link prepareGeminiCache}. */
+export interface PreparedGeminiCache<T extends object = Record<string, unknown>> {
+  /** Non-mutated copy of `payload` with deterministically canonicalized tools. */
+  payload: T;
+  /** Structured warnings detected during preparation. */
+  warnings: GeminiCacheWarning[];
+  /** Detected volatile marker ids inside `systemInstruction` / `system_instruction`. */
+  volatileMarkers: string[];
+  /** Safe Gemini `CachedContent` creation payload when requested, else `null`. */
+  cachedContent: Record<string, unknown> | null;
+}
+
 /** Options controlling {@link wrapGemini}. */
 export interface WrapGeminiOptions {
+  /** Whether to deterministically canonicalize outbound `tools` / `functionDeclarations`. Default: `true`. */
+  canonicalizeTools?: boolean;
+  /**
+   * Optional callback invoked when volatile markers (ISO dates/timestamps, UUIDs,
+   * `current_time`, `request_id`, `session_id`) are detected in `systemInstruction`
+   * or `system_instruction`.
+   */
+  onVolatileWarning?: (markers: string[]) => void;
   /**
    * Emit warnings when provider cache thrashing is detected on responses or
    * streams. Pass `true` (default) for default `console.warn` warnings,
@@ -993,6 +1075,270 @@ export function prepareOpenAICache<T extends object>(
   options: PrepareOpenAICacheOptions = {},
 ): T {
   return prepareOpenAICacheInternal(params, options, 'auto');
+}
+
+const DEFAULT_GEMINI_CACHE_TTL = '3600s';
+const MAX_GEMINI_CACHE_TTL_SECONDS = 86400;
+const MAX_GEMINI_CACHE_TTL = '86400s';
+const GEMINI_TTL_PATTERN = /^(\d+(?:\.\d+)?)\s*(s|m|h|d)?$/i;
+
+function extractGeminiInstructionText(node: unknown): string {
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) {
+    const parts: string[] = [];
+    for (const item of node) {
+      const t = extractGeminiInstructionText(item);
+      if (t.length > 0) parts.push(t);
+    }
+    return parts.join('\n');
+  }
+  if (isPlainRecord(node)) {
+    const parts: string[] = [];
+    if (typeof node.text === 'string' && node.text.length > 0) {
+      parts.push(node.text);
+    }
+    if (Array.isArray(node.parts)) {
+      const sub = extractGeminiInstructionText(node.parts);
+      if (sub.length > 0) parts.push(sub);
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
+
+function detectVolatileGeminiInstructionMarkers(src: Record<string, unknown>): string[] {
+  const candidates: unknown[] = [src.systemInstruction, src.system_instruction];
+  if (isPlainRecord(src.config)) {
+    candidates.push(src.config.systemInstruction, src.config.system_instruction);
+  }
+  const chunks: string[] = [];
+  for (const cand of candidates) {
+    const t = extractGeminiInstructionText(cand);
+    if (t.length > 0) chunks.push(t);
+  }
+  const combined = chunks.join('\n');
+  if (combined.length === 0) return [];
+  const found: string[] = [];
+  for (const [marker, pattern] of VOLATILE_PATTERNS) {
+    if (pattern.test(combined)) {
+      found.push(marker);
+    }
+  }
+  return found;
+}
+
+function parseGeminiTtlSeconds(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    const m = GEMINI_TTL_PATTERN.exec(trimmed);
+    if (!m) return null;
+    const value = Number(m[1]);
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const unit = (m[2] ?? 's').toLowerCase();
+    const mult = unit === 'd' ? 86400 : unit === 'h' ? 3600 : unit === 'm' ? 60 : 1;
+    const secs = value * mult;
+    return Number.isFinite(secs) && secs > 0 ? secs : null;
+  }
+  return null;
+}
+
+function resolveGeminiCacheTtl(
+  rawTtl: unknown,
+  warnings: GeminiCacheWarning[],
+): string {
+  if (
+    rawTtl === undefined ||
+    rawTtl === null ||
+    (typeof rawTtl === 'string' && rawTtl.trim() === '')
+  ) {
+    warnings.push({
+      code: 'ttl_defaulted',
+      message:
+        'Gemini CachedContent TTL omitted; defaulted to "3600s" (1h) to avoid unbounded cache storage billing.',
+      appliedTtl: DEFAULT_GEMINI_CACHE_TTL,
+    });
+    return DEFAULT_GEMINI_CACHE_TTL;
+  }
+
+  const seconds = parseGeminiTtlSeconds(rawTtl);
+  if (seconds === null) {
+    const orig = typeof rawTtl === 'string' || typeof rawTtl === 'number' ? rawTtl : String(rawTtl);
+    warnings.push({
+      code: 'ttl_invalid_defaulted',
+      message: 'Invalid Gemini CachedContent TTL; defaulted to "3600s" (1h).',
+      originalTtl: orig,
+      appliedTtl: DEFAULT_GEMINI_CACHE_TTL,
+    });
+    return DEFAULT_GEMINI_CACHE_TTL;
+  }
+
+  const rounded = Math.max(1, Math.floor(seconds + 0.5));
+  if (rounded > MAX_GEMINI_CACHE_TTL_SECONDS) {
+    const orig = typeof rawTtl === 'string' || typeof rawTtl === 'number' ? rawTtl : String(rawTtl);
+    warnings.push({
+      code: 'ttl_clamped_max_24h',
+      message:
+        'Gemini CachedContent TTL exceeds 24h (86400s); clamped to "86400s" to cap storage costs.',
+      originalTtl: orig,
+      appliedTtl: MAX_GEMINI_CACHE_TTL,
+    });
+    return MAX_GEMINI_CACHE_TTL;
+  }
+
+  return `${rounded}s`;
+}
+
+/**
+ * Pure, non-mutating cache-hygiene preprocessor for Google Gemini
+ * (`@google/genai` SDK and Gemini REST API) payloads.
+ *
+ * - Deterministically canonicalizes `tools` / `functionDeclarations` /
+ *   `function_declarations` (both top-level and inside `config`) with nested
+ *   object keys sorted by Unicode code point (byte-for-byte identical to
+ *   Python's `prepare_gemini_cache`).
+ * - Detects volatile timestamps/dates, UUIDs, `current_time`, `request_id`,
+ *   and `session_id` inside `systemInstruction` / `system_instruction`,
+ *   reporting structured `warnings` and invoking `options.onVolatileWarning`.
+ * - Optionally builds a safe `CachedContent` creation payload (`cachedContent`)
+ *   with default `ttl: '3600s'`, emitting structured warnings if TTL is omitted
+ *   or exceeds 24h (`'86400s'`, clamped).
+ * - Never mutates the caller's input object or nested arrays/objects.
+ */
+export function prepareGeminiCache<T extends object>(
+  payload: T,
+  options: PrepareGeminiCacheOptions = {},
+): PreparedGeminiCache<T> {
+  const shouldCanonicalizeTools = options.canonicalizeTools !== false;
+  const src = payload as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...src };
+  const warnings: GeminiCacheWarning[] = [];
+
+  if (shouldCanonicalizeTools) {
+    if (Array.isArray(src.tools)) {
+      out.tools = canonicalizeTools(src.tools);
+    }
+    if (Array.isArray(src.functionDeclarations)) {
+      out.functionDeclarations = canonicalizeTools(src.functionDeclarations);
+    }
+    if (Array.isArray(src.function_declarations)) {
+      out.function_declarations = canonicalizeTools(src.function_declarations);
+    }
+    if (isPlainRecord(src.config)) {
+      const cfg = src.config;
+      const hasTools = Array.isArray(cfg.tools);
+      const hasDecls = Array.isArray(cfg.functionDeclarations);
+      const hasSnakeDecls = Array.isArray(cfg.function_declarations);
+      if (hasTools || hasDecls || hasSnakeDecls) {
+        const nextCfg: Record<string, unknown> = { ...cfg };
+        if (hasTools) {
+          nextCfg.tools = canonicalizeTools(cfg.tools as unknown[]);
+        }
+        if (hasDecls) {
+          nextCfg.functionDeclarations = canonicalizeTools(cfg.functionDeclarations as unknown[]);
+        }
+        if (hasSnakeDecls) {
+          nextCfg.function_declarations = canonicalizeTools(cfg.function_declarations as unknown[]);
+        }
+        out.config = nextCfg;
+      }
+    }
+  }
+
+  const volatileMarkers = detectVolatileGeminiInstructionMarkers(src);
+  if (volatileMarkers.length > 0) {
+    warnings.push({
+      code: 'volatile_system_instruction',
+      message: `Volatile markers (${volatileMarkers.join(', ')}) detected in Gemini systemInstruction; move dynamic values into user contents to preserve prompt-cache hits.`,
+      markers: [...volatileMarkers],
+    });
+    options.onVolatileWarning?.([...volatileMarkers]);
+  }
+
+  const shouldBuildCachedContent =
+    options.buildCachedContent === true ||
+    (options.buildCachedContent === undefined &&
+      (options.ttl !== undefined || options.displayName !== undefined));
+
+  let cachedContent: Record<string, unknown> | null = null;
+  if (shouldBuildCachedContent) {
+    const outCfg = isPlainRecord(out.config) ? out.config : null;
+    const rawTtl = options.ttl ?? src.ttl ?? outCfg?.ttl;
+    const appliedTtl = resolveGeminiCacheTtl(rawTtl, warnings);
+
+    const draft: Record<string, unknown> = { ttl: appliedTtl };
+
+    const modelVal =
+      typeof options.model === 'string' && options.model.trim().length > 0
+        ? options.model
+        : typeof src.model === 'string' && src.model.trim().length > 0
+          ? src.model
+          : undefined;
+    if (modelVal !== undefined) {
+      draft.model = modelVal;
+    }
+
+    const displayNameVal =
+      options.displayName ??
+      (typeof src.displayName === 'string' ? src.displayName : undefined) ??
+      (typeof src.display_name === 'string' ? src.display_name : undefined);
+    if (typeof displayNameVal === 'string' && displayNameVal.trim().length > 0) {
+      draft.displayName = displayNameVal;
+    }
+
+    const rawSystem =
+      src.systemInstruction ??
+      src.system_instruction ??
+      outCfg?.systemInstruction ??
+      outCfg?.system_instruction;
+    if (typeof rawSystem === 'string' && rawSystem.length > 0) {
+      draft.systemInstruction = { parts: [{ text: rawSystem }] };
+    } else if (rawSystem !== undefined && rawSystem !== null) {
+      draft.systemInstruction = canonicalizeValue(rawSystem);
+    }
+
+    const resolvedTools = Array.isArray(out.tools)
+      ? out.tools
+      : Array.isArray(outCfg?.tools)
+        ? outCfg.tools
+        : Array.isArray(out.functionDeclarations)
+          ? [{ functionDeclarations: out.functionDeclarations }]
+          : Array.isArray(out.function_declarations)
+            ? [{ functionDeclarations: out.function_declarations }]
+            : Array.isArray(outCfg?.functionDeclarations)
+              ? [{ functionDeclarations: outCfg.functionDeclarations }]
+              : Array.isArray(outCfg?.function_declarations)
+                ? [{ functionDeclarations: outCfg.function_declarations }]
+                : undefined;
+    if (resolvedTools !== undefined) {
+      draft.tools = shouldCanonicalizeTools
+        ? canonicalizeTools(resolvedTools)
+        : canonicalizeValue(resolvedTools);
+    }
+
+    const rawToolConfig =
+      src.toolConfig ?? src.tool_config ?? outCfg?.toolConfig ?? outCfg?.tool_config;
+    if (rawToolConfig !== undefined && rawToolConfig !== null) {
+      draft.toolConfig = canonicalizeValue(rawToolConfig);
+    }
+
+    if (typeof src.contents === 'string' && src.contents.length > 0) {
+      draft.contents = [{ role: 'user', parts: [{ text: src.contents }] }];
+    } else if (src.contents !== undefined && src.contents !== null) {
+      draft.contents = canonicalizeValue(src.contents);
+    }
+
+    cachedContent = canonicalizeValue(draft) as Record<string, unknown>;
+  }
+
+  return {
+    payload: out as T,
+    warnings,
+    volatileMarkers,
+    cachedContent,
+  };
 }
 
 const EMPTY_CACHE_HEALTH: ProviderCacheHealth = {
@@ -1747,18 +2093,28 @@ export function wrapOpenAI<T extends object>(
  * Lightweight, zero-dependency duck-typed wrapper around any official Google
  * Gemini `@google/genai` SDK client.
  *
- * Passively intercepts `client.models.generateContent(...)` and
- * `client.models.generateContentStream(...)` to extract prompt-cache health
- * from `response.usageMetadata` / streaming `chunk.usageMetadata` via
- * {@link extractProviderCacheHealthFromUsage} and feed `onCacheHealth` /
- * {@link warnOnCacheThrash} while returning responses and stream chunks
- * completely unmodified. All other properties and methods on `client` are
- * preserved transparently.
+ * Intercepts `client.models.generateContent(...)` and
+ * `client.models.generateContentStream(...)` to:
+ * - Apply {@link prepareGeminiCache} on outbound parameters (deterministically
+ *   canonicalizing `tools` / `functionDeclarations` when `canonicalizeTools !== false`,
+ *   and invoking `onVolatileWarning` if volatile markers appear in
+ *   `systemInstruction` / `system_instruction`) without mutating caller inputs;
+ * - Extract prompt-cache health from `response.usageMetadata` / streaming
+ *   `chunk.usageMetadata` via {@link extractProviderCacheHealthFromUsage} and
+ *   feed `onCacheHealth` / {@link warnOnCacheThrash} while returning responses
+ *   and stream chunks completely unmodified.
+ *
+ * All other properties and methods on `client` are preserved transparently.
  */
 export function wrapGemini<T extends object>(
   client: T,
   options: WrapGeminiOptions = {},
 ): T {
+  const prepareOpts: PrepareGeminiCacheOptions = {
+    canonicalizeTools: options.canonicalizeTools,
+    onVolatileWarning: options.onVolatileWarning,
+    buildCachedContent: false,
+  };
   const inspectConfig: UsageInspectConfig = {
     warnOnCacheThrash: options.warnOnCacheThrash,
     onCacheHealth: options.onCacheHealth,
@@ -1782,10 +2138,13 @@ export function wrapGemini<T extends object>(
                 ) {
                   const orig = Reflect.get(modelsTarget, modelsProp, modelsTarget);
                   if (typeof orig === 'function') {
-                    return function wrappedGeminiMethod(...args: unknown[]) {
+                    return function wrappedGeminiMethod(params: unknown, ...rest: unknown[]) {
+                      const prepared = isPlainRecord(params)
+                        ? prepareGeminiCache(params, prepareOpts).payload
+                        : params;
                       const raw = (orig as (...a: unknown[]) => unknown).apply(
                         modelsTarget,
-                        args,
+                        [prepared, ...rest],
                       );
                       return wrapCreateResult(raw, inspectConfig, 'gemini');
                     };

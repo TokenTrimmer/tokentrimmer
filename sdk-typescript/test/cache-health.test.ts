@@ -10,18 +10,21 @@ import {
   metaFromHeaders,
   prepareAnthropicCache,
   prepareOpenAICache,
+  prepareGeminiCache,
   providerCacheHealthFromStream,
   warnOnCacheThrash,
   wrapAnthropic,
   wrapOpenAI,
   wrapGemini,
   type CacheThrashWarning,
+  type GeminiCacheWarning,
   type ProviderCacheHealth,
 } from '../src/index.js';
 import {
   extractProviderCacheHealthFromUsage as standaloneExtractFromUsage,
   prepareAnthropicCache as standalonePrepareAnthropicCache,
   prepareOpenAICache as standalonePrepareOpenAICache,
+  prepareGeminiCache as standalonePrepareGeminiCache,
   wrapAnthropic as standaloneWrapAnthropic,
   wrapOpenAI as standaloneWrapOpenAI,
   wrapGemini as standaloneWrapGemini,
@@ -1922,5 +1925,249 @@ describe('wrapGemini', () => {
     expect(wrapped.apiKey).toBe('AIza-fake');
     expect(await wrapped.models.countTokens()).toEqual({ totalTokens: 123 });
     expect(wrapped.models).toBe(wrapped.models);
+  });
+
+  it('actively canonicalizes tools / functionDeclarations and warns on volatile systemInstruction without mutating caller inputs', async () => {
+    const seenGenerateParams: Array<Record<string, unknown>> = [];
+    const seenStreamParams: Array<Record<string, unknown>> = [];
+    const fakeGemini = {
+      models: {
+        generateContent: async (params: Record<string, unknown>) => {
+          seenGenerateParams.push(params);
+          return {
+            text: 'ok',
+            usageMetadata: { promptTokenCount: 4000, cachedContentTokenCount: 3000 },
+          };
+        },
+        generateContentStream: async (params: Record<string, unknown>) => {
+          seenStreamParams.push(params);
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield {
+                text: 'hi',
+                usageMetadata: { promptTokenCount: 4000, cachedContentTokenCount: 3000 },
+              };
+            },
+          };
+        },
+      },
+    };
+
+    const volatileEvents: string[][] = [];
+    const wrapped = wrapGemini(fakeGemini, {
+      onVolatileWarning: (markers) => volatileEvents.push(markers),
+    });
+
+    const frozenParams = deepFreeze({
+      model: 'gemini-2.5-flash',
+      contents: 'Explain prompt caching',
+      config: {
+        systemInstruction:
+          'You are an assistant. Current date: 2026-12-18T12:00:00Z request_id=abc',
+        tools: [
+          { googleSearch: {} },
+          {
+            functionDeclarations: [
+              {
+                name: 'zeta_lookup',
+                parameters: {
+                  type: 'OBJECT',
+                  properties: { z: { type: 'STRING' }, a: { type: 'NUMBER' } },
+                  required: ['z', 'a'],
+                },
+              },
+              { name: 'alpha_lookup', description: 'Lookup alpha' },
+            ],
+          },
+        ],
+      },
+    });
+
+    await wrapped.models.generateContent(frozenParams);
+    expect(volatileEvents).toEqual([['iso_date', 'request_id']]);
+    const sentCfg = seenGenerateParams[0]!.config as {
+      tools: Array<{ functionDeclarations?: Array<{ name: string; parameters?: { properties: Record<string, unknown> } }> }>;
+    };
+    expect(Object.keys(sentCfg.tools[0]!)).toEqual(['functionDeclarations']);
+    expect(sentCfg.tools[0]!.functionDeclarations!.map((d) => d.name)).toEqual([
+      'alpha_lookup',
+      'zeta_lookup',
+    ]);
+    expect(Object.keys(sentCfg.tools[0]!.functionDeclarations![1]!.parameters!.properties)).toEqual([
+      'a',
+      'z',
+    ]);
+
+    const stream = await wrapped.models.generateContentStream(frozenParams);
+    for await (const _ of stream as AsyncIterable<unknown>) {
+      // drain
+    }
+    const streamCfg = seenStreamParams[0]!.config as {
+      tools: Array<{ functionDeclarations?: Array<{ name: string }> }>;
+    };
+    expect(streamCfg.tools[0]!.functionDeclarations!.map((d) => d.name)).toEqual([
+      'alpha_lookup',
+      'zeta_lookup',
+    ]);
+
+    // Opting out with canonicalizeTools: false preserves original tool order
+    const seenOptOut: Array<Record<string, unknown>> = [];
+    const optOutWrapped = wrapGemini(
+      {
+        models: {
+          generateContent: async (params: Record<string, unknown>) => {
+            seenOptOut.push(params);
+            return { text: 'ok' };
+          },
+        },
+      },
+      { canonicalizeTools: false },
+    );
+    await optOutWrapped.models.generateContent(frozenParams);
+    const optOutCfg = seenOptOut[0]!.config as {
+      tools: Array<Record<string, unknown>>;
+    };
+    expect(Object.keys(optOutCfg.tools[0]!)).toEqual(['googleSearch']);
+  });
+});
+
+describe('prepareGeminiCache', () => {
+  it('canonicalizes tools / functionDeclarations with byte-for-byte parity to Python and never mutates caller input', () => {
+    expect(prepareGeminiCache).toBe(standalonePrepareGeminiCache);
+
+    const payload = deepFreeze({
+      model: 'gemini-2.5-flash',
+      systemInstruction: 'Static system instructions for repository analysis.',
+      tools: [
+        { googleSearch: {} },
+        {
+          functionDeclarations: [
+            {
+              name: 'zeta',
+              description: 'Zeta tool',
+              parameters: {
+                type: 'OBJECT',
+                required: ['z_arg', 'a_arg'],
+                properties: {
+                  z_arg: { type: 'STRING' },
+                  a_arg: { type: 'NUMBER', enum: [3, 1, 2] },
+                },
+              },
+            },
+            {
+              name: 'alpha',
+              description: 'Alpha tool',
+            },
+          ],
+        },
+      ],
+      contents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
+    });
+
+    const prepared = prepareGeminiCache(payload);
+    expect(prepared.warnings).toEqual([]);
+    expect(prepared.volatileMarkers).toEqual([]);
+    expect(prepared.cachedContent).toBeNull();
+
+    // Cross-language golden canonical JSON (identical byte-for-byte in Python test_prepare_gemini_cache_parity).
+    const expectedToolsJson =
+      '[{"functionDeclarations":[{"description":"Alpha tool","name":"alpha"},' +
+      '{"description":"Zeta tool","name":"zeta","parameters":{"properties":' +
+      '{"a_arg":{"enum":[3,1,2],"type":"NUMBER"},"z_arg":{"type":"STRING"}},' +
+      '"required":["z_arg","a_arg"],"type":"OBJECT"}}]},{"googleSearch":{}}]';
+    expect(JSON.stringify(prepared.payload.tools)).toBe(expectedToolsJson);
+  });
+
+  it('detects volatile timestamps, UUIDs, and markers inside systemInstruction and system_instruction', () => {
+    const callbacks: string[][] = [];
+    const prepared = prepareGeminiCache(
+      {
+        model: 'gemini-2.5-flash',
+        system_instruction: {
+          role: 'user',
+          parts: [
+            { text: 'Static rules.' },
+            {
+              text: 'Generated 2026-12-18T14:22:01Z trace 550e8400-e29b-41d4-a716-446655440000 session_id=s1',
+            },
+          ],
+        },
+      },
+      { onVolatileWarning: (m) => callbacks.push(m) },
+    );
+
+    expect(prepared.volatileMarkers).toEqual(['iso_date', 'uuid', 'session_id']);
+    expect(callbacks).toEqual([['iso_date', 'uuid', 'session_id']]);
+    expect(prepared.warnings).toHaveLength(1);
+    const w: GeminiCacheWarning = prepared.warnings[0]!;
+    expect(w.code).toBe('volatile_system_instruction');
+    expect(w.markers).toEqual(['iso_date', 'uuid', 'session_id']);
+  });
+
+  it('builds safe CachedContent payloads with default 3600s TTL, >24h clamping, and invalid TTL recovery', () => {
+    const base = {
+      model: 'gemini-2.5-flash',
+      systemInstruction: 'You are a deterministic code reviewer.',
+      tools: [
+        {
+          functionDeclarations: [
+            { name: 'b_tool', description: 'B' },
+            { name: 'a_tool', description: 'A' },
+          ],
+        },
+      ],
+      contents: 'Shared codebase context',
+    };
+
+    // 1. Default TTL ("3600s") when buildCachedContent: true and ttl omitted -> emits ttl_defaulted warning
+    const defaulted = prepareGeminiCache(base, { buildCachedContent: true });
+    expect(defaulted.cachedContent).toEqual({
+      contents: [{ parts: [{ text: 'Shared codebase context' }], role: 'user' }],
+      model: 'gemini-2.5-flash',
+      systemInstruction: { parts: [{ text: 'You are a deterministic code reviewer.' }] },
+      tools: [
+        {
+          functionDeclarations: [
+            { description: 'A', name: 'a_tool' },
+            { description: 'B', name: 'b_tool' },
+          ],
+        },
+      ],
+      ttl: '3600s',
+    });
+    expect(defaulted.warnings.map((w) => w.code)).toEqual(['ttl_defaulted']);
+    expect(defaulted.warnings[0]!.appliedTtl).toBe('3600s');
+
+    // Cross-language golden CachedContent JSON (verified byte-for-byte in Python!).
+    const expectedCachedContentJson =
+      '{"contents":[{"parts":[{"text":"Shared codebase context"}],"role":"user"}],' +
+      '"model":"gemini-2.5-flash",' +
+      '"systemInstruction":{"parts":[{"text":"You are a deterministic code reviewer."}]},' +
+      '"tools":[{"functionDeclarations":[{"description":"A","name":"a_tool"},{"description":"B","name":"b_tool"}]}],' +
+      '"ttl":"3600s"}';
+    expect(JSON.stringify(defaulted.cachedContent)).toBe(expectedCachedContentJson);
+
+    // 2. Valid explicit TTL within 24h ("2h" -> "7200s") -> no TTL warning
+    const explicit = prepareGeminiCache(base, {
+      buildCachedContent: true,
+      ttl: '2h',
+      displayName: 'repo-context-v1',
+    });
+    expect(explicit.cachedContent!.ttl).toBe('7200s');
+    expect(explicit.cachedContent!.displayName).toBe('repo-context-v1');
+    expect(explicit.warnings).toEqual([]);
+
+    // 3. TTL exceeding 24h ("48h" or 100000s) -> clamped to "86400s" with warning
+    const clamped = prepareGeminiCache(base, { ttl: '48h' });
+    expect(clamped.cachedContent!.ttl).toBe('86400s');
+    expect(clamped.warnings).toHaveLength(1);
+    expect(clamped.warnings[0]!.code).toBe('ttl_clamped_max_24h');
+    expect(clamped.warnings[0]!.originalTtl).toBe('48h');
+    expect(clamped.warnings[0]!.appliedTtl).toBe('86400s');
+
+    // 4. Invalid / non-positive TTL -> defaulted to "3600s" with warning
+    const invalid = prepareGeminiCache(base, { buildCachedContent: true, ttl: -5 });
+    expect(invalid.cachedContent!.ttl).toBe('3600s');
+    expect(invalid.warnings[0]!.code).toBe('ttl_invalid_defaulted');
   });
 });

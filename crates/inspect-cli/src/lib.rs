@@ -6,5 +6,7 @@
 pub mod budgets;
 pub mod cost_diff;
 pub mod fix;
+pub mod git_diff;
 pub mod init;
+pub mod lsp;
 pub mod pricing;

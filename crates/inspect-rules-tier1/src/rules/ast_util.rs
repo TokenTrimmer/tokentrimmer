@@ -464,3 +464,100 @@ pub(crate) fn collect_matching_call_nodes<'a>(
     out.sort_by_key(|c| (c.node.start_byte(), c.node.end_byte()));
     out
 }
+
+/// Collect every `call`, `call_expression`, or JS/TS `new_expression` node in
+/// `tree` satisfying `predicate(callee, call_text)` in ascending byte order.
+pub(crate) fn collect_matching_call_or_new_nodes<'a>(
+    tree: &'a Tree,
+    source: &'a str,
+    predicate: impl Fn(&str, &str) -> bool,
+) -> Vec<MatchedCall<'a>> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        let callee_node = match node.kind() {
+            "call" | "call_expression" => node.child_by_field_name("function"),
+            "new_expression" => node.child_by_field_name("constructor"),
+            _ => None,
+        };
+        if let Some(func) = callee_node {
+            let callee = func.utf8_text(bytes).unwrap_or("");
+            let text = node.utf8_text(bytes).unwrap_or("");
+            if predicate(callee, text) {
+                out.push(MatchedCall {
+                    node,
+                    callee,
+                    line: node.start_position().row as u32 + 1,
+                });
+            }
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node<'a>> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    out.sort_by_key(|c| (c.node.start_byte(), c.node.end_byte()));
+    out
+}
+
+/// Return `true` when a JS/TS AST imports `module_name` via an ES
+/// `import ... from "<module>"` (excluding `import type`), CommonJS
+/// `require("<module>")`, or dynamic `import("<module>")`.
+pub(crate) fn js_imports_module(
+    tree: &Tree,
+    source: &str,
+    language: Language,
+    module_name: &str,
+) -> bool {
+    if !matches!(language, Language::Typescript | Language::Javascript) {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "import_statement" => {
+                let stmt_text = node.utf8_text(bytes).unwrap_or("").trim_start();
+                if !stmt_text.starts_with("import type ") && !stmt_text.starts_with("import type{")
+                {
+                    if let Some(src_node) = node.child_by_field_name("source") {
+                        if plain_string_literal_value(src_node, source, language)
+                            == Some(module_name)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "call_expression" => {
+                if let Some(func) = node.child_by_field_name("function") {
+                    let callee = func.utf8_text(bytes).unwrap_or("").trim();
+                    if matches!(callee, "require" | "import") {
+                        if let Some(args) = node.child_by_field_name("arguments") {
+                            if let Some(first) = non_comment_named_children(args).first().copied() {
+                                if plain_string_literal_value(first, source, language)
+                                    == Some(module_name)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+
+    false
+}

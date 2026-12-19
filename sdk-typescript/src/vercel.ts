@@ -55,6 +55,18 @@
  * @module
  */
 
+import {
+  canonicalizeTools,
+  classifyProviderCacheStatus,
+  extractProviderCacheHealth,
+  extractProviderCacheHealthFromUsage,
+  warnOnCacheThrash,
+  type AnthropicCacheTtl,
+  type CacheThrashWarning,
+  type ProviderCacheHealth,
+  type ProviderCacheStatus,
+  type WarnOnCacheThrashOptions,
+} from './cache-health.js';
 import { metaFromHeaders, type TokenTrimmerMeta } from './index.js';
 import {
   costInfoToAttributes,
@@ -63,6 +75,14 @@ import {
   type Attributes,
   type AttributeValue,
 } from './semconv.js';
+
+export type {
+  AnthropicCacheTtl,
+  CacheThrashWarning,
+  ProviderCacheHealth,
+  ProviderCacheStatus,
+  WarnOnCacheThrashOptions,
+};
 
 /**
  * The minimal OpenTelemetry-span shape this adapter records onto. A real
@@ -252,6 +272,482 @@ export class TokenTrimmerRunCost {
     }
     return record;
   }
+}
+
+// --- Direct-SDK Vercel AI SDK prompt-cache helpers --------------------------
+
+/** Configuration for {@link prepareVercelAnthropicCache}. */
+export interface PrepareVercelAnthropicCacheConfig {
+  /**
+   * Anthropic prompt-cache breakpoint TTL (`'5m'` omits `ttl`; `'1h'` sets
+   * `ttl: '1h'`). Default: `'5m'`.
+   */
+  ttl?: AnthropicCacheTtl;
+  /**
+   * Whether to deterministically canonicalize `options.tools` object keys (and
+   * nested plain schema objects, while preserving `execute` handlers and
+   * non-plain schema instances like Zod). Default: `true`.
+   */
+  canonicalizeTools?: boolean;
+  /**
+   * When `true` (default), preserves an existing
+   * `providerOptions.anthropic.cacheControl` instead of replacing it. Set to
+   * `false` to overwrite with the configured `cacheControl`.
+   */
+  preserveExistingCacheControl?: boolean;
+  /**
+   * Optional callback invoked when volatile markers (ISO dates/timestamps,
+   * UUIDs, `current_time`, `request_id`, `session_id`) are detected in
+   * `options.system`.
+   */
+  onVolatileWarning?: (markers: string[]) => void;
+}
+
+/** Options for {@link extractVercelCacheHealth}. */
+export interface ExtractVercelCacheHealthOptions {
+  /**
+   * Emit warnings when prompt-cache thrashing (or a configured cold write) is
+   * detected. Pass `true` for default `console.warn`, `false` (default) to
+   * disable, or a {@link WarnOnCacheThrashOptions} object.
+   */
+  warnOnCacheThrash?: boolean | WarnOnCacheThrashOptions;
+  /** Optional callback invoked with the extracted {@link ProviderCacheHealth}. */
+  onCacheHealth?: (health: ProviderCacheHealth) => void;
+}
+
+const VERCEL_VOLATILE_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['iso_date', /(?:^|\D)20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:\D|$)/],
+  ['uuid', /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i],
+  ['current_time', /\bcurrent_time\b/i],
+  ['request_id', /\brequest_id\b/i],
+  ['session_id', /\bsession_id\b/i],
+];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function compareCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function canonicalizePlainSchemaValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizePlainSchemaValue);
+  }
+  // Preserve class instances (e.g. Zod schemas, Date, RegExp) verbatim by reference.
+  if (!isPlainObject(value)) {
+    return value;
+  }
+  const keys = Object.keys(value).sort(compareCodePoint);
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const v = value[key];
+    if (v === undefined) continue;
+    out[key] = canonicalizePlainSchemaValue(v);
+  }
+  return out;
+}
+
+function canonicalizeVercelTools(tools: unknown): unknown {
+  if (Array.isArray(tools)) {
+    return canonicalizeTools(tools);
+  }
+  if (!isPlainObject(tools)) {
+    return tools;
+  }
+  const keys = Object.keys(tools).sort(compareCodePoint);
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const toolDef = tools[key];
+    if (toolDef === undefined) continue;
+    out[key] = canonicalizePlainSchemaValue(toolDef);
+  }
+  return out;
+}
+
+function detectVolatileTextMarkers(system: unknown): string[] {
+  let text = '';
+  if (typeof system === 'string') {
+    text = system;
+  } else if (isPlainObject(system) && typeof system.content === 'string') {
+    text = system.content;
+  } else if (Array.isArray(system)) {
+    const parts: string[] = [];
+    for (const item of system) {
+      if (typeof item === 'string') {
+        parts.push(item);
+      } else if (isPlainObject(item)) {
+        if (typeof item.text === 'string') parts.push(item.text);
+        else if (typeof item.content === 'string') parts.push(item.content);
+      }
+    }
+    text = parts.join('\n');
+  }
+  if (text.length === 0) return [];
+  const found: string[] = [];
+  for (const [marker, pattern] of VERCEL_VOLATILE_PATTERNS) {
+    if (pattern.test(text)) {
+      found.push(marker);
+    }
+  }
+  return found;
+}
+
+/**
+ * Pure, non-mutating cache-hygiene helper for Vercel AI SDK (`generateText` /
+ * `streamText` / `generateObject`) calls targeting Anthropic — works directly
+ * with `@ai-sdk/anthropic` with **zero runtime dependency on `ai` or the
+ * TokenTrimmer Gateway**.
+ *
+ * - Attaches `providerOptions: { anthropic: { cacheControl: { type: 'ephemeral', ... } } }`,
+ *   cleanly merging with any existing `providerOptions` (preserving unrelated
+ *   providers such as `openai`/`google` and unrelated `anthropic` options such
+ *   as `sendReasoning`/`thinking`).
+ * - Deterministically canonicalizes `options.tools` object keys (and nested
+ *   plain JSON-schema objects, while preserving `execute` functions and
+ *   non-plain schema instances like Zod) so tool ordering never busts
+ *   Anthropic prompt caches.
+ * - Never mutates the caller's input object or nested records.
+ */
+/** Anthropic `cacheControl` directive attached under `providerOptions.anthropic`. */
+export interface VercelAnthropicCacheControl {
+  type: 'ephemeral';
+  ttl?: AnthropicCacheTtl;
+}
+
+export function prepareVercelAnthropicCache<T extends object>(
+  options: T,
+  cfg: PrepareVercelAnthropicCacheConfig = {},
+): T & {
+  providerOptions: {
+    anthropic: {
+      cacheControl: VercelAnthropicCacheControl;
+    };
+  };
+} {
+  const ttl: AnthropicCacheTtl = cfg.ttl === '1h' ? '1h' : '5m';
+  const shouldCanonicalizeTools = cfg.canonicalizeTools !== false;
+  const preserveExisting = cfg.preserveExistingCacheControl !== false;
+
+  const src = options as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...src };
+
+  if (cfg.onVolatileWarning) {
+    const markers = detectVolatileTextMarkers(src.system);
+    if (markers.length > 0) {
+      cfg.onVolatileWarning(markers);
+    }
+  }
+
+  const desiredCacheControl: VercelAnthropicCacheControl =
+    ttl === '1h' ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' };
+
+  const existingProviderOpts = isPlainObject(src.providerOptions) ? src.providerOptions : {};
+  const existingAnthropic = isPlainObject(existingProviderOpts.anthropic)
+    ? existingProviderOpts.anthropic
+    : {};
+  const hasExistingCacheControl = isPlainObject(existingAnthropic.cacheControl);
+
+  const nextCacheControl =
+    preserveExisting && hasExistingCacheControl
+      ? { ...(existingAnthropic.cacheControl as Record<string, unknown>) }
+      : desiredCacheControl;
+
+  out.providerOptions = {
+    ...existingProviderOpts,
+    anthropic: {
+      ...existingAnthropic,
+      cacheControl: nextCacheControl,
+    },
+  };
+
+  if (shouldCanonicalizeTools && src.tools !== undefined) {
+    out.tools = canonicalizeVercelTools(src.tools);
+  }
+
+  return out as T & {
+    providerOptions: {
+      anthropic: {
+        cacheControl: VercelAnthropicCacheControl;
+      };
+    };
+  };
+}
+
+function parseNonNegInt(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '' || !/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+function isThenable(value: unknown): boolean {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+function resolveHeadersSync(input: unknown): unknown {
+  if (input == null) return null;
+  if (input instanceof Headers) return input;
+  if (typeof input !== 'object') return null;
+  const rec = input as Record<string, unknown>;
+
+  if (rec.response != null && !isThenable(rec.response) && typeof rec.response === 'object') {
+    const respHeaders = (rec.response as { headers?: unknown }).headers;
+    if (respHeaders != null) return respHeaders;
+  }
+  if (rec.finalStep != null && !isThenable(rec.finalStep) && typeof rec.finalStep === 'object') {
+    const fsResp = (rec.finalStep as { response?: unknown }).response;
+    if (fsResp != null && !isThenable(fsResp) && typeof fsResp === 'object') {
+      const fsHeaders = (fsResp as { headers?: unknown }).headers;
+      if (fsHeaders != null) return fsHeaders;
+    }
+  }
+  if (rec.headers != null) return rec.headers;
+  return input;
+}
+
+function buildHealthFromReadWrite(
+  readTokens: number,
+  writeTokens: number,
+  savedUsd: number | null,
+  denominatorOverride?: number | null,
+): ProviderCacheHealth {
+  const status = classifyProviderCacheStatus(readTokens, writeTokens);
+  let hitRatio: number | null = null;
+  if (
+    writeTokens === 0 &&
+    denominatorOverride != null &&
+    denominatorOverride > 0
+  ) {
+    hitRatio = Math.min(1, readTokens / denominatorOverride);
+  } else {
+    const total = readTokens + writeTokens;
+    hitRatio = total > 0 ? readTokens / total : null;
+  }
+  return {
+    readTokens,
+    writeTokens,
+    status,
+    savedUsd,
+    hitRatio,
+    isThrashing: status === 'thrash',
+  };
+}
+
+/**
+ * Synchronously extract {@link ProviderCacheHealth} from a Vercel AI SDK result
+ * (`generateText` / resolved `streamText` fields) or response headers — works
+ * both with direct provider calls (`@ai-sdk/anthropic`, `@ai-sdk/openai`,
+ * `@ai-sdk/google`) and through the TokenTrimmer Gateway.
+ *
+ * Parses (in priority order):
+ * 1. TokenTrimmer Gateway `x-tokentrimmer-provider-cache-*` response headers
+ *    (on `Headers`, `result.response.headers`, `result.finalStep.response.headers`,
+ *    `result.headers`, or a raw headers record).
+ * 2. `providerMetadata?.anthropic` (`cacheReadInputTokens`,
+ *    `cacheCreationInputTokens`), `providerMetadata?.openai`
+ *    (`cachedPromptTokens`), and `providerMetadata?.google` (`usageMetadata`).
+ * 3. `usage?.inputTokenDetails` (`cacheReadTokens`, `cacheWriteTokens`),
+ *    `usage?.cachedInputTokens`, and native provider usage objects.
+ *
+ * Optionally invokes `opts.onCacheHealth` and/or {@link warnOnCacheThrash}.
+ */
+export function extractVercelCacheHealth(
+  resultOrHeaders: unknown,
+  opts: ExtractVercelCacheHealthOptions = {},
+): ProviderCacheHealth {
+  const headerContainer = resolveHeadersSync(resultOrHeaders);
+  const headerHealth =
+    headerContainer !== null
+      ? extractProviderCacheHealth(headerContainer)
+      : {
+          readTokens: null,
+          writeTokens: null,
+          status: null,
+          savedUsd: null,
+          hitRatio: null,
+          isThrashing: false,
+        };
+
+  let health: ProviderCacheHealth | null = null;
+
+  if (
+    headerHealth.status !== null ||
+    headerHealth.readTokens !== null ||
+    headerHealth.writeTokens !== null
+  ) {
+    health = headerHealth;
+  } else if (resultOrHeaders !== null && typeof resultOrHeaders === 'object') {
+    const rec = resultOrHeaders as Record<string, unknown>;
+    const usage =
+      rec.usage !== null && typeof rec.usage === 'object' && !isThenable(rec.usage)
+        ? (rec.usage as Record<string, unknown>)
+        : null;
+    const totalInputTokens =
+      usage !== null
+        ? (parseNonNegInt(usage.inputTokens) ?? parseNonNegInt(usage.promptTokens))
+        : null;
+
+    const rawProviderMeta =
+      rec.providerMetadata !== undefined && !isThenable(rec.providerMetadata)
+        ? rec.providerMetadata
+        : rec.experimental_providerMetadata !== undefined &&
+            !isThenable(rec.experimental_providerMetadata)
+          ? rec.experimental_providerMetadata
+          : null;
+    const providerMeta =
+      rawProviderMeta !== null && typeof rawProviderMeta === 'object'
+        ? (rawProviderMeta as Record<string, unknown>)
+        : null;
+
+    // 1. Anthropic providerMetadata (`cacheReadInputTokens`, `cacheCreationInputTokens`).
+    if (providerMeta && providerMeta.anthropic !== null && typeof providerMeta.anthropic === 'object') {
+      const anth = providerMeta.anthropic as Record<string, unknown>;
+      const nestedUsage =
+        anth.usage !== null && typeof anth.usage === 'object'
+          ? (anth.usage as Record<string, unknown>)
+          : null;
+
+      const read =
+        parseNonNegInt(anth.cacheReadInputTokens) ??
+        parseNonNegInt(anth.cache_read_input_tokens) ??
+        (nestedUsage ? parseNonNegInt(nestedUsage.cache_read_input_tokens) : null);
+      let write =
+        parseNonNegInt(anth.cacheCreationInputTokens) ??
+        parseNonNegInt(anth.cache_creation_input_tokens) ??
+        (nestedUsage ? parseNonNegInt(nestedUsage.cache_creation_input_tokens) : null);
+      if (write === null && nestedUsage && isPlainObject(nestedUsage.cache_creation)) {
+        const w5m = parseNonNegInt(nestedUsage.cache_creation.ephemeral_5m_input_tokens);
+        const w1h = parseNonNegInt(nestedUsage.cache_creation.ephemeral_1h_input_tokens);
+        if (w5m !== null || w1h !== null) {
+          write = (w5m ?? 0) + (w1h ?? 0);
+        }
+      }
+      if (read !== null || write !== null) {
+        health = buildHealthFromReadWrite(read ?? 0, write ?? 0, headerHealth.savedUsd);
+      }
+    }
+
+    // 2. OpenAI providerMetadata (`cachedPromptTokens` / `cachedInputTokens`).
+    if (
+      health === null &&
+      providerMeta &&
+      providerMeta.openai !== null &&
+      typeof providerMeta.openai === 'object'
+    ) {
+      const oai = providerMeta.openai as Record<string, unknown>;
+      const cached =
+        parseNonNegInt(oai.cachedPromptTokens) ??
+        parseNonNegInt(oai.cachedInputTokens) ??
+        parseNonNegInt(oai.cached_tokens);
+      if (cached !== null) {
+        health = buildHealthFromReadWrite(cached, 0, headerHealth.savedUsd, totalInputTokens);
+      }
+    }
+
+    // 3. Google providerMetadata (`usageMetadata` / `cachedContentTokenCount`).
+    if (
+      health === null &&
+      providerMeta &&
+      providerMeta.google !== null &&
+      typeof providerMeta.google === 'object'
+    ) {
+      const google = providerMeta.google as Record<string, unknown>;
+      const gHealth = extractProviderCacheHealthFromUsage(google);
+      if (gHealth.readTokens !== null || gHealth.writeTokens !== null || gHealth.status !== null) {
+        health = {
+          ...gHealth,
+          savedUsd: headerHealth.savedUsd,
+          hitRatio:
+            gHealth.hitRatio ??
+            (gHealth.readTokens !== null && totalInputTokens !== null && totalInputTokens > 0
+              ? Math.min(1, gHealth.readTokens / totalInputTokens)
+              : gHealth.hitRatio),
+        };
+      }
+    }
+
+    // 4. Vercel AI SDK `usage` (`inputTokenDetails`, `cachedInputTokens`, or native usage).
+    if (health === null && usage !== null) {
+      const details =
+        usage.inputTokenDetails !== null && typeof usage.inputTokenDetails === 'object'
+          ? (usage.inputTokenDetails as Record<string, unknown>)
+          : null;
+      if (details !== null) {
+        const read = parseNonNegInt(details.cacheReadTokens);
+        const write = parseNonNegInt(details.cacheWriteTokens);
+        if (read !== null || write !== null) {
+          health = buildHealthFromReadWrite(
+            read ?? 0,
+            write ?? 0,
+            headerHealth.savedUsd,
+            write === null || write === 0 ? totalInputTokens : null,
+          );
+        }
+      }
+
+      if (health === null) {
+        const cachedInput = parseNonNegInt(usage.cachedInputTokens);
+        if (cachedInput !== null) {
+          health = buildHealthFromReadWrite(
+            cachedInput,
+            0,
+            headerHealth.savedUsd,
+            totalInputTokens,
+          );
+        }
+      }
+
+      if (health === null) {
+        const nativeHealth = extractProviderCacheHealthFromUsage(usage);
+        if (
+          nativeHealth.readTokens !== null ||
+          nativeHealth.writeTokens !== null ||
+          nativeHealth.status !== null
+        ) {
+          health = { ...nativeHealth, savedUsd: headerHealth.savedUsd };
+        }
+      }
+    }
+  }
+
+  const resolved: ProviderCacheHealth = health ?? {
+    readTokens: null,
+    writeTokens: null,
+    status: null,
+    savedUsd: headerHealth.savedUsd,
+    hitRatio: null,
+    isThrashing: false,
+  };
+
+  opts.onCacheHealth?.(resolved);
+
+  const warnOpt = opts.warnOnCacheThrash ?? false;
+  if (warnOpt === true) {
+    warnOnCacheThrash(resolved);
+  } else if (typeof warnOpt === 'object' && warnOpt !== null) {
+    warnOnCacheThrash(resolved, warnOpt);
+  }
+
+  return resolved;
 }
 
 // --- internals --------------------------------------------------------------

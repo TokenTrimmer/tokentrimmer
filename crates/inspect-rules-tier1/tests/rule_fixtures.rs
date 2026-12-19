@@ -245,14 +245,14 @@ fn every_rule_has_min_fixtures_and_detects_correctly() {
     check_config_no_agents_md();
 }
 
-/// Verify `all_rules()` returns exactly 35 rules.
+/// Verify `all_rules()` returns exactly 40 rules.
 #[test]
-fn all_rules_count_is_35() {
+fn all_rules_count_is_40() {
     let rules = all_rules();
     assert_eq!(
         rules.len(),
-        35,
-        "all_rules() should return 35 rules, got {}",
+        40,
+        "all_rules() should return 40 rules, got {}",
         rules.len()
     );
 }
@@ -296,6 +296,11 @@ fn rule_ids_are_stable() {
         "cache-openai-volatile-prompt-cache-key",
         "cache-anthropic-below-min-tokens",
         "cache-openai-prompt-cache-retention-eligible",
+        "openai-reasoning-deprecated-max-tokens",
+        "vercel-ai-unbounded-tool-steps",
+        "vercel-ai-anthropic-cache-missing",
+        "langgraph-recursion-limit-unbounded",
+        "gemini-cached-content-excessive-ttl",
     ];
     let rule_ids: Vec<&str> = all_rules().iter().map(|r| r.id()).collect();
     // Check all expected IDs are present.
