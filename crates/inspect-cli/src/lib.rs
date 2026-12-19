@@ -5,6 +5,7 @@
 
 pub mod baseline;
 pub mod budgets;
+pub mod config;
 pub mod cost_diff;
 pub mod explain;
 pub mod fix;

@@ -856,3 +856,151 @@ async fn non_streaming_l1_hit_advances_served_not_billed() {
     assert_eq!(billed, 1, "non-streaming cache hit must NOT advance billed");
     assert_eq!(served, 2, "non-streaming cache hit MUST advance served");
 }
+
+/// Counting `L1Cache` wrapper that records `get` vs `get_pair` calls and the
+/// exact key pairs requested, proving chat L1 lookups batch negative + positive
+/// reads into a single `get_pair` round-trip.
+struct CountingL1Cache {
+    inner: InMemoryL1Cache,
+    get_calls: AtomicUsize,
+    get_pair_calls: AtomicUsize,
+    pairs_seen: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl CountingL1Cache {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryL1Cache::new(),
+            get_calls: AtomicUsize::new(0),
+            get_pair_calls: AtomicUsize::new(0),
+            pairs_seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl tt_cache::L1Cache for CountingL1Cache {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, tt_cache::CacheError> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(key).await
+    }
+
+    async fn get_pair(
+        &self,
+        key_a: &str,
+        key_b: &str,
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), tt_cache::CacheError> {
+        self.get_pair_calls.fetch_add(1, Ordering::SeqCst);
+        self.pairs_seen
+            .lock()
+            .unwrap()
+            .push((key_a.to_owned(), key_b.to_owned()));
+        let a = self.inner.get(key_a).await?;
+        let b = self.inner.get(key_b).await?;
+        Ok((a, b))
+    }
+
+    async fn set(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl_secs: u64,
+    ) -> Result<(), tt_cache::CacheError> {
+        self.inner.set(key, value, ttl_secs).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), tt_cache::CacheError> {
+        self.inner.delete(key).await
+    }
+
+    async fn purge_org(
+        &self,
+        org_id: uuid::Uuid,
+    ) -> Result<tt_cache::L1PurgeResult, tt_cache::CacheError> {
+        self.inner.purge_org(org_id).await
+    }
+}
+
+/// Wave 15A-1: a non-streaming chat L1 lookup issues ONE `get_pair` call
+/// (fetching `neg:{key}` and `{key}` together for the same org) and ZERO
+/// standalone `get` calls across miss, positive hit, corrupt-neg fallthrough,
+/// and negative-hit paths.
+#[tokio::test]
+async fn non_streaming_chat_lookup_uses_single_get_pair_instead_of_two_gets() {
+    use tt_cache::L1Cache;
+
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(CountingProvider {
+        calls: Arc::clone(&provider_calls),
+    }));
+    let l1 = Arc::new(CountingL1Cache::new());
+    let state = AppState::new(registry)
+        .with_l1(l1.clone(), None)
+        .with_dogfood_enabled();
+    let app = build_router(state);
+
+    // 1. Cold miss: 1 `get_pair`, 0 `get`.
+    let r1 = app
+        .clone()
+        .oneshot(dogfood_chat_request(false))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers()["x-tokentrimmer-cache"], "miss");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(l1.get_pair_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(l1.get_calls.load(Ordering::SeqCst), 0);
+
+    // Verify both keys share the same non-nil org_id so RedisL1Cache batches
+    // them into a single cluster-safe MGET.
+    let (neg_key, pos_key) = l1.pairs_seen.lock().unwrap()[0].clone();
+    assert_eq!(neg_key, format!("neg:{pos_key}"));
+    assert_eq!(tt_cache::org_from_l1_key(&neg_key), tt_core::DOGFOOD_ORG_ID);
+    assert_eq!(tt_cache::org_from_l1_key(&pos_key), tt_core::DOGFOOD_ORG_ID);
+
+    // Allow the spawned L1 insert to land.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 2. Positive L1 hit: still 1 `get_pair` (cumulative 2), 0 `get`.
+    let r2 = app
+        .clone()
+        .oneshot(dogfood_chat_request(false))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers()["x-tokentrimmer-cache"], "hit-l1");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(l1.get_pair_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(l1.get_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Corrupt negative-cache entry falls through to the positive entry from
+    //    the SAME `get_pair` result without a second RPC.
+    l1.set(&neg_key, b"not-valid-json", 60).await.unwrap();
+    let r3 = app
+        .clone()
+        .oneshot(dogfood_chat_request(false))
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(r3.headers()["x-tokentrimmer-cache"], "hit-l1");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(l1.get_pair_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(l1.get_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Valid negative-cache entry takes precedence over positive entry in the
+    //    same single `get_pair` lookup.
+    l1.set(
+        &neg_key,
+        br#"{"status":400,"message":"cached client error"}"#,
+        60,
+    )
+    .await
+    .unwrap();
+    let r4 = app.oneshot(dogfood_chat_request(false)).await.unwrap();
+    assert_eq!(r4.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(r4.headers()["x-tokentrimmer-cache"], "neg-hit");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(l1.get_pair_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(l1.get_calls.load(Ordering::SeqCst), 0);
+}

@@ -25,8 +25,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tt_inspect_core::{Finding, Language, Severity};
+use tt_inspect_rules_tier1::catalog::RuleFilter;
 
-use crate::fix::{default_engine, fix_source_with_options, FixOptions, TextEdit};
+use crate::config::{discover_config_path, LoadedInspectConfig, PathIgnore};
+use crate::fix::{
+    default_engine, engine_with_filter, fix_source_with_filter, FixOptions, TextEdit,
+};
 use crate::pricing::{self, LookupHit};
 
 const LSP_SOURCE: &str = "tt-inspect";
@@ -34,6 +38,7 @@ const RULE_DOCS_BASE_URL: &str = "https://tokentrimmer.com/inspect";
 const CODE_ACTION_KIND_QUICKFIX: &str = "quickfix";
 const CODE_ACTION_KIND_FIX_ALL: &str = "source.fixAll.tokentrimmer";
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 
 /// 0-based UTF-16 LSP position (`line`, `character`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,9 +687,36 @@ fn code_action_kind_matches(only: &[String], candidate: &str) -> bool {
     })
 }
 
+fn extract_workspace_root(params: Option<&Value>) -> Option<PathBuf> {
+    let p = params?;
+    if let Some(folders) = p.get("workspaceFolders").and_then(Value::as_array) {
+        for folder in folders {
+            if let Some(uri) = folder.get("uri").and_then(Value::as_str) {
+                if !uri.trim().is_empty() {
+                    return Some(uri_to_path(uri));
+                }
+            }
+        }
+    }
+    if let Some(root_uri) = p.get("rootUri").and_then(Value::as_str) {
+        if !root_uri.trim().is_empty() {
+            return Some(uri_to_path(root_uri));
+        }
+    }
+    if let Some(root_path) = p.get("rootPath").and_then(Value::as_str) {
+        if !root_path.trim().is_empty() {
+            return Some(PathBuf::from(root_path));
+        }
+    }
+    None
+}
+
 struct LspServer {
     documents: HashMap<String, OpenDocument>,
     shutdown_requested: bool,
+    rule_filter: Option<RuleFilter>,
+    path_ignore: Option<PathIgnore>,
+    default_max_tokens: Option<u32>,
 }
 
 impl LspServer {
@@ -692,7 +724,21 @@ impl LspServer {
         Self {
             documents: HashMap::new(),
             shutdown_requested: false,
+            rule_filter: None,
+            path_ignore: None,
+            default_max_tokens: None,
         }
+    }
+
+    fn load_workspace_config(&mut self, root: &Path) -> anyhow::Result<()> {
+        let Some(cfg_path) = discover_config_path(root) else {
+            return Ok(());
+        };
+        let loaded = LoadedInspectConfig::load(&cfg_path)?;
+        self.rule_filter = loaded.rule_filter()?;
+        self.path_ignore = loaded.path_ignore();
+        self.default_max_tokens = loaded.config.default_max_tokens;
+        Ok(())
     }
 
     fn handle_message<W: Write>(&mut self, msg: &Value, writer: &mut W) -> anyhow::Result<bool> {
@@ -702,6 +748,23 @@ impl LspServer {
 
         match method {
             "initialize" => {
+                if let Some(root) = extract_workspace_root(params) {
+                    if let Err(err) = self.load_workspace_config(&root) {
+                        if let Some(req_id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": JSONRPC_INTERNAL_ERROR,
+                                    "message": format!("{err:#}"),
+                                    "data": { "retry": false },
+                                }
+                            });
+                            write_message(writer, &resp)?;
+                        }
+                        return Ok(false);
+                    }
+                }
                 if let Some(req_id) = id {
                     let resp = json!({
                         "jsonrpc": "2.0",
@@ -822,7 +885,13 @@ impl LspServer {
         let path = uri_to_path(uri);
         let language = detect_language_from_uri(uri, language_id);
 
-        let findings = scan_in_memory(&text, language, &path);
+        let findings = scan_in_memory(
+            &text,
+            language,
+            &path,
+            self.rule_filter.as_ref(),
+            self.path_ignore.as_ref(),
+        );
         let diagnostics: Vec<Value> = findings
             .iter()
             .map(|f| diagnostic_to_json(&text, f))
@@ -880,7 +949,13 @@ impl LspServer {
             doc.text = new_text.to_string();
         }
 
-        doc.findings = scan_in_memory(&doc.text, doc.language, &doc.path);
+        doc.findings = scan_in_memory(
+            &doc.text,
+            doc.language,
+            &doc.path,
+            self.rule_filter.as_ref(),
+            self.path_ignore.as_ref(),
+        );
         let diagnostics: Vec<Value> = doc
             .findings
             .iter()
@@ -916,7 +991,13 @@ impl LspServer {
             return Ok(());
         };
 
-        doc.findings = scan_in_memory(&doc.text, doc.language, &doc.path);
+        doc.findings = scan_in_memory(
+            &doc.text,
+            doc.language,
+            &doc.path,
+            self.rule_filter.as_ref(),
+            self.path_ignore.as_ref(),
+        );
         let diagnostics: Vec<Value> = doc
             .findings
             .iter()
@@ -1031,7 +1112,9 @@ impl LspServer {
         let want_quickfix = code_action_kind_matches(&only_kinds, CODE_ACTION_KIND_QUICKFIX);
         let want_fix_all = code_action_kind_matches(&only_kinds, CODE_ACTION_KIND_FIX_ALL);
         let path_str = doc.path.to_string_lossy();
-        let fix_opts = FixOptions::default();
+        let fix_opts = FixOptions {
+            default_max_tokens: self.default_max_tokens,
+        };
 
         let mut actions = Vec::new();
 
@@ -1045,12 +1128,13 @@ impl LspServer {
                 }
 
                 let diag = diagnostic_to_json(&doc.text, finding);
-                let outcome = fix_source_with_options(
+                let outcome = fix_source_with_filter(
                     &doc.text,
                     language,
                     &path_str,
                     std::slice::from_ref(finding),
                     fix_opts,
+                    self.rule_filter.as_ref(),
                 );
                 if !outcome.applied_edits.is_empty() {
                     let summary = outcome.applied_edits[0].description.clone();
@@ -1090,8 +1174,14 @@ impl LspServer {
         }
 
         if want_fix_all {
-            let all_outcome =
-                fix_source_with_options(&doc.text, language, &path_str, &doc.findings, fix_opts);
+            let all_outcome = fix_source_with_filter(
+                &doc.text,
+                language,
+                &path_str,
+                &doc.findings,
+                fix_opts,
+                self.rule_filter.as_ref(),
+            );
             if !all_outcome.applied_edits.is_empty() {
                 let edit_count = all_outcome.applied_edits.len();
                 let lsp_edits = text_edits_to_lsp(&doc.text, &all_outcome.applied_edits);
@@ -1112,11 +1202,23 @@ impl LspServer {
     }
 }
 
-fn scan_in_memory(source: &str, language: Option<Language>, path: &Path) -> Vec<Finding> {
+fn scan_in_memory(
+    source: &str,
+    language: Option<Language>,
+    path: &Path,
+    rule_filter: Option<&RuleFilter>,
+    path_ignore: Option<&PathIgnore>,
+) -> Vec<Finding> {
     let Some(lang) = language else {
         return Vec::new();
     };
-    let engine = default_engine();
+    if path_ignore.is_some_and(|ign| ign.is_ignored(path)) {
+        return Vec::new();
+    }
+    let engine = rule_filter
+        .filter(|f| !f.is_empty())
+        .map(engine_with_filter)
+        .unwrap_or_else(default_engine);
     engine.scan_source(source, lang, path)
 }
 
@@ -1300,5 +1402,193 @@ mod tests {
             apply(md, &edit_md),
             "  <!-- tt-inspect-ignore: prompt-rule -->\n  Use gpt-4-0613 here.\n"
         );
+    }
+
+    #[test]
+    fn lsp_discovers_inspect_toml_on_initialize_and_applies_filters_ignore_paths_and_max_tokens() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".tokentrimmer")).unwrap();
+        std::fs::write(
+            ws.path().join(".tokentrimmer/inspect.toml"),
+            r#"
+exclude = ["model-deprecated"]
+ignore_paths = ["ignored/**"]
+default_max_tokens = 2048
+"#,
+        )
+        .unwrap();
+
+        let root_uri = format!("file://{}", ws.path().to_string_lossy().replace('\\', "/"));
+        let active_file = ws.path().join("src/app.py");
+        let ignored_file = ws.path().join("ignored/legacy.py");
+        let active_uri = format!(
+            "file://{}",
+            active_file.to_string_lossy().replace('\\', "/")
+        );
+        let ignored_uri = format!(
+            "file://{}",
+            ignored_file.to_string_lossy().replace('\\', "/")
+        );
+
+        let sample_py = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.chat.completions.create(
+    model="gpt-4-0613",
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+
+        let mut input_buf = Vec::new();
+        write_message(
+            &mut input_buf,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": root_uri }
+            }),
+        )
+        .unwrap();
+        write_message(
+            &mut input_buf,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": active_uri,
+                        "languageId": "python",
+                        "version": 1,
+                        "text": sample_py
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        write_message(
+            &mut input_buf,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": { "uri": active_uri },
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 6, "character": 0 }
+                    },
+                    "context": { "diagnostics": [] }
+                }
+            }),
+        )
+        .unwrap();
+        write_message(
+            &mut input_buf,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": ignored_uri,
+                        "languageId": "python",
+                        "version": 1,
+                        "text": sample_py
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        write_message(
+            &mut input_buf,
+            &json!({ "jsonrpc": "2.0", "method": "exit" }),
+        )
+        .unwrap();
+
+        let mut output_buf = Vec::new();
+        serve(io::Cursor::new(input_buf), &mut output_buf).unwrap();
+
+        let mut reader = io::Cursor::new(output_buf);
+        let init_resp = read_message(&mut reader).unwrap().unwrap();
+        assert!(init_resp.get("result").is_some(), "init_resp = {init_resp}");
+
+        let active_diag_msg = read_message(&mut reader).unwrap().unwrap();
+        let active_diags = active_diag_msg["params"]["diagnostics"].as_array().unwrap();
+        assert!(
+            !active_diags.iter().any(|d| d["code"] == "model-deprecated"),
+            "excluded rule must be suppressed: {active_diags:?}"
+        );
+        assert!(
+            active_diags
+                .iter()
+                .any(|d| d["code"] == "output-no-max-tokens"),
+            "non-excluded output-no-max-tokens must fire: {active_diags:?}"
+        );
+
+        let actions_resp = read_message(&mut reader).unwrap().unwrap();
+        let actions = actions_resp["result"].as_array().unwrap();
+        assert!(
+            actions.iter().any(|a| {
+                a["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("output-no-max-tokens"))
+                    && a["isPreferred"] == true
+            }),
+            "default_max_tokens from inspect.toml must unlock output-no-max-tokens quickfix: {actions:?}"
+        );
+
+        let ignored_diag_msg = read_message(&mut reader).unwrap().unwrap();
+        assert_eq!(
+            ignored_diag_msg["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "ignored path must emit zero diagnostics"
+        );
+    }
+
+    #[test]
+    fn lsp_initialize_fails_closed_on_invalid_workspace_inspect_toml() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".tokentrimmer")).unwrap();
+        std::fs::write(
+            ws.path().join(".tokentrimmer/inspect.toml"),
+            "unknown_setting = 123\n",
+        )
+        .unwrap();
+
+        let root_uri = format!("file://{}", ws.path().to_string_lossy().replace('\\', "/"));
+        let mut input_buf = Vec::new();
+        write_message(
+            &mut input_buf,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "workspaceFolders": [{ "uri": root_uri, "name": "ws" }]
+                }
+            }),
+        )
+        .unwrap();
+        write_message(
+            &mut input_buf,
+            &json!({ "jsonrpc": "2.0", "method": "exit" }),
+        )
+        .unwrap();
+
+        let mut output_buf = Vec::new();
+        serve(io::Cursor::new(input_buf), &mut output_buf).unwrap();
+
+        let mut reader = io::Cursor::new(output_buf);
+        let init_resp = read_message(&mut reader).unwrap().unwrap();
+        assert!(
+            init_resp.get("error").is_some(),
+            "must return JSON-RPC error: {init_resp}"
+        );
+        assert!(init_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field"));
     }
 }

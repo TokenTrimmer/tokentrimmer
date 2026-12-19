@@ -3,9 +3,10 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 
+use crate::proxy::canonicalize::{self, ToolRoute, CANONICALIZED_TOOLS_HEADER};
 use crate::proxy::config::{Config, ForwardTarget};
 use crate::proxy::forward;
 use crate::proxy::prefix_diff::{self, RouteKind};
@@ -30,7 +31,7 @@ pub async fn post_chat_completions(
         return rejected;
     }
     let upstream = upstream_url(&state.config, "/v1/chat/completions");
-    let h = match forward::prepare_forward_headers(
+    let mut h = match forward::prepare_forward_headers(
         state.config.mode,
         headers,
         state.config.tt_api_key.as_deref(),
@@ -41,6 +42,15 @@ pub async fn post_chat_completions(
             return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let canon = canonicalize::maybe_canonicalize_tools(
+        state.config.canonicalize_tools,
+        ToolRoute::OpenAiChatCompletions,
+        body,
+    );
+    let body = canon.body;
+    if canon.changed {
+        h.remove(header::CONTENT_LENGTH);
+    }
     let request_model = stream_observe::extract_request_model(&body);
     let prefix_snapshot =
         prefix_diff::extract_prefix_snapshot(RouteKind::OpenAiChatCompletions, &body);
@@ -50,6 +60,11 @@ pub async fn post_chat_completions(
     match forward::forward_post(&state.http, &upstream, h, body).await {
         Ok(resp) => {
             let mut response_headers = resp.headers.clone();
+            if canon.changed {
+                response_headers
+                    .insert(CANONICALIZED_TOOLS_HEADER, HeaderValue::from_static("true"));
+                state.log.record_canonicalized_request();
+            }
             preview::decorate_headers(&mut response_headers, preview_headers.as_ref());
             let body = observe_or_log_response(
                 &state,
@@ -93,7 +108,7 @@ pub async fn post_responses(
         return rejected;
     }
     let upstream = upstream_url(&state.config, "/v1/responses");
-    let h = match forward::prepare_forward_headers(
+    let mut h = match forward::prepare_forward_headers(
         state.config.mode,
         headers,
         state.config.tt_api_key.as_deref(),
@@ -104,11 +119,25 @@ pub async fn post_responses(
             return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let canon = canonicalize::maybe_canonicalize_tools(
+        state.config.canonicalize_tools,
+        ToolRoute::OpenAiResponses,
+        body,
+    );
+    let body = canon.body;
+    if canon.changed {
+        h.remove(header::CONTENT_LENGTH);
+    }
     let request_model = stream_observe::extract_request_model(&body);
     let prefix_snapshot = prefix_diff::extract_prefix_snapshot(RouteKind::OpenAiResponses, &body);
     match forward::forward_post(&state.http, &upstream, h, body).await {
         Ok(resp) => {
-            let response_headers = resp.headers.clone();
+            let mut response_headers = resp.headers.clone();
+            if canon.changed {
+                response_headers
+                    .insert(CANONICALIZED_TOOLS_HEADER, HeaderValue::from_static("true"));
+                state.log.record_canonicalized_request();
+            }
             let body = observe_or_log_response(
                 &state,
                 &resp.headers,
@@ -365,5 +394,99 @@ mod tests {
         .await;
 
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn openai_chat_and_responses_canonicalize_tools_when_enabled() {
+        use httpmock::prelude::*;
+
+        let upstream = MockServer::start_async().await;
+        let chat_payload = br#"{"model":"gpt-5.4","tools":[{"type":"function","function":{"name":"z_fn","parameters":{"z":1,"a":2}}},{"type":"function","function":{"name":"a_fn","parameters":{"b":1,"a":2}}}],"messages":[]}"#;
+        let chat_expected = canonicalize::canonicalize_tools_body(
+            ToolRoute::OpenAiChatCompletions,
+            Bytes::from_static(chat_payload),
+        );
+        let chat_expected_str = String::from_utf8(chat_expected.body.to_vec()).unwrap();
+
+        let resp_payload = br#"{"model":"gpt-5.4","tools":[{"type":"web_search_preview"},{"type":"function","name":"alpha","parameters":{"y":1,"x":2}}],"input":"hi"}"#;
+        let resp_expected = canonicalize::canonicalize_tools_body(
+            ToolRoute::OpenAiResponses,
+            Bytes::from_static(resp_payload),
+        );
+        let resp_expected_str = String::from_utf8(resp_expected.body.to_vec()).unwrap();
+
+        let chat_mock = upstream
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/v1/chat/completions")
+                    .body(chat_expected_str.as_str());
+                then.status(200)
+                    .header("x-tokentrimmer-cost-usd", "0.01")
+                    .body("chat-ok");
+            })
+            .await;
+        let resp_mock = upstream
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/v1/responses")
+                    .body(resp_expected_str.as_str());
+                then.status(200)
+                    .header("x-tokentrimmer-cost-usd", "0.01")
+                    .body("resp-ok");
+            })
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+        let mut cfg = Config::build(
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Mode::Bypass,
+            None,
+            true,
+            true,
+            Some(dir.path().to_path_buf()),
+        )
+        .with_canonicalize_tools(true);
+        cfg.upstream_openai = upstream.base_url();
+
+        let state = AppState {
+            config: Arc::new(cfg),
+            http: reqwest::Client::new(),
+            log: log.clone(),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
+        };
+
+        let r1 = post_chat_completions(
+            State(state.clone()),
+            HeaderMap::new(),
+            Bytes::from_static(chat_payload),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(CANONICALIZED_TOOLS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        let r2 = post_responses(
+            State(state),
+            HeaderMap::new(),
+            Bytes::from_static(resp_payload),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            r2.headers()
+                .get(CANONICALIZED_TOOLS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        chat_mock.assert_calls(1);
+        resp_mock.assert_calls(1);
+        assert_eq!(log.snapshot().canonicalized_requests, 2);
     }
 }

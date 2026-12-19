@@ -15,8 +15,9 @@ use anyhow::Context;
 use tt_inspect_core::{Finding, Language};
 use tt_inspect_rules_tier1::catalog::RuleFilter;
 
+use crate::config::PathIgnore;
 use crate::fix::{
-    default_engine, engine_with_filter, fix_paths_with_filter, fix_source_with_filter,
+    default_engine, engine_with_filter, fix_paths_with_filter_and_ignore, fix_source_with_filter,
     FileFixResult, FixMode, FixOptions, FixReport, SkippedFinding, TextEdit,
 };
 
@@ -485,17 +486,33 @@ pub fn scan_paths_scoped_with_filter(
     scope: Option<&GitDiffScope>,
     filter: Option<&RuleFilter>,
 ) -> Vec<Finding> {
-    let Some(diff_scope) = scope else {
-        return scan_paths_dedup(paths, filter);
+    scan_paths_scoped_with_filter_and_ignore(paths, scope, filter, None)
+}
+
+/// Like [`scan_paths_scoped_with_filter`], also excluding files matching
+/// `ignore` (from `.tokentrimmer/inspect.toml` `ignore_paths`).
+#[must_use]
+pub fn scan_paths_scoped_with_filter_and_ignore(
+    paths: &[PathBuf],
+    scope: Option<&GitDiffScope>,
+    filter: Option<&RuleFilter>,
+    ignore: Option<&PathIgnore>,
+) -> Vec<Finding> {
+    let raw = match scope {
+        None => scan_paths_dedup(paths, filter),
+        Some(diff_scope) => {
+            let scoped_paths = diff_scope.scoped_scan_paths(paths);
+            if scoped_paths.is_empty() {
+                return Vec::new();
+            }
+            let scanned = scan_paths_dedup(&scoped_paths, filter);
+            diff_scope.filter_findings(scanned)
+        }
     };
-
-    let scoped_paths = diff_scope.scoped_scan_paths(paths);
-    if scoped_paths.is_empty() {
-        return Vec::new();
+    match ignore {
+        Some(ign) => ign.filter_findings(raw),
+        None => raw,
     }
-
-    let raw = scan_paths_dedup(&scoped_paths, filter);
-    diff_scope.filter_findings(raw)
 }
 
 /// Compute (and optionally apply) deterministic AST-verified autofixes across
@@ -511,7 +528,7 @@ pub fn fix_paths_scoped(
     mode: FixMode,
     opts: FixOptions,
 ) -> anyhow::Result<FixReport> {
-    fix_paths_scoped_with_filter(paths, scope, mode, opts, None)
+    fix_paths_scoped_with_filter_and_ignore(paths, scope, mode, opts, None, None)
 }
 
 /// Like [`fix_paths_scoped`], restricting scanning, autofixing, and post-fix
@@ -523,8 +540,21 @@ pub fn fix_paths_scoped_with_filter(
     opts: FixOptions,
     filter: Option<&RuleFilter>,
 ) -> anyhow::Result<FixReport> {
+    fix_paths_scoped_with_filter_and_ignore(paths, scope, mode, opts, filter, None)
+}
+
+/// Like [`fix_paths_scoped_with_filter`], also excluding any file matching
+/// `ignore` from scanning, autofixing, and post-fix rescanning.
+pub fn fix_paths_scoped_with_filter_and_ignore(
+    paths: &[PathBuf],
+    scope: Option<&GitDiffScope>,
+    mode: FixMode,
+    opts: FixOptions,
+    filter: Option<&RuleFilter>,
+    ignore: Option<&PathIgnore>,
+) -> anyhow::Result<FixReport> {
     let Some(diff_scope) = scope else {
-        return fix_paths_with_filter(paths, mode, opts, filter);
+        return fix_paths_with_filter_and_ignore(paths, mode, opts, filter, ignore);
     };
 
     let scoped_paths = diff_scope.scoped_scan_paths(paths);
@@ -539,11 +569,15 @@ pub fn fix_paths_scoped_with_filter(
     }
 
     if diff_scope.mode == DiffFilterMode::ChangedFilesOnly {
-        return fix_paths_with_filter(&scoped_paths, mode, opts, filter);
+        return fix_paths_with_filter_and_ignore(&scoped_paths, mode, opts, filter, ignore);
     }
 
     // Line-scoped autofix: only patch findings that fall inside changed hunks.
-    let initial_findings = diff_scope.filter_findings(scan_paths_dedup(&scoped_paths, filter));
+    let raw_initial = diff_scope.filter_findings(scan_paths_dedup(&scoped_paths, filter));
+    let initial_findings = match ignore {
+        Some(ign) => ign.filter_findings(raw_initial),
+        None => raw_initial,
+    };
 
     let mut by_file: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
     for finding in &initial_findings {

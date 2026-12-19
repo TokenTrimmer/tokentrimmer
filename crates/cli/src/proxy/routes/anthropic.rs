@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 
+use crate::proxy::canonicalize::{self, ToolRoute, CANONICALIZED_TOOLS_HEADER};
 use crate::proxy::config::{Config, ForwardTarget};
 use crate::proxy::forward;
 use crate::proxy::prefix_diff::{self, PrefixTracker, RouteKind};
@@ -40,7 +41,7 @@ pub async fn post_messages(
         return rejected;
     }
     let upstream = upstream_url(&state.config, "/v1/messages");
-    let headers = match forward::prepare_forward_headers(
+    let mut headers = match forward::prepare_forward_headers(
         state.config.mode,
         headers,
         state.config.tt_api_key.as_deref(),
@@ -51,6 +52,15 @@ pub async fn post_messages(
             return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let canon = canonicalize::maybe_canonicalize_tools(
+        state.config.canonicalize_tools,
+        ToolRoute::AnthropicMessages,
+        body,
+    );
+    let body = canon.body;
+    if canon.changed {
+        headers.remove(header::CONTENT_LENGTH);
+    }
     let request_model = stream_observe::extract_request_model(&body);
     let prefix_snapshot = prefix_diff::extract_prefix_snapshot(RouteKind::AnthropicMessages, &body);
     // Best-effort cost preview. Bounded by PREVIEW_TIMEOUT_MS (500 ms) so we
@@ -62,8 +72,13 @@ pub async fn post_messages(
             let mut response_headers = resp.headers.clone();
             response_headers.insert(
                 "x-tt-proxy-mode",
-                axum::http::HeaderValue::from_static(mode_str(state.config.mode)),
+                HeaderValue::from_static(mode_str(state.config.mode)),
             );
+            if canon.changed {
+                response_headers
+                    .insert(CANONICALIZED_TOOLS_HEADER, HeaderValue::from_static("true"));
+                state.log.record_canonicalized_request();
+            }
             preview::decorate_headers(&mut response_headers, preview_headers.as_ref());
             let body = observe_or_log_response(
                 &state,
@@ -125,6 +140,7 @@ mod tests {
             enforce_session_budget: false,
             no_color: false,
             show_prefix_diff: false,
+            canonicalize_tools: false,
         }
     }
 
@@ -204,6 +220,7 @@ mod tests {
                 enforce_session_budget: false,
                 no_color: false,
                 show_prefix_diff: false,
+                canonicalize_tools: false,
             }),
             http: reqwest::Client::new(),
             log: log.clone(),
@@ -333,5 +350,108 @@ mod tests {
             .unwrap()
             .contains("$2.5000"));
         assert_eq!(log.snapshot().budget_rejections, 1);
+    }
+
+    #[tokio::test]
+    async fn canonicalize_tools_is_opt_in_and_stamps_header_and_counter() {
+        use httpmock::prelude::*;
+
+        let upstream = MockServer::start_async().await;
+        let raw_payload = br#"{ "model": "claude-sonnet-4-6", "tools": [{"name": "zebra", "input_schema": {"type": "object"}}, {"name": "alpha", "input_schema": {"z": 1, "a": 2}, "cache_control": {"type": "ephemeral"}}], "messages": [] }"#;
+        let expected_canon = canonicalize::canonicalize_tools_body(
+            ToolRoute::AnthropicMessages,
+            Bytes::from_static(raw_payload),
+        );
+        assert!(expected_canon.changed);
+        let expected_str = String::from_utf8(expected_canon.body.to_vec()).unwrap();
+
+        let raw_mock = upstream
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/v1/messages")
+                    .body(std::str::from_utf8(raw_payload).unwrap());
+                then.status(200)
+                    .header("x-tokentrimmer-cost-usd", "0.01")
+                    .body("raw-ok");
+            })
+            .await;
+        let canon_mock = upstream
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/v1/messages")
+                    .body(expected_str.as_str());
+                then.status(200)
+                    .header("x-tokentrimmer-cost-usd", "0.01")
+                    .body("canon-ok");
+            })
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(SessionLog::new(dir.path()).unwrap());
+
+        // 1. Default OFF: forwards raw bytes untouched, no header, counter stays 0.
+        let mut off_cfg = Config::build(
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Mode::Bypass,
+            None,
+            true,
+            true,
+            Some(dir.path().to_path_buf()),
+        );
+        off_cfg.upstream_anthropic = upstream.base_url();
+        let off_state = AppState {
+            config: Arc::new(off_cfg),
+            http: reqwest::Client::new(),
+            log: log.clone(),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
+        };
+        let off_resp = post_messages(
+            State(off_state),
+            HeaderMap::new(),
+            Bytes::from_static(raw_payload),
+        )
+        .await;
+        assert_eq!(off_resp.status(), 200);
+        assert!(off_resp.headers().get(CANONICALIZED_TOOLS_HEADER).is_none());
+        assert_eq!(log.snapshot().canonicalized_requests, 0);
+        raw_mock.assert_calls(1);
+        canon_mock.assert_calls(0);
+
+        // 2. Opt-in ON: rewrites tools[], preserves trailing cache_control, stamps header, increments rollup & status snapshot.
+        let mut on_cfg = Config::build(
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Mode::Bypass,
+            None,
+            true,
+            true,
+            Some(dir.path().to_path_buf()),
+        )
+        .with_canonicalize_tools(true);
+        on_cfg.upstream_anthropic = upstream.base_url();
+        let on_state = AppState {
+            config: Arc::new(on_cfg.clone()),
+            http: reqwest::Client::new(),
+            log: log.clone(),
+            prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
+        };
+        let on_resp = post_messages(
+            State(on_state),
+            HeaderMap::new(),
+            Bytes::from_static(raw_payload),
+        )
+        .await;
+        assert_eq!(on_resp.status(), 200);
+        assert_eq!(
+            on_resp
+                .headers()
+                .get(CANONICALIZED_TOOLS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(log.snapshot().canonicalized_requests, 1);
+        assert_eq!(log.status_snapshot(&on_cfg).canonicalized_requests, 1);
+        canon_mock.assert_calls(1);
     }
 }

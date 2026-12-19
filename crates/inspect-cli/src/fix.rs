@@ -335,11 +335,27 @@ pub fn fix_paths_with_filter(
     opts: FixOptions,
     filter: Option<&RuleFilter>,
 ) -> anyhow::Result<FixReport> {
+    fix_paths_with_filter_and_ignore(paths, mode, opts, filter, None)
+}
+
+/// Like [`fix_paths_with_filter`], also excluding any file matching `ignore`
+/// from initial scanning, autofix patching, and post-fix re-scanning.
+pub fn fix_paths_with_filter_and_ignore(
+    paths: &[PathBuf],
+    mode: FixMode,
+    opts: FixOptions,
+    filter: Option<&RuleFilter>,
+    ignore: Option<&crate::config::PathIgnore>,
+) -> anyhow::Result<FixReport> {
     let engine = filter
         .filter(|f| !f.is_empty())
         .map(engine_with_filter)
         .unwrap_or_else(default_engine);
-    let initial_findings = scan_paths_dedup(&engine, paths);
+    let raw_initial = scan_paths_dedup(&engine, paths);
+    let initial_findings = match ignore {
+        Some(ign) => ign.filter_findings(raw_initial),
+        None => raw_initial,
+    };
 
     let mut by_file: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
     for finding in &initial_findings {
@@ -418,9 +434,13 @@ pub fn fix_paths_with_filter(
         }
     }
 
-    let remaining_findings = match mode {
+    let raw_remaining = match mode {
         FixMode::Apply => scan_paths_dedup(&engine, paths),
         FixMode::DryRun => rescan_in_memory(&initial_findings, &in_memory_fixed, filter),
+    };
+    let remaining_findings = match ignore {
+        Some(ign) => ign.filter_findings(raw_remaining),
+        None => raw_remaining,
     };
 
     Ok(FixReport {

@@ -56,11 +56,20 @@ async fn indexed_org_purge_is_scoped_and_fences_future_writes() {
         cache.get(&erased_request).await.unwrap(),
         Some(b"a".to_vec())
     );
+    let erased_neg = format!("neg:{erased_request}");
+    assert_eq!(
+        cache.get_pair(&erased_neg, &erased_request).await.unwrap(),
+        (None, Some(b"a".to_vec()))
+    );
 
     let progress = cache.purge_org(erased).await.unwrap();
     assert!(progress.complete);
     assert_eq!(progress.deleted, 2);
     assert_eq!(cache.get(&erased_request).await.unwrap(), None);
+    assert_eq!(
+        cache.get_pair(&erased_neg, &erased_request).await.unwrap(),
+        (None, None)
+    );
     assert_eq!(cache.get(&erased_transcript).await.unwrap(), None);
     assert_eq!(
         cache.get(&retained_request).await.unwrap(),
