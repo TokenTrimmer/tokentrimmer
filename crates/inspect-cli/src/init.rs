@@ -4,7 +4,7 @@
 //! - `.tokentrimmer/inspect.toml` (validated against [`crate::config::InspectConfig`])
 //! - `.tokentrimmer/budgets.toml` (validated against [`crate::budgets::BudgetFile`])
 //! - `.github/workflows/tokentrimmer-inspect.yml` (least-privilege permissions,
-//!   pinned `actions/checkout`, and prebuilt `inspect-v0.11.0` release guidance;
+//!   pinned `actions/checkout`, and prebuilt `inspect-v0.12.0` release guidance;
 //!   or lightweight native PR annotations with `--annotations-only`)
 //! - `.pre-commit-config.yaml` (when `--pre-commit` is passed; creates or
 //!   cleanly appends the pinned `tt-inspect` hook)
@@ -16,23 +16,23 @@ use std::path::{Path, PathBuf};
 
 /// Release tag advertised in the scaffolded GitHub Actions workflow and
 /// pre-commit hook config.
-pub const DEFAULT_RELEASE_TAG: &str = "inspect-v0.11.0";
+pub const DEFAULT_RELEASE_TAG: &str = "inspect-v0.12.0";
 
 /// Verified SHA-256 digest for `tt-inspect-linux-x86_64.tar.gz` on
 /// [`DEFAULT_RELEASE_TAG`] (for `ubuntu-latest` GitHub Actions runners).
 pub const DEFAULT_LINUX_RELEASE_SHA256: &str =
-    "07756ce433846c55e69f62e61bc49c3d7fe0e1c9aade983f2ccd7f085e7e0f5e";
+    "b887665dd9008a91296a416757c13cea0af4387bf7add87de84c7d3ea9f96301";
 
 /// Pinned `actions/checkout` commit SHA used in scaffolded workflows.
 pub const PINNED_CHECKOUT_ACTION: &str =
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
 
 /// Documented immutable TokenTrimmer repository commit SHA.
-pub const PINNED_COMMIT_SHA: &str = "cc53ded20fe839802e680f9df6bb4f4dbba2b20e";
+pub const PINNED_COMMIT_SHA: &str = "c7f2a83ba65a8df9e0680c9d7c49046724144b03";
 
 /// Documented immutable `TokenTrimmer/tokentrimmer/inspect-action` commit SHA.
 pub const PINNED_INSPECT_ACTION: &str =
-    "TokenTrimmer/tokentrimmer/inspect-action@cc53ded20fe839802e680f9df6bb4f4dbba2b20e";
+    "TokenTrimmer/tokentrimmer/inspect-action@c7f2a83ba65a8df9e0680c9d7c49046724144b03";
 
 const SKIP_DIRS: &[&str] = &["node_modules", "target", ".git", "dist", "build", ".venv"];
 
@@ -1056,11 +1056,11 @@ mod tests {
         assert!(!wf.contains("security-events: write"));
         assert!(wf.contains("fail-on-cost-increase: true"));
         assert!(wf.contains("changed-only: 'true'"));
-        assert!(wf.contains("release-tag: inspect-v0.11.0"));
+        assert!(wf.contains("release-tag: inspect-v0.12.0"));
         assert!(wf.contains(
-            "release-sha256: 07756ce433846c55e69f62e61bc49c3d7fe0e1c9aade983f2ccd7f085e7e0f5e"
+            "release-sha256: b887665dd9008a91296a416757c13cea0af4387bf7add87de84c7d3ea9f96301"
         ));
-        assert!(wf.contains("cc53ded20fe839802e680f9df6bb4f4dbba2b20e"));
+        assert!(wf.contains("c7f2a83ba65a8df9e0680c9d7c49046724144b03"));
         assert!(wf.contains("SHA256SUMS.txt"));
         assert!(wf.contains(PINNED_CHECKOUT_ACTION));
         assert!(wf.contains(PINNED_INSPECT_ACTION));

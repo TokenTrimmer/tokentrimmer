@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "cli_source_repository": "https://github.com/tokentrimmer/tokentrimmer",
-  "cli_source_revision": "cc53ded20fe839802e680f9df6bb4f4dbba2b20e",
+  "cli_source_revision": "c7f2a83ba65a8df9e0680c9d7c49046724144b03",
   "distribution_model": "locked_source_build",
   "signed_release_artifact": false
 }
