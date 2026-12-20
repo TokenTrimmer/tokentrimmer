@@ -1,4 +1,4 @@
-//! Plain-English 40-rule catalog and validated [`RuleFilter`] for Tier-1
+//! Plain-English 45-rule catalog and validated [`RuleFilter`] for Tier-1
 //! TokenTrimmer Inspect rules.
 //!
 //! Shared as the single source of truth across `tt-inspect`, `tt inspect`,
@@ -57,11 +57,11 @@ impl RuleMetadata {
     }
 }
 
-/// Deterministic catalog of all 40 shipped Tier-1 static-analysis rules,
+/// Deterministic catalog of all 45 shipped Tier-1 static-analysis rules,
 /// grouped by category and ordered by severity then rule ID.
 const RULE_CATALOG: &[RuleMetadata] = &[
     // -----------------------------------------------------------------------
-    // Prompt Cache (20 rules)
+    // Prompt Cache (21 rules)
     // -----------------------------------------------------------------------
     RuleMetadata {
         id: "cache-anthropic-ttl-order-invalid",
@@ -105,11 +105,11 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         category: "Prompt Cache",
         severity: Severity::High,
         languages: LANGS_CODE,
-        autofixable: false,
+        autofixable: true,
         autofix_note: None,
         what_it_catches: "OpenAI calls that embed a per-request ID, UUID, trace ID, or timestamp inside prompt_cache_key.",
         why_it_costs_money: "OpenAI uses prompt_cache_key to route shared prefixes to the same cache shard. Putting a unique value in the key gives every request its own cold shard and drops prompt-cache hit rates near 0%, billing full input price every time.",
-        how_to_fix: "Replace the dynamic value in prompt_cache_key with a stable kebab-case identifier shared by requests that reuse the same system prompt and tools (for example, \"support-triage-v1\").",
+        how_to_fix: "Replace the dynamic value in prompt_cache_key with a stable kebab-case identifier shared by requests that reuse the same system prompt and tools (for example, \"support-triage-v1\"), or run `tt-inspect . --only cache-openai-volatile-prompt-cache-key --fix`.",
     },
     RuleMetadata {
         id: "lib-anthropic-sdk-no-cache-control",
@@ -244,16 +244,28 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         how_to_fix: "Trim verbose tool descriptions, load only task-relevant tools per step, and add prompt caching (such as Anthropic cache_control) on the static tool prefix.",
     },
     RuleMetadata {
-        id: "prompt-dynamic-prefix-breaks-cache",
-        title: "Dynamic Value at Start of Prompt",
+        id: "mcp-unfiltered-list-tools-passthrough",
+        title: "Unfiltered MCP list_tools() Passthrough",
         category: "Prompt Cache",
         severity: Severity::Medium,
         languages: LANGS_CODE,
         autofixable: false,
         autofix_note: None,
+        what_it_catches: "LLM calls passing tools directly from an MCP client's list_tools() or listTools() response without filtering, slicing, or selecting relevant tools.",
+        why_it_costs_money: "Forwarding every tool exposed by an MCP server injects thousands of schema tokens into every turn and churns the tool prefix whenever server tools change, eroding prompt-cache savings and tool accuracy.",
+        how_to_fix: "Filter MCP tools through an explicit allowlist or task-scoped tool selector before passing them to the LLM, and keep the selected tool list sorted deterministically.",
+    },
+    RuleMetadata {
+        id: "prompt-dynamic-prefix-breaks-cache",
+        title: "Dynamic Value at Start of Prompt",
+        category: "Prompt Cache",
+        severity: Severity::Medium,
+        languages: LANGS_CODE,
+        autofixable: true,
+        autofix_note: None,
         what_it_catches: "System or prompt strings whose opening characters interpolate a changing value such as a timestamp, UUID, request ID, or Date.now()/datetime.now() call.",
         why_it_costs_money: "Provider prompt caches hash from byte 0 of the prompt. Putting a changing value at the start busts the cache for the entire prompt on every single request, wiping out 50% to 90% cached-input discounts.",
-        how_to_fix: "Move dynamic timestamps, user IDs, and per-request context to the end of the prompt or into the user message so the leading prefix stays identical across calls.",
+        how_to_fix: "Move dynamic timestamps, user IDs, and per-request context to the end of the prompt or into the user message so the leading prefix stays identical across calls, or run `tt-inspect . --only prompt-dynamic-prefix-breaks-cache --fix`.",
     },
     RuleMetadata {
         id: "prompt-verbose-few-shot",
@@ -304,7 +316,7 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         how_to_fix: "Add a stable, static prompt_cache_key string for this prompt family, or run `tt-inspect . --only cache-openai-prompt-cache-key-missing --fix`.",
     },
     // -----------------------------------------------------------------------
-    // Agent Loops (5 rules)
+    // Agent Loops (7 rules)
     // -----------------------------------------------------------------------
     RuleMetadata {
         id: "agent-no-termination-condition",
@@ -331,6 +343,18 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         how_to_fix: "Add a max-step cap, exponential backoff on transient errors, and a circuit breaker that stops or escalates after repeated identical tool calls or consecutive failures.",
     },
     RuleMetadata {
+        id: "agent-sdk-unbounded-turns-or-budget",
+        title: "Agent SDK Unbounded Turns or Spend Budget",
+        category: "Agent Loops",
+        severity: Severity::High,
+        languages: LANGS_CODE,
+        autofixable: false,
+        autofix_note: None,
+        what_it_catches: "Claude Agent SDK ClaudeAgentOptions/query, OpenAI Agents SDK Runner.run/run, and CrewAI Agent calls that omit turn/iteration/budget caps or set excessive literal limits (> 50 turns or > 25 CrewAI iterations).",
+        why_it_costs_money: "Autonomous agent runners replay the growing conversation transcript on every turn. Without a turn ceiling or dollar budget cap, a single stuck task can execute dozens of full-context calls and run up steep unexpected bills.",
+        how_to_fix: "Set an explicit turn and budget bound such as max_turns/maxTurns <= 50 (plus max_budget_usd/maxBudgetUsd on Claude Agent SDK) or max_iter <= 25 on CrewAI Agent.",
+    },
+    RuleMetadata {
         id: "conversation-unbounded-history",
         title: "Unbounded Conversation History",
         category: "Agent Loops",
@@ -355,6 +379,18 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         how_to_fix: "Cap LangGraph recursion_limit to <= 25 and set AgentExecutor max_iterations=15 (or maxIterations: 15), or run `tt-inspect . --only langgraph-recursion-limit-unbounded --fix`.",
     },
     RuleMetadata {
+        id: "openai-responses-unbounded-tool-calls",
+        title: "OpenAI Responses API Unbounded Tool Calls",
+        category: "Agent Loops",
+        severity: Severity::High,
+        languages: LANGS_CODE,
+        autofixable: true,
+        autofix_note: None,
+        what_it_catches: "OpenAI responses.create calls passing non-empty tools without max_tool_calls (or with nullish or literal max_tool_calls > 25).",
+        why_it_costs_money: "Built-in and function tools in the OpenAI Responses API can chain many sequential tool calls inside one request, multiplying billed tool fees and growing input context on every step.",
+        how_to_fix: "Set an explicit max_tool_calls ceiling (such as max_tool_calls=10 or <= 25), or run `tt-inspect . --only openai-responses-unbounded-tool-calls --fix`.",
+    },
+    RuleMetadata {
         id: "vercel-ai-unbounded-tool-steps",
         title: "Vercel AI SDK Unbounded Tool Steps",
         category: "Agent Loops",
@@ -367,8 +403,20 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         how_to_fix: "Set an explicit maxSteps cap (such as maxSteps: 10) or a stopWhen condition, or run `tt-inspect . --only vercel-ai-unbounded-tool-steps --fix`.",
     },
     // -----------------------------------------------------------------------
-    // Model Routing (6 rules)
+    // Model Routing (8 rules)
     // -----------------------------------------------------------------------
+    RuleMetadata {
+        id: "anthropic-effort-max-or-high",
+        title: "Anthropic Effort Set to High or Max",
+        category: "Model Routing",
+        severity: Severity::Medium,
+        languages: LANGS_CODE,
+        autofixable: true,
+        autofix_note: None,
+        what_it_catches: "Anthropic messages.create, messages.stream, or beta.messages.create calls setting inline output_config.effort to \"high\" or \"max\".",
+        why_it_costs_money: "High and max effort levels tell Claude to spend far more internal reasoning and output tokens on every request, raising per-call output bills and tail latency even for routine prompts.",
+        how_to_fix: "Lower output_config.effort to \"medium\" (or \"low\" for straightforward tasks) unless benchmarks show high or max effort is necessary, or run `tt-inspect . --only anthropic-effort-max-or-high --fix`.",
+    },
     RuleMetadata {
         id: "model-deprecated",
         title: "Deprecated or Legacy Model ID",
@@ -428,6 +476,18 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         what_it_catches: "Anthropic thinking.budget_tokens or Gemini thinking_budget / thinkingBudget literals set to 16,000 tokens or higher.",
         why_it_costs_money: "Thinking tokens are billed as output tokens. A 16k+ token thinking budget lets every single request burn large amounts of expensive output spend before the visible answer even starts.",
         how_to_fix: "Lower budget_tokens / thinking_budget to a tighter ceiling (such as 4,096 to 8,192 tokens) for standard tasks, or run `tt-inspect . --only model-thinking-budget-excessive --fix`.",
+    },
+    RuleMetadata {
+        id: "openai-web-search-high-context-size",
+        title: "OpenAI Web Search Context Size Set to High",
+        category: "Model Routing",
+        severity: Severity::Medium,
+        languages: LANGS_CODE,
+        autofixable: true,
+        autofix_note: None,
+        what_it_catches: "OpenAI web_search / web_search_preview tool definitions or Chat Completions web_search_options setting literal search_context_size to \"high\".",
+        why_it_costs_money: "High web-search context size injects substantially larger search excerpts into the prompt and incurs higher per-call web-search pricing than \"medium\" or \"low\".",
+        how_to_fix: "Set search_context_size to \"medium\" (or \"low\" for simple lookups), or run `tt-inspect . --only openai-web-search-high-context-size --fix`.",
     },
     RuleMetadata {
         id: "raw-document-to-vision-model",
@@ -557,7 +617,7 @@ const RULE_CATALOG: &[RuleMetadata] = &[
     },
 ];
 
-/// Return metadata for all 40 shipped Tier-1 rules in deterministic order.
+/// Return metadata for all 45 shipped Tier-1 rules in deterministic order.
 #[must_use]
 pub fn rule_catalog() -> &'static [RuleMetadata] {
     RULE_CATALOG
@@ -775,7 +835,7 @@ mod tests {
         let catalog = rule_catalog();
         let rules = all_rules();
 
-        assert_eq!(catalog.len(), 40, "expected exactly 40 catalog rules");
+        assert_eq!(catalog.len(), 45, "expected exactly 45 catalog rules");
         assert_eq!(
             catalog.len(),
             rules.len(),
@@ -884,7 +944,7 @@ mod tests {
             autofix_count,
             tt_inspect_core::output::AUTOFIXABLE_RULE_IDS.len()
         );
-        assert_eq!(autofix_count, 20);
+        assert_eq!(autofix_count, 25);
 
         let no_max = lookup_rule("output-no-max-tokens").expect("output-no-max-tokens exists");
         assert!(!no_max.autofixable);
@@ -927,7 +987,7 @@ mod tests {
     fn rule_filter_splits_commas_dedups_validates_and_filters() {
         let empty = RuleFilter::new(vec![], vec![]).unwrap();
         assert!(empty.is_empty());
-        assert_eq!(empty.filter_rules(all_rules()).len(), 40);
+        assert_eq!(empty.filter_rules(all_rules()).len(), 45);
 
         let only = RuleFilter::new(
             vec![
@@ -956,7 +1016,7 @@ mod tests {
         assert!(!exclude.matches("config-no-agents-md"));
         assert!(!exclude.matches("output-no-max-tokens"));
         assert!(exclude.matches("model-deprecated"));
-        assert_eq!(exclude.filter_rules(all_rules()).len(), 38);
+        assert_eq!(exclude.filter_rules(all_rules()).len(), 43);
 
         let combo = RuleFilter::new(
             vec!["model-deprecated,output-n-greater-than-one".into()],
@@ -993,7 +1053,7 @@ mod tests {
             "expected empty active set error: {empty_set_err}"
         );
 
-        // Excluding all 40 rules -> fail closed.
+        // Excluding all 45 rules -> fail closed.
         let all_ids: Vec<String> = rule_catalog().iter().map(|r| r.id.to_string()).collect();
         let all_excluded_err = RuleFilter::new(vec![], all_ids).unwrap_err();
         assert!(

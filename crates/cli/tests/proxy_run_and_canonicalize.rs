@@ -12,8 +12,8 @@ use tt_cli::proxy::{
     canonicalize::{canonicalize_tools_body, ToolRoute, CANONICALIZED_TOOLS_HEADER},
     config::{Config, Mode},
     listener::spawn_bound,
-    run::run_with_config,
-    session::ProxyStatusSnapshot,
+    run::{run_with_config, run_with_config_and_summary},
+    session::{ProxyStatusSnapshot, RunSummaryJson},
 };
 
 fn tt_bin() -> &'static str {
@@ -361,4 +361,279 @@ fail_on = "none"
     let nocfg_stdout = String::from_utf8_lossy(&nocfg.stdout);
     assert!(nocfg_stdout.contains("skip.py"));
     assert!(nocfg_stdout.contains("model-deprecated"));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn proxy_run_trace_out_summary_json_and_proxy_analyze_end_to_end() {
+    let upstream = MockServer::start_async().await;
+    let body_turn1 = serde_json::json!({
+        "id": "msg_1",
+        "type": "message",
+        "model": "claude-sonnet-4-6",
+        "usage": {
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 4000
+        }
+    })
+    .to_string();
+    let body_turn2 = serde_json::json!({
+        "id": "msg_2",
+        "type": "message",
+        "model": "claude-sonnet-4-6",
+        "usage": {
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "cache_read_input_tokens": 200,
+            "cache_creation_input_tokens": 4100
+        }
+    })
+    .to_string();
+
+    let _m1 = upstream
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/v1/messages")
+                .body_includes("2026-12-20T01:00:00Z");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(&body_turn1);
+        })
+        .await;
+    let _m2 = upstream
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/v1/messages")
+                .body_includes("2026-12-20T01:01:00Z");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(&body_turn2);
+        })
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let trace_path = tmp.path().join("artifacts/trace.jsonl");
+    let summary_path = tmp.path().join("artifacts/summary.json");
+
+    let mut cfg = Config::build(
+        0,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Mode::Bypass,
+        None,
+        true,
+        true,
+        Some(tmp.path().join("sessions")),
+    )
+    .with_canonicalize_tools(true)
+    .with_trace_out(Some(trace_path.clone()));
+    cfg.upstream_anthropic = upstream.base_url();
+
+    let script = r#"
+        set -e
+        curl -sS --noproxy '*' -o /dev/null \
+            -H 'content-type: application/json' \
+            -d '{"model":"claude-sonnet-4-6","system":"SECRET_PROMPT_NEVER_DISK\nTime: 2026-12-20T01:00:00Z","tools":[{"name":"z"},{"name":"a","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hi"}]}' \
+            "$ANTHROPIC_BASE_URL/v1/messages"
+        curl -sS --noproxy '*' -o /dev/null \
+            -H 'content-type: application/json' \
+            -d '{"model":"claude-sonnet-4-6","system":"SECRET_PROMPT_NEVER_DISK\nTime: 2026-12-20T01:01:00Z","tools":[{"name":"z"},{"name":"a","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}' \
+            "$ANTHROPIC_BASE_URL/v1/messages"
+        exit 7
+    "#;
+    let command = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+
+    let outcome = run_with_config_and_summary(cfg, &command, false, Some(&summary_path))
+        .await
+        .expect("run_with_config_and_summary succeeds");
+    assert_eq!(outcome.exit_code, 7);
+    assert_eq!(outcome.rollup.requests, 2);
+    assert_eq!(outcome.rollup.canonicalized_requests, 2);
+    assert_eq!(outcome.rollup.provider_cache_thrash_events, 1);
+
+    // Trace JSONL exists, has 2 lines, and NEVER contains prompt bodies.
+    let trace_body = std::fs::read_to_string(&trace_path).expect("trace file written");
+    assert_eq!(trace_body.lines().count(), 2);
+    assert!(!trace_body.contains("SECRET_PROMPT_NEVER_DISK"));
+    assert!(trace_body.contains("\"canonicalized_tools\":true"));
+    assert!(trace_body.contains("\"cache_miss_cause\":\"system_volatile_line\""));
+
+    // Summary JSON was written BEFORE exit-code propagation and parses cleanly.
+    let summary_body = std::fs::read_to_string(&summary_path).expect("summary json written");
+    assert!(!summary_body.contains("SECRET_PROMPT_NEVER_DISK"));
+    let summary: RunSummaryJson = serde_json::from_str(&summary_body).unwrap();
+    assert_eq!(summary.exit_code, 7);
+    assert_eq!(summary.requests, 2);
+    assert_eq!(summary.canonicalized_requests, 2);
+    assert_eq!(summary.thrash_events, 1);
+    assert_eq!(
+        summary.top_miss_cause.as_deref(),
+        Some("system_volatile_line")
+    );
+    assert_eq!(
+        summary.trace_path.as_deref(),
+        Some(trace_path.to_str().unwrap())
+    );
+
+    // `tt proxy analyze <trace> --format json` succeeds with clean JSON stdout (no tracing).
+    let analyze_ok = Command::new(tt_bin())
+        .args([
+            "proxy",
+            "analyze",
+            trace_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "--max-cost-usd",
+            "10.0",
+        ])
+        .output()
+        .expect("run tt proxy analyze");
+    assert!(
+        analyze_ok.status.success(),
+        "stderr = {}",
+        String::from_utf8_lossy(&analyze_ok.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&analyze_ok.stdout).expect("stdout must be clean JSON");
+    assert_eq!(parsed["total_requests"], 2);
+    assert_eq!(parsed["thrash_events"], 1);
+    assert_eq!(parsed["canonicalized_requests"], 2);
+    assert_eq!(
+        parsed["cache_miss_causes"][0]["cause"],
+        "system_volatile_line"
+    );
+
+    // `--fail-on-thrash` exits non-zero with clear stderr message.
+    let analyze_thrash_fail = Command::new(tt_bin())
+        .args([
+            "proxy",
+            "analyze",
+            trace_path.to_str().unwrap(),
+            "--format",
+            "markdown",
+            "--fail-on-thrash",
+        ])
+        .output()
+        .expect("run tt proxy analyze --fail-on-thrash");
+    assert!(!analyze_thrash_fail.status.success());
+    let fail_stderr = String::from_utf8_lossy(&analyze_thrash_fail.stderr);
+    assert!(
+        fail_stderr.contains("--fail-on-thrash"),
+        "stderr = {fail_stderr}"
+    );
+    let fail_stdout = String::from_utf8_lossy(&analyze_thrash_fail.stdout);
+    assert!(fail_stdout.contains("Changing text inside the system prompt"));
+
+    // `--max-cost-usd 0.0001` exits non-zero with clear stderr message.
+    let analyze_cost_fail = Command::new(tt_bin())
+        .args([
+            "proxy",
+            "analyze",
+            trace_path.to_str().unwrap(),
+            "--max-cost-usd",
+            "0.0001",
+        ])
+        .output()
+        .expect("run tt proxy analyze --max-cost-usd");
+    assert!(!analyze_cost_fail.status.success());
+    let cost_stderr = String::from_utf8_lossy(&analyze_cost_fail.stderr);
+    assert!(
+        cost_stderr.contains("--max-cost-usd"),
+        "stderr = {cost_stderr}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn tt_proxy_run_cli_writes_summary_json_before_propagating_nonzero_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trace_path = tmp.path().join("cli_trace.jsonl");
+    let summary_path = tmp.path().join("cli_summary.json");
+
+    let out = Command::new(tt_bin())
+        .args([
+            "proxy",
+            "run",
+            "--mode",
+            "bypass",
+            "--session-log",
+            tmp.path().join("sessions").to_str().unwrap(),
+            "--trace-out",
+            trace_path.to_str().unwrap(),
+            "--summary-json",
+            summary_path.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo ok-out; exit 13",
+        ])
+        .env_remove("TT_API_KEY")
+        .output()
+        .expect("spawn tt proxy run");
+
+    assert_eq!(out.status.code(), Some(13));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok-out\n");
+    assert!(trace_path.exists());
+    let summary: RunSummaryJson =
+        serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+    assert_eq!(summary.exit_code, 13);
+    assert_eq!(summary.requests, 0);
+    assert_eq!(
+        summary.trace_path.as_deref(),
+        Some(trace_path.to_str().unwrap())
+    );
+}
+
+#[test]
+fn tt_inspect_init_cli_scaffolds_configs_and_annotations_only_workflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+
+    let out = Command::new(tt_bin())
+        .args([
+            "inspect",
+            "init",
+            "--path",
+            tmp.path().to_str().unwrap(),
+            "--provider",
+            "anthropic",
+            "--annotations-only",
+        ])
+        .output()
+        .expect("run tt inspect init");
+
+    assert!(
+        out.status.success(),
+        "stderr = {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("TokenTrimmer Inspect init"),
+        "stdout = {stdout}"
+    );
+    assert!(
+        stdout.contains(".tokentrimmer/inspect.toml"),
+        "stdout = {stdout}"
+    );
+    assert!(
+        stdout.contains(".tokentrimmer/budgets.toml"),
+        "stdout = {stdout}"
+    );
+    assert!(!stdout.contains("tracing initialized"), "stdout = {stdout}");
+
+    // Doctor's repo config check validates both scaffolded files cleanly.
+    let report = tt_cli::doctor::inspect_repo_config(tmp.path());
+    assert!(!report.has_errors(), "report = {report:?}");
+
+    let wf = std::fs::read_to_string(
+        tmp.path()
+            .join(".github/workflows/tokentrimmer-inspect.yml"),
+    )
+    .unwrap();
+    assert!(wf.contains("contents: read"));
+    assert!(!wf.contains("security-events: write"));
+    assert!(!wf.contains("TokenTrimmer/tokentrimmer/inspect-action"));
+    assert!(wf.contains("tt-inspect . --format github --changed-only"));
 }

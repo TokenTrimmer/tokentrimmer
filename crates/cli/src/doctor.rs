@@ -180,6 +180,9 @@ pub async fn run() -> anyhow::Result<()> {
     // ── 8. Today's local `tt proxy` session prompt-cache health ────────────
     check_today_session_cache_health();
 
+    // ── 9. Repo `.tokentrimmer/{inspect,budgets}.toml` config check ────────
+    failures += check_repo_inspect_config();
+
     println!();
     if failures == 0 {
         ui::success("All checks passed.");
@@ -784,6 +787,226 @@ fn check_today_session_cache_health() {
     }
 }
 
+// ── 9. Repo `.tokentrimmer/{inspect,budgets}.toml` validation ───────────────
+
+const DEFAULT_BUDGETS_REL_PATH: &str = ".tokentrimmer/budgets.toml";
+
+/// Validation state of a single repository config file discovered by `tt doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoConfigState {
+    Absent,
+    Valid {
+        path: PathBuf,
+        detail: String,
+    },
+    Invalid {
+        path: Option<PathBuf>,
+        error: String,
+    },
+}
+
+/// Combined validation report for `.tokentrimmer/inspect.toml` and
+/// `.tokentrimmer/budgets.toml` in the current repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoInspectConfigReport {
+    pub inspect_toml: RepoConfigState,
+    pub budgets_toml: RepoConfigState,
+}
+
+impl RepoInspectConfigReport {
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        matches!(self.inspect_toml, RepoConfigState::Invalid { .. })
+            || matches!(self.budgets_toml, RepoConfigState::Invalid { .. })
+    }
+
+    #[must_use]
+    pub fn error_count(&self) -> usize {
+        usize::from(matches!(self.inspect_toml, RepoConfigState::Invalid { .. }))
+            + usize::from(matches!(self.budgets_toml, RepoConfigState::Invalid { .. }))
+    }
+}
+
+/// Walk up from `start` looking for `.tokentrimmer/budgets.toml`, stopping at
+/// the repository `.git` boundary (matching `tt_inspect_cli::config::discover_config_path`).
+#[must_use]
+pub fn discover_budgets_path(start: &Path) -> Option<PathBuf> {
+    let abs = if start.is_absolute() {
+        start.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(start)
+    } else {
+        start.to_path_buf()
+    };
+    let start_dir = if abs.is_dir() {
+        abs
+    } else {
+        abs.parent().unwrap_or(&abs).to_path_buf()
+    };
+    let canonical_start = std::fs::canonicalize(&start_dir).unwrap_or(start_dir);
+    for dir in canonical_start.ancestors() {
+        let candidate = dir.join(DEFAULT_BUDGETS_REL_PATH);
+        if candidate.exists() || candidate.symlink_metadata().is_ok() {
+            return Some(candidate);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
+/// Pure/offline check validating discovered `.tokentrimmer/inspect.toml` (via
+/// `tt_inspect_cli::config::load_for_paths`) and `.tokentrimmer/budgets.toml`
+/// (via `tt_inspect_cli::budgets::BudgetFile`).
+#[must_use]
+pub fn inspect_repo_config(start_dir: &Path) -> RepoInspectConfigReport {
+    let scan_paths = vec![start_dir.to_path_buf()];
+    let inspect_toml = match tt_inspect_cli::config::load_for_paths(&scan_paths, None, false) {
+        Ok(Some(loaded)) => {
+            let mut parts = Vec::new();
+            if let Some(fail_on) = loaded.config.fail_on.as_deref() {
+                parts.push(format!("fail_on={fail_on}"));
+            }
+            if let Some(only) = loaded.config.only.as_ref() {
+                parts.push(format!("only={}", only.len()));
+            }
+            if let Some(exclude) = loaded.config.exclude.as_ref() {
+                parts.push(format!("exclude={}", exclude.len()));
+            }
+            if let Some(ignore) = loaded.config.ignore_paths.as_ref() {
+                parts.push(format!("ignore_paths={}", ignore.len()));
+            }
+            let detail = if parts.is_empty() {
+                "valid".to_string()
+            } else {
+                parts.join(", ")
+            };
+            RepoConfigState::Valid {
+                path: loaded.path,
+                detail,
+            }
+        }
+        Ok(None) => RepoConfigState::Absent,
+        Err(err) => RepoConfigState::Invalid {
+            path: tt_inspect_cli::config::discover_config_path(start_dir),
+            error: err.to_string(),
+        },
+    };
+
+    let budgets_toml = match discover_budgets_path(start_dir) {
+        None => RepoConfigState::Absent,
+        Some(path) => match tt_inspect_cli::budgets::BudgetFile::load(&path) {
+            Ok(budgets) => {
+                let mut invalid_msg: Option<String> = None;
+                if let Some(ref g) = budgets.global {
+                    if !g.max_pr_delta_usd.is_finite() || g.max_pr_delta_usd < 0.0 {
+                        invalid_msg = Some(format!(
+                            "invalid [global].max_pr_delta_usd={} (must be finite and >= 0.0)",
+                            g.max_pr_delta_usd
+                        ));
+                    }
+                }
+                if invalid_msg.is_none() {
+                    for (glob, gb) in &budgets.globs {
+                        if !gb.max_call_usd.is_finite() || gb.max_call_usd < 0.0 {
+                            invalid_msg = Some(format!(
+                                "invalid [globs.\"{glob}\"].max_call_usd={} (must be finite and >= 0.0)",
+                                gb.max_call_usd
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = invalid_msg {
+                    RepoConfigState::Invalid {
+                        path: Some(path),
+                        error,
+                    }
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(ref g) = budgets.global {
+                        let mode = if g.warn_only { "warn_only" } else { "enforced" };
+                        parts.push(format!("max_pr_delta=${:.2} ({mode})", g.max_pr_delta_usd));
+                    }
+                    if !budgets.globs.is_empty() {
+                        parts.push(format!("{} glob cap(s)", budgets.globs.len()));
+                    }
+                    let detail = if parts.is_empty() {
+                        "valid (empty)".to_string()
+                    } else {
+                        parts.join(", ")
+                    };
+                    RepoConfigState::Valid { path, detail }
+                }
+            }
+            Err(err) => RepoConfigState::Invalid {
+                path: Some(path),
+                error: err.to_string(),
+            },
+        },
+    };
+
+    RepoInspectConfigReport {
+        inspect_toml,
+        budgets_toml,
+    }
+}
+
+fn check_repo_inspect_config() -> usize {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let report = inspect_repo_config(&cwd);
+
+    if matches!(report.inspect_toml, RepoConfigState::Absent)
+        && matches!(report.budgets_toml, RepoConfigState::Absent)
+    {
+        ui::note(
+            "config:  no .tokentrimmer/inspect.toml or .tokentrimmer/budgets.toml found in this repo (run `tt inspect init` to scaffold)",
+        );
+        return 0;
+    }
+
+    match &report.inspect_toml {
+        RepoConfigState::Valid { path, detail } => {
+            ui::ok(&format!("config:  {} valid ({detail})", path.display()))
+        }
+        RepoConfigState::Invalid { path, error } => {
+            let label = path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ".tokentrimmer/inspect.toml".to_string());
+            ui::error(&format!("config:  {label} is invalid: {error}"));
+            ui::note(
+                "  fix: repair TOML syntax/fields or unknown rule IDs (run `tt inspect --list-rules` or regenerate with `tt inspect init --force`).",
+            );
+        }
+        RepoConfigState::Absent => ui::note(
+            "config:  .tokentrimmer/inspect.toml not found (run `tt inspect init` to scaffold)",
+        ),
+    }
+
+    match &report.budgets_toml {
+        RepoConfigState::Valid { path, detail } => {
+            ui::ok(&format!("config:  {} valid ({detail})", path.display()))
+        }
+        RepoConfigState::Invalid { path, error } => {
+            let label = path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ".tokentrimmer/budgets.toml".to_string());
+            ui::error(&format!("config:  {label} is invalid: {error}"));
+            ui::note(
+                "  fix: repair `.tokentrimmer/budgets.toml` strict schema keys (`[global].max_pr_delta_usd`, `[globs.\"<pattern>\"].max_call_usd`) or regenerate with `tt inspect init --force`.",
+            );
+        }
+        RepoConfigState::Absent => ui::note(
+            "config:  .tokentrimmer/budgets.toml not found (run `tt inspect init` to scaffold)",
+        ),
+    }
+
+    report.error_count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,6 +1292,8 @@ mod tests {
             cache_write_surcharge_usd: None,
             cache_miss_cause: None,
             first_divergent_section: None,
+            canonicalized_tools: None,
+            budget_rejected: None,
         })
         .unwrap();
 
@@ -1145,5 +1370,89 @@ mod tests {
         let non_tt_msg = format_proxy_env_entry_with_status(&non_tt_entry, non_tt_status.as_ref());
         assert!(!non_tt_msg.contains("live:"), "msg = {non_tt_msg}");
         assert!(non_tt_msg.contains("reachable"), "msg = {non_tt_msg}");
+    }
+
+    #[test]
+    fn repo_inspect_config_check_handles_absent_valid_and_invalid_configs() {
+        // 1. Absent configs inside a git-bounded repo pass cleanly with zero errors.
+        let absent_repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(absent_repo.path().join(".git")).unwrap();
+        let nested = absent_repo.path().join("src/api");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let absent = inspect_repo_config(&nested);
+        assert_eq!(absent.inspect_toml, RepoConfigState::Absent);
+        assert_eq!(absent.budgets_toml, RepoConfigState::Absent);
+        assert!(!absent.has_errors());
+        assert_eq!(absent.error_count(), 0);
+
+        // 2. Valid inspect.toml and budgets.toml discovered from nested dir pass cleanly.
+        let valid_repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(valid_repo.path().join(".git")).unwrap();
+        std::fs::create_dir_all(valid_repo.path().join(".tokentrimmer")).unwrap();
+        let valid_nested = valid_repo.path().join("src/handlers");
+        std::fs::create_dir_all(&valid_nested).unwrap();
+        std::fs::write(
+            valid_repo.path().join(".tokentrimmer/inspect.toml"),
+            "fail_on = \"high\"\nexclude = [\"output-no-max-tokens\"]\nignore_paths = [\"tests/**\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            valid_repo.path().join(".tokentrimmer/budgets.toml"),
+            "[global]\nmax_pr_delta_usd = 5.0\n\n[globs.\"src/**\"]\nmax_call_usd = 0.25\n",
+        )
+        .unwrap();
+
+        let valid = inspect_repo_config(&valid_nested);
+        assert!(!valid.has_errors());
+        assert_eq!(valid.error_count(), 0);
+        match valid.inspect_toml {
+            RepoConfigState::Valid { ref detail, .. } => {
+                assert!(detail.contains("fail_on=high"), "detail = {detail}");
+                assert!(detail.contains("exclude=1"), "detail = {detail}");
+            }
+            other => panic!("expected Valid inspect.toml, got {other:?}"),
+        }
+        match valid.budgets_toml {
+            RepoConfigState::Valid { ref detail, .. } => {
+                assert!(detail.contains("max_pr_delta=$5.00"), "detail = {detail}");
+                assert!(detail.contains("1 glob cap(s)"), "detail = {detail}");
+            }
+            other => panic!("expected Valid budgets.toml, got {other:?}"),
+        }
+
+        // 3. Invalid inspect.toml (unknown rule ID) and invalid budgets.toml (unknown key) fail clearly.
+        let broken_repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(broken_repo.path().join(".git")).unwrap();
+        std::fs::create_dir_all(broken_repo.path().join(".tokentrimmer")).unwrap();
+        std::fs::write(
+            broken_repo.path().join(".tokentrimmer/inspect.toml"),
+            "only = [\"model-deprected\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            broken_repo.path().join(".tokentrimmer/budgets.toml"),
+            "[global]\nunknown_budget_key = 1.0\n",
+        )
+        .unwrap();
+
+        let broken = inspect_repo_config(broken_repo.path());
+        assert!(broken.has_errors());
+        assert_eq!(broken.error_count(), 2);
+        match broken.inspect_toml {
+            RepoConfigState::Invalid { ref error, .. } => {
+                assert!(
+                    error.contains("did you mean 'model-deprecated'?"),
+                    "error = {error}"
+                );
+            }
+            other => panic!("expected Invalid inspect.toml, got {other:?}"),
+        }
+        match broken.budgets_toml {
+            RepoConfigState::Invalid { ref error, .. } => {
+                assert!(error.contains("unknown field"), "error = {error}");
+            }
+            other => panic!("expected Invalid budgets.toml, got {other:?}"),
+        }
     }
 }

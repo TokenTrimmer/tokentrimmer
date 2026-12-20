@@ -105,6 +105,7 @@ pub async fn post_models(
                 request_model,
                 None,
                 prefix_snapshot,
+                false,
             );
             (resp.status, response_headers, body).into_response()
         }
@@ -365,6 +366,8 @@ mod tests {
             cache_write_surcharge_usd: None,
             cache_miss_cause: None,
             first_divergent_section: None,
+            canonicalized_tools: None,
+            budget_rejected: None,
         })
         .unwrap();
 

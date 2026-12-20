@@ -1015,3 +1015,187 @@ async fn l2_hit_degraded_judge_verdict_evicts_the_served_entry() {
         "the judge model must be called once"
     );
 }
+
+/// Wrapper around [`InMemoryL2Cache`] that blocks `bump_hit_count` until a
+/// test-controlled [`tokio::sync::Notify`] fires, proving L2 hit responses do
+/// not block on the `UPDATE cache_entries SET hit_count = hit_count + 1` RTT.
+struct GatedBumpL2Cache {
+    inner: InMemoryL2Cache,
+    bump_started: Arc<tokio::sync::Notify>,
+    allow_bump_finish: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl L2Cache for GatedBumpL2Cache {
+    async fn insert(&self, entry: CacheEntry) -> Result<(), tt_cache::CacheError> {
+        self.inner.insert(entry).await
+    }
+
+    async fn lookup(
+        &self,
+        org_id: Uuid,
+        query_embedding: &[f32],
+        threshold: f32,
+        chat_model: &str,
+        embedding_model: &str,
+    ) -> Result<Option<(CacheEntry, f32)>, tt_cache::CacheError> {
+        self.inner
+            .lookup(
+                org_id,
+                query_embedding,
+                threshold,
+                chat_model,
+                embedding_model,
+            )
+            .await
+    }
+
+    async fn bump_hit_count(&self, id: Uuid) -> Result<(), tt_cache::CacheError> {
+        self.bump_started.notify_one();
+        self.allow_bump_finish.notified().await;
+        self.inner.bump_hit_count(id).await
+    }
+
+    async fn evict(&self, id: Uuid) -> Result<(), tt_cache::CacheError> {
+        self.inner.evict(id).await
+    }
+
+    async fn record_judge_verdict(
+        &self,
+        id: Uuid,
+        score: Option<f32>,
+        verdict: &str,
+        band: tt_cache::JudgeBand,
+    ) -> Result<tt_cache::JudgeRecordOutcome, tt_cache::CacheError> {
+        self.inner
+            .record_judge_verdict(id, score, verdict, band)
+            .await
+    }
+
+    async fn analyze_dedup(
+        &self,
+        org_id: Uuid,
+    ) -> Result<tt_cache::DedupReport, tt_cache::CacheError> {
+        self.inner.analyze_dedup(org_id).await
+    }
+}
+
+#[tokio::test]
+async fn l2_hit_bump_hit_count_is_non_blocking_and_tracked() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(CountingProvider {
+        calls: Arc::clone(&calls),
+    }));
+
+    let bump_started = Arc::new(tokio::sync::Notify::new());
+    let allow_bump_finish = Arc::new(tokio::sync::Notify::new());
+    let cache = Arc::new(GatedBumpL2Cache {
+        inner: InMemoryL2Cache::new(),
+        bump_started: Arc::clone(&bump_started),
+        allow_bump_finish: Arc::clone(&allow_bump_finish),
+    });
+
+    let primed = ChatCompletionResponse {
+        id: "chatcmpl-cached-async-bump".into(),
+        object: "chat.completion".into(),
+        created: 0,
+        model: "counting-1".into(),
+        choices: vec![Choice {
+            index: 0,
+            message: Message::Assistant {
+                content: Some(MessageContent::Text("from cache".into())),
+                tool_calls: vec![],
+                name: None,
+            },
+            finish_reason: Some("stop".into()),
+        }],
+        usage: Usage {
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            total_tokens: 150,
+            cached_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
+            cache_read_input_tokens: None,
+        },
+    };
+    let entry_vec = vec![1.0_f32; 1536];
+    let entry_id = Uuid::now_v7();
+    cache
+        .insert(CacheEntry {
+            id: entry_id,
+            org_id: Uuid::nil(),
+            embedding: entry_vec.clone(),
+            response: serde_json::to_vec(&primed).unwrap(),
+            model: "counting-1".into(),
+            embedding_model: "fixed-embed".into(),
+            input_tokens: 100,
+            output_tokens: 50,
+            baseline_cost_usd: Some(0.0005),
+            request_delta_evidence_state: tt_shared::RequestDeltaEvidenceState::Measured,
+            hit_count: 0,
+            quality_score: None,
+            judge_verdict: None,
+            created_at: Utc::now(),
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+            lexical_sig: None,
+        })
+        .await
+        .unwrap();
+
+    let tracker = tokio_util::task::TaskTracker::new();
+    let embedder = Arc::new(FixedEmbedder {
+        vec: entry_vec.clone(),
+    });
+    let state = AppState::new(registry)
+        .with_l2(cache.clone(), embedder, Some(0.99))
+        .with_telemetry_tracker(tracker.clone());
+    let app = build_router(state);
+
+    // Response MUST complete promptly even though `bump_hit_count` is gated
+    // behind `allow_bump_finish` (if bump were awaited inline, this would hang).
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.oneshot(chat_request_with_tier(
+            "counting-1",
+            false,
+            Some(CallerTier::Pro),
+        )),
+    )
+    .await
+    .expect("L2 hit response must not block on bump_hit_count")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-tokentrimmer-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("hit-l2")
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // Wait for the background task to reach `bump_hit_count`, then release it
+    // and drain via `telemetry_tracker`.
+    tokio::time::timeout(std::time::Duration::from_secs(2), bump_started.notified())
+        .await
+        .expect("background bump_hit_count task should start");
+    allow_bump_finish.notify_one();
+    tracker.close();
+    tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait())
+        .await
+        .expect("telemetry_tracker must drain the bump_hit_count task");
+
+    let (after, _) = cache
+        .lookup(Uuid::nil(), &entry_vec, 0.99, "counting-1", "fixed-embed")
+        .await
+        .unwrap()
+        .expect("entry still present");
+    assert_eq!(after.id, entry_id);
+    assert_eq!(
+        after.hit_count, 1,
+        "drained background bump must have incremented hit_count to 1"
+    );
+}

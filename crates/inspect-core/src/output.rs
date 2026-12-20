@@ -18,7 +18,7 @@ const SARIF_SCHEMA: &str =
 
 /// Total number of shipped Tier-1 static-analysis rules advertised in clean
 /// badge / report summaries.
-const SHIPPED_TIER1_RULE_COUNT: usize = 40;
+const SHIPPED_TIER1_RULE_COUNT: usize = 45;
 
 /// Canonical list of rule IDs with default deterministic AST-verified autofix
 /// support in `tt-inspect --fix`.
@@ -46,6 +46,11 @@ pub const AUTOFIXABLE_RULE_IDS: &[&str] = &[
     "vercel-ai-anthropic-cache-missing",
     "langgraph-recursion-limit-unbounded",
     "gemini-cached-content-excessive-ttl",
+    "openai-responses-unbounded-tool-calls",
+    "openai-web-search-high-context-size",
+    "anthropic-effort-max-or-high",
+    "cache-openai-volatile-prompt-cache-key",
+    "prompt-dynamic-prefix-breaks-cache",
 ];
 
 /// Returns `true` when `rule_id` has a default deterministic autofixer in
@@ -442,7 +447,7 @@ fn severity_label(sev: Severity) -> &'static str {
 /// {
 ///   "schemaVersion": 1,
 ///   "label": "tt-inspect",
-///   "message": "passing (40 rules)",
+///   "message": "passing (45 rules)",
 ///   "color": "brightgreen"
 /// }
 /// ```
@@ -1268,9 +1273,9 @@ mod tests {
         let clean = format_html(&[]);
         assert!(clean.starts_with("<!DOCTYPE html>"));
         assert!(clean.contains("PASSING"));
-        assert!(clean.contains("No rules fired — clean scan across 40 Tier-1 rules."));
-        assert!(clean.contains("across 40 deterministic Tier-1 rules."));
-        assert!(clean.contains("40 deterministic Tier-1 rules &middot; 20 AST-safe autofixers"));
+        assert!(clean.contains("No rules fired — clean scan across 45 Tier-1 rules."));
+        assert!(clean.contains("across 45 deterministic Tier-1 rules."));
+        assert!(clean.contains("45 deterministic Tier-1 rules &middot; 25 AST-safe autofixers"));
         assert!(clean.contains("tt-inspect . --fix-dry-run"));
         assert!(clean.contains("tt-inspect . --fix"));
         assert!(!clean.contains("<script src="));
@@ -1308,7 +1313,7 @@ mod tests {
         let clean: Value = serde_json::from_str(&format_badge(&[])).expect("valid JSON");
         assert_eq!(clean["schemaVersion"], 1);
         assert_eq!(clean["label"], "tt-inspect");
-        assert_eq!(clean["message"], "passing (40 rules)");
+        assert_eq!(clean["message"], "passing (45 rules)");
         assert_eq!(clean["color"], "brightgreen");
 
         let yellow_findings = vec![
@@ -1359,11 +1364,11 @@ mod tests {
     }
 
     #[test]
-    fn autofixable_rule_ids_has_twenty_unique_entries() {
-        assert_eq!(AUTOFIXABLE_RULE_IDS.len(), 20);
+    fn autofixable_rule_ids_has_twenty_five_unique_entries() {
+        assert_eq!(AUTOFIXABLE_RULE_IDS.len(), 25);
         let unique: std::collections::BTreeSet<&str> =
             AUTOFIXABLE_RULE_IDS.iter().copied().collect();
-        assert_eq!(unique.len(), 20);
+        assert_eq!(unique.len(), 25);
         assert!(is_rule_autofixable("model-deprecated"));
         assert!(is_rule_autofixable("lib-anthropic-sdk-no-cache-control"));
         assert!(is_rule_autofixable("prompt-volatile-in-system-prompt"));
@@ -1379,7 +1384,18 @@ mod tests {
         assert!(is_rule_autofixable("vercel-ai-anthropic-cache-missing"));
         assert!(is_rule_autofixable("langgraph-recursion-limit-unbounded"));
         assert!(is_rule_autofixable("gemini-cached-content-excessive-ttl"));
+        assert!(is_rule_autofixable("openai-responses-unbounded-tool-calls"));
+        assert!(is_rule_autofixable("openai-web-search-high-context-size"));
+        assert!(is_rule_autofixable("anthropic-effort-max-or-high"));
+        assert!(is_rule_autofixable(
+            "cache-openai-volatile-prompt-cache-key"
+        ));
+        assert!(is_rule_autofixable("prompt-dynamic-prefix-breaks-cache"));
         assert!(!is_rule_autofixable("output-no-max-tokens"));
+        assert!(!is_rule_autofixable("agent-sdk-unbounded-turns-or-budget"));
+        assert!(!is_rule_autofixable(
+            "mcp-unfiltered-list-tools-passthrough"
+        ));
     }
 
     #[test]

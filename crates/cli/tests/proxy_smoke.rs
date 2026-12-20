@@ -46,6 +46,7 @@ async fn anthropic_route_forwards_to_upstream_and_logs() {
         no_color: false,
         show_prefix_diff: false,
         canonicalize_tools: false,
+        trace_out: None,
     };
     let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
     let state = AppState {
@@ -126,6 +127,7 @@ async fn messages_route_to_gateway_in_gateway_and_hybrid_else_anthropic() {
             no_color: false,
             show_prefix_diff: false,
             canonicalize_tools: false,
+            trace_out: None,
         };
         let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
         let state = AppState {
@@ -190,6 +192,7 @@ async fn anthropic_route_records_signed_request_delta_and_legacy_compatibility_v
         no_color: false,
         show_prefix_diff: false,
         canonicalize_tools: false,
+        trace_out: None,
     };
     let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
     let state = AppState {
@@ -259,6 +262,7 @@ async fn openai_route_records_positive_signed_request_delta_from_all_components(
         no_color: false,
         show_prefix_diff: false,
         canonicalize_tools: false,
+        trace_out: None,
     };
     let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
     let state = AppState {
@@ -321,6 +325,7 @@ async fn openai_error_response_with_invalid_components_is_unmeasured() {
         no_color: false,
         show_prefix_diff: false,
         canonicalize_tools: false,
+        trace_out: None,
     };
     let log = Arc::new(SessionLog::new(&cfg.session_log_dir).unwrap());
     let state = AppState {

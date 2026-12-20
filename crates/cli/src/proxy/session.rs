@@ -395,6 +395,61 @@ pub fn build_status_snapshot(rollup: &Rollup, config: &Config) -> ProxyStatusSna
     }
 }
 
+/// Strictly value-free machine-readable end-of-session summary written by
+/// `tt proxy run --summary-json <PATH>`.
+///
+/// Privacy invariant: MUST NEVER contain prompt text, response bodies,
+/// `last_prefix_diff_snippet`, raw HTTP headers, or API keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunSummaryJson {
+    pub exit_code: i32,
+    pub duration_secs: f64,
+    pub requests: u64,
+    pub total_cost_usd: f64,
+    pub provider_cache_hit_ratio: Option<f64>,
+    pub provider_cache_saved_usd: f64,
+    pub thrash_events: u64,
+    pub thrash_write_surcharge_usd: f64,
+    pub canonicalized_requests: u64,
+    pub budget_rejections: u64,
+    pub top_miss_cause: Option<String>,
+    pub trace_path: Option<String>,
+}
+
+/// Build a strictly value-free [`RunSummaryJson`] from an in-memory [`Rollup`],
+/// child exit code, elapsed duration, and optional dedicated `--trace-out` path.
+#[must_use]
+pub fn build_run_summary_json(
+    rollup: &Rollup,
+    exit_code: i32,
+    duration_secs: f64,
+    trace_path: Option<&Path>,
+) -> RunSummaryJson {
+    let sanitized_duration = if duration_secs.is_finite() && duration_secs >= 0.0 {
+        if duration_secs == 0.0 {
+            0.0
+        } else {
+            duration_secs
+        }
+    } else {
+        0.0
+    };
+    RunSummaryJson {
+        exit_code,
+        duration_secs: sanitized_duration,
+        requests: u64::from(rollup.requests),
+        total_cost_usd: rollup.total_cost_usd,
+        provider_cache_hit_ratio: rollup.provider_cache_hit_ratio(),
+        provider_cache_saved_usd: rollup.provider_cache_saved_usd,
+        thrash_events: u64::from(rollup.provider_cache_thrash_events),
+        thrash_write_surcharge_usd: rollup.thrash_write_surcharge_usd,
+        canonicalized_requests: u64::from(rollup.canonicalized_requests),
+        budget_rejections: u64::from(rollup.budget_rejections),
+        top_miss_cause: rollup.top_miss_cause().map(|(cause, _)| cause.to_owned()),
+        trace_path: trace_path.map(|p| p.display().to_string()),
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct LogLine<'a> {
     pub timestamp: String,
@@ -429,6 +484,10 @@ pub struct LogLine<'a> {
     pub cache_miss_cause: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_divergent_section: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonicalized_tools: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_rejected: Option<bool>,
 }
 
 /// Owned, deserializable counterpart to [`LogLine`] matching the exact JSONL
@@ -461,30 +520,80 @@ pub struct StoredLogLine {
     pub cache_miss_cause: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_divergent_section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonicalized_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_rejected: Option<bool>,
 }
 
 pub struct SessionLog {
     path: PathBuf,
+    trace_out: Option<PathBuf>,
     rollup: Mutex<Rollup>,
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn append_atomic_jsonl_line(path: &Path, payload_with_newline: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(payload_with_newline)
 }
 
 impl SessionLog {
     pub fn new(dir: &Path) -> std::io::Result<Self> {
+        Self::new_with_trace_out(dir, None)
+    }
+
+    /// Create a [`SessionLog`] writing daily session JSONL lines under `dir`
+    /// and optionally mirroring each strictly value-free [`LogLine`] to
+    /// `trace_out` (creating parent directories as needed).
+    pub fn new_with_trace_out(dir: &Path, trace_out: Option<PathBuf>) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let date = Utc::now().format("%Y-%m-%d").to_string();
+        let path = dir.join(format!("{date}.jsonl"));
+        if let Some(ref trace_path) = trace_out {
+            if let Some(parent) = trace_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            // Validate writability and ensure a dedicated trace file exists even
+            // if a wrapped command makes zero LLM requests.
+            let _ = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(trace_path)?;
+        }
         Ok(Self {
-            path: dir.join(format!("{date}.jsonl")),
+            path,
+            trace_out,
             rollup: Mutex::new(Rollup::default()),
         })
     }
 
     pub fn append(&self, line: &LogLine<'_>) -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        let json = serde_json::to_string(line).unwrap();
-        writeln!(f, "{json}")?;
+        let mut payload = serde_json::to_string(line).unwrap();
+        payload.push('\n');
+        let bytes = payload.as_bytes();
+        append_atomic_jsonl_line(&self.path, bytes)?;
+        if let Some(ref trace_path) = self.trace_out {
+            if !paths_refer_to_same_file(&self.path, trace_path) {
+                append_atomic_jsonl_line(trace_path, bytes)?;
+            }
+        }
         let mut r = self.rollup.lock().unwrap();
         r.requests += 1;
         if let Some(cost) = line.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
@@ -586,6 +695,10 @@ impl SessionLog {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub fn trace_path(&self) -> Option<&Path> {
+        self.trace_out.as_deref()
+    }
 }
 
 #[cfg(test)]
@@ -626,6 +739,8 @@ mod tests {
             cache_write_surcharge_usd: None,
             cache_miss_cause: None,
             first_divergent_section: None,
+            canonicalized_tools: None,
+            budget_rejected: None,
         }
     }
 
@@ -1148,5 +1263,62 @@ mod tests {
             round_trip.last_prefix_diff_summary,
             snap.last_prefix_diff_summary
         );
+    }
+
+    #[test]
+    fn trace_out_mirrors_value_free_jsonl_and_builds_run_summary_json() {
+        let d = tempfile::tempdir().unwrap();
+        let trace_path = d.path().join("nested/traces/run.jsonl");
+        let log = SessionLog::new_with_trace_out(d.path(), Some(trace_path.clone())).unwrap();
+        assert_eq!(log.trace_path(), Some(trace_path.as_path()));
+        assert!(trace_path.exists());
+
+        let mut line = log_line(RequestDeltaEstimate::Unmeasured);
+        line.model = Some("claude-sonnet-4-6");
+        line.cost_usd = Some(0.35);
+        line.provider_cache_read_tokens = Some(1_000);
+        line.provider_cache_write_tokens = Some(4_000);
+        line.provider_cache_status = Some("thrash");
+        line.provider_cache_saved_usd = Some(0.01);
+        line.cache_write_surcharge_usd = Some(0.04);
+        line.cache_miss_cause = Some("tools_reordered".into());
+        line.first_divergent_section = Some("tools".into());
+        line.canonicalized_tools = Some(true);
+        log.record_canonicalized_request();
+        log.record_budget_rejection();
+        log.record_prefix_diff(
+            "tools_reordered".into(),
+            Some("- SECRET_PROMPT_BODY".into()),
+        );
+        log.append(&line).unwrap();
+
+        let daily_body = std::fs::read_to_string(log.path()).unwrap();
+        let trace_body = std::fs::read_to_string(&trace_path).unwrap();
+        assert_eq!(daily_body, trace_body);
+        assert!(trace_body.contains("\"cache_miss_cause\":\"tools_reordered\""));
+        assert!(trace_body.contains("\"canonicalized_tools\":true"));
+        assert!(!trace_body.contains("SECRET_PROMPT_BODY"));
+
+        let summary = build_run_summary_json(&log.snapshot(), 42, 1.75, log.trace_path());
+        assert_eq!(summary.exit_code, 42);
+        assert!((summary.duration_secs - 1.75).abs() < 1e-12);
+        assert_eq!(summary.requests, 1);
+        assert!((summary.total_cost_usd - 0.35).abs() < 1e-12);
+        assert!((summary.provider_cache_hit_ratio.unwrap() - 0.2).abs() < 1e-12);
+        assert!((summary.provider_cache_saved_usd - 0.01).abs() < 1e-12);
+        assert_eq!(summary.thrash_events, 1);
+        assert!((summary.thrash_write_surcharge_usd - 0.04).abs() < 1e-12);
+        assert_eq!(summary.canonicalized_requests, 1);
+        assert_eq!(summary.budget_rejections, 1);
+        assert_eq!(summary.top_miss_cause.as_deref(), Some("tools_reordered"));
+        assert_eq!(
+            summary.trace_path.as_deref(),
+            Some(trace_path.to_str().unwrap())
+        );
+
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("SECRET_PROMPT_BODY"));
+        let parsed: RunSummaryJson = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed, summary);
     }
 }

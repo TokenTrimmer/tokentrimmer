@@ -87,6 +87,7 @@ pub struct ObservationContext {
     pub header_accounting: GatewayAccounting,
     pub prefix_tracker: Arc<Mutex<PrefixTracker>>,
     pub prefix_snapshot: Option<PrefixSnapshot>,
+    pub canonicalized_tools: bool,
 }
 
 /// Passively observed token usage, cache metrics, and optional authoritative
@@ -898,6 +899,8 @@ fn record_observed_response(ctx: ObservationContext, obs: ObservedUsage) {
         first_divergent_section: diagnostic
             .as_ref()
             .map(|d| d.first_divergent_section.clone()),
+        canonicalized_tools: ctx.canonicalized_tools.then_some(true),
+        budget_rejected: None,
     });
 
     if !ctx.no_tui {
@@ -1008,6 +1011,7 @@ mod tests {
             ),
             prefix_tracker: Arc::new(Mutex::new(PrefixTracker::new())),
             prefix_snapshot: None,
+            canonicalized_tools: false,
         }
     }
 

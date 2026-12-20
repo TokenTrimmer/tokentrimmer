@@ -74,6 +74,25 @@
 //!     (`"86400s"` → `"3600s"`) / `timedelta` (`hours=1`) or inserts
 //!     `ttl="3600s"` (Python) / `ttl: "3600s"` (TS/JS) inside Gemini
 //!     `caches.create` / `CachedContent.create` calls.
+//! 21. `openai-responses-unbounded-tool-calls`: clamps literal
+//!     `max_tool_calls > 25` (or nullish) → `10`, or inserts
+//!     `max_tool_calls=10` (Python) / `max_tool_calls: 10` (TS/JS) on OpenAI
+//!     `responses.create(...)` calls passing non-empty `tools`.
+//! 22. `openai-web-search-high-context-size`: replaces literal
+//!     `search_context_size` `"high"` → `"medium"` (preserving quote style)
+//!     inside `web_search` / `web_search_preview*` tool objects and
+//!     `web_search_options`.
+//! 23. `anthropic-effort-max-or-high`: replaces literal `output_config.effort`
+//!     `"high"` / `"max"` → `"medium"` (preserving quote style) on Anthropic
+//!     `messages.create` / `messages.stream` / `beta.messages.create` calls.
+//! 24. `cache-openai-volatile-prompt-cache-key`: rewrites unambiguous
+//!     `prompt_cache_key` f-strings, template literals, and `+` concatenations
+//!     into a stable static key when every dynamic sub-expression is volatile
+//!     (strictly skipping any key interpolating tenant/org/user/workspace IDs).
+//! 25. `prompt-dynamic-prefix-breaks-cache`: moves a leading volatile
+//!     interpolation in a Python f-string or JS/TS template literal to the end
+//!     of the prompt (deferring cleanly to `prompt-volatile-in-system-prompt`
+//!     whenever it emits a 2-block Anthropic split on the same span).
 //!
 //! Opt-in autofixer (only active when `--default-max-tokens <N>` is passed):
 //! - `output-no-max-tokens`: inserts `max_tokens` (Anthropic),
@@ -103,7 +122,7 @@ use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Engine, Finding, Language};
 use tt_inspect_rules_tier1::catalog::RuleFilter;
 
-/// Rule IDs with default deterministic autofix support (20 rules).
+/// Rule IDs with default deterministic autofix support (25 rules).
 pub const SUPPORTED_AUTOFIX_RULES: &[&str] = AUTOFIXABLE_RULE_IDS;
 
 const RULE_OPENAI_CACHE_KEY: &str = "cache-openai-prompt-cache-key-missing";
@@ -127,12 +146,19 @@ const RULE_VERCEL_AI_UNBOUNDED_TOOL_STEPS: &str = "vercel-ai-unbounded-tool-step
 const RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING: &str = "vercel-ai-anthropic-cache-missing";
 const RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED: &str = "langgraph-recursion-limit-unbounded";
 const RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL: &str = "gemini-cached-content-excessive-ttl";
+const RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS: &str = "openai-responses-unbounded-tool-calls";
+const RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE: &str = "openai-web-search-high-context-size";
+const RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH: &str = "anthropic-effort-max-or-high";
+const RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY: &str = "cache-openai-volatile-prompt-cache-key";
+const RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE: &str = "prompt-dynamic-prefix-breaks-cache";
 const RULE_OUTPUT_NO_MAX_TOKENS: &str = "output-no-max-tokens";
 
 const EXCESSIVE_THINKING_BUDGET_THRESHOLD: u64 = 16_000;
 const CLAMPED_THINKING_BUDGET_LITERAL: &str = "8192";
 const MAX_SAFE_VERCEL_TOOL_STEPS: u64 = 25;
 const CLAMPED_VERCEL_TOOL_STEPS_LITERAL: &str = "10";
+const MAX_SAFE_OPENAI_TOOL_CALLS: u64 = 25;
+const CLAMPED_OPENAI_TOOL_CALLS_LITERAL: &str = "10";
 const MAX_SAFE_LANGGRAPH_RECURSION_LIMIT: u64 = 50;
 const CLAMPED_LANGGRAPH_RECURSION_LIMIT_LITERAL: &str = "25";
 const DEFAULT_AGENT_EXECUTOR_MAX_ITERATIONS: &str = "15";
@@ -496,7 +522,8 @@ fn rule_fix_priority(rule_id: &str) -> u8 {
         RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT => 0,
         RULE_OPENAI_STREAM_MISSING_INCLUDE_USAGE
         | RULE_OPENAI_PROMPT_CACHE_RETENTION_ELIGIBLE
-        | RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING => 2,
+        | RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING
+        | RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS => 2,
         RULE_OUTPUT_NO_MAX_TOKENS => 3,
         RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL => 4,
         _ => 1,
@@ -971,6 +998,96 @@ pub fn fix_source_with_options(
                     &candidate_edits,
                 ) {
                     Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS => {
+                match plan_openai_responses_unbounded_tool_calls_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                    &candidate_edits,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE => {
+                match plan_openai_web_search_high_context_size_fix(
+                    &tree,
+                    source,
+                    language,
+                    finding,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH => {
+                match plan_anthropic_effort_max_or_high_fix(
+                    source,
+                    language,
+                    finding,
+                    &call_nodes,
+                    &mut handled_calls,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY => {
+                match plan_openai_volatile_prompt_cache_key_fix(
+                    &tree,
+                    source,
+                    language,
+                    Path::new(path),
+                    finding,
+                    &mut handled_calls,
+                    &mut openai_key_ordinal,
+                ) {
+                    Ok(edit) => candidate_edits.push(edit),
+                    Err(reason) => skipped_manual.push(SkippedFinding {
+                        file: finding.file.clone(),
+                        line: finding.line,
+                        rule_id: finding.rule_id.clone(),
+                        reason,
+                    }),
+                }
+            }
+            RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE => {
+                match plan_prompt_dynamic_prefix_breaks_cache_fix(
+                    &tree,
+                    source,
+                    language,
+                    finding,
+                    &mut handled_calls,
+                    &candidate_edits,
+                ) {
+                    Ok(Some(edit)) => candidate_edits.push(edit),
+                    Ok(None) => {}
                     Err(reason) => skipped_manual.push(SkippedFinding {
                         file: finding.file.clone(),
                         line: finding.line,
@@ -6188,6 +6305,1076 @@ fn plan_gemini_cached_content_excessive_ttl_fix<'a>(
 }
 
 // ---------------------------------------------------------------------------
+// Autofixer 21: openai-responses-unbounded-tool-calls
+// ---------------------------------------------------------------------------
+
+fn plan_openai_responses_unbounded_tool_calls_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && c.callee.ends_with("responses.create")
+                && !handled.contains(&(
+                    RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && c.callee.ends_with("responses.create")
+                    && !handled.contains(&(
+                        RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| {
+            "could not locate OpenAI responses.create call node for max_tool_calls".to_string()
+        })?;
+
+    let edit = match find_call_named_arg(source, call.node, language, "max_tool_calls") {
+        Some((_, _, Some(val))) => {
+            let inner = unwrap_ts_wrappers(val);
+            if let Some(limit) = parse_unsigned_int_literal(inner, source, language) {
+                if limit > MAX_SAFE_OPENAI_TOOL_CALLS {
+                    TextEdit {
+                        start: inner.start_byte(),
+                        end: inner.end_byte(),
+                        replacement: CLAMPED_OPENAI_TOOL_CALLS_LITERAL.to_string(),
+                        rule_id: RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS.to_string(),
+                        description: format!(
+                            "clamp max_tool_calls from {limit} to {CLAMPED_OPENAI_TOOL_CALLS_LITERAL}"
+                        ),
+                    }
+                } else {
+                    return Err("max_tool_calls is already <= 25".to_string());
+                }
+            } else if is_nullish_literal(inner, source, language) {
+                TextEdit {
+                    start: inner.start_byte(),
+                    end: inner.end_byte(),
+                    replacement: CLAMPED_OPENAI_TOOL_CALLS_LITERAL.to_string(),
+                    rule_id: RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS.to_string(),
+                    description: format!(
+                        "replace nullish max_tool_calls with {CLAMPED_OPENAI_TOOL_CALLS_LITERAL}"
+                    ),
+                }
+            } else {
+                return Err(
+                    "non-literal max_tool_calls expression; skipping for safety".to_string()
+                );
+            }
+        }
+        Some((_, _, None)) => {
+            return Err("shorthand max_tool_calls is dynamic; skipping for safety".to_string());
+        }
+        None => {
+            let (container, is_map) = resolve_call_insert_container(call.node, language)?;
+            let (entry_text, desc) = match (language, is_map) {
+                (Language::Python, false) => (
+                    format!("max_tool_calls={CLAMPED_OPENAI_TOOL_CALLS_LITERAL}"),
+                    format!("add max_tool_calls={CLAMPED_OPENAI_TOOL_CALLS_LITERAL}"),
+                ),
+                (Language::Python, true) => {
+                    let q = detect_python_dict_quote(container, source);
+                    (
+                        format!("{q}max_tool_calls{q}: {CLAMPED_OPENAI_TOOL_CALLS_LITERAL}"),
+                        format!("add \"max_tool_calls\": {CLAMPED_OPENAI_TOOL_CALLS_LITERAL}"),
+                    )
+                }
+                (Language::Typescript | Language::Javascript, _) => (
+                    format!("max_tool_calls: {CLAMPED_OPENAI_TOOL_CALLS_LITERAL}"),
+                    format!("add max_tool_calls: {CLAMPED_OPENAI_TOOL_CALLS_LITERAL}"),
+                ),
+                (Language::Markdown, _) => return Err("unsupported language".to_string()),
+            };
+            let preferred_anchor = find_call_named_arg(source, call.node, language, "tools")
+                .map(|(_, entry, _)| entry);
+            choose_non_overlapping_container_insert(
+                source,
+                container,
+                language,
+                preferred_anchor,
+                &entry_text,
+                existing_edits,
+                RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS,
+                desc,
+            )?
+        }
+    };
+
+    handled.insert((
+        RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+    Ok(edit)
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 22: openai-web-search-high-context-size
+// ---------------------------------------------------------------------------
+
+fn is_web_search_tool_type_str(t: &str) -> bool {
+    t == "web_search" || t.starts_with("web_search_preview")
+}
+
+fn find_high_search_context_val_in_map<'a>(
+    map: Node<'a>,
+    source: &'a str,
+    language: Language,
+) -> Option<Node<'a>> {
+    let (_, Some(val)) = find_map_pair(map, source, "search_context_size")? else {
+        return None;
+    };
+    let inner = unwrap_ts_wrappers(val);
+    let text = plain_simple_string_value(inner, source, language)?;
+    text.eq_ignore_ascii_case("high").then_some(inner)
+}
+
+fn find_high_search_context_val_in_py_dict_call<'a>(
+    call: Node<'a>,
+    source: &'a str,
+    require_web_search_type: bool,
+) -> Option<Node<'a>> {
+    let bytes = source.as_bytes();
+    let func = call.child_by_field_name("function")?;
+    if func.utf8_text(bytes).ok().map(str::trim) != Some("dict") {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    let mut is_web_search = !require_web_search_type;
+    let mut high_val = None;
+
+    for child in non_comment_named_children(args) {
+        if child.kind() != "keyword_argument" {
+            continue;
+        }
+        let Some(name) = child
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(bytes).ok())
+            .map(str::trim)
+        else {
+            continue;
+        };
+        let Some(val) = child.child_by_field_name("value") else {
+            continue;
+        };
+        if name == "type" && require_web_search_type {
+            if plain_simple_string_value(val, source, Language::Python)
+                .is_some_and(is_web_search_tool_type_str)
+            {
+                is_web_search = true;
+            }
+        } else if name == "search_context_size"
+            && plain_simple_string_value(val, source, Language::Python)
+                .is_some_and(|s| s.eq_ignore_ascii_case("high"))
+        {
+            high_val = Some(val);
+        }
+    }
+
+    if is_web_search {
+        high_val
+    } else {
+        None
+    }
+}
+
+fn plan_openai_web_search_high_context_size_fix<'a>(
+    tree: &'a Tree,
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let bytes = source.as_bytes();
+    let mut candidates: Vec<Node<'a>> = Vec::new();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        let is_map = match language {
+            Language::Python => node.kind() == "dictionary",
+            Language::Typescript | Language::Javascript => node.kind() == "object",
+            Language::Markdown => false,
+        };
+
+        if is_map {
+            if let Some((_, Some(type_val))) = find_map_pair(node, source, "type") {
+                if plain_simple_string_value(type_val, source, language)
+                    .is_some_and(is_web_search_tool_type_str)
+                {
+                    if let Some(val_node) =
+                        find_high_search_context_val_in_map(node, source, language)
+                    {
+                        candidates.push(val_node);
+                    }
+                }
+            }
+        }
+
+        if language == Language::Python && node.kind() == "call" {
+            if let Some(val_node) = find_high_search_context_val_in_py_dict_call(node, source, true)
+            {
+                candidates.push(val_node);
+            }
+        }
+
+        let web_search_opts_val = match node.kind() {
+            "keyword_argument" if language == Language::Python => node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+                .filter(|n| n.trim() == "web_search_options")
+                .and_then(|_| node.child_by_field_name("value")),
+            "pair" => pair_key_name(node, source)
+                .filter(|&k| k == "web_search_options")
+                .and_then(|_| node.child_by_field_name("value")),
+            _ => None,
+        };
+
+        if let Some(opts_val) = web_search_opts_val {
+            let inner = unwrap_ts_wrappers(opts_val);
+            let inner_is_map = match language {
+                Language::Python => inner.kind() == "dictionary",
+                Language::Typescript | Language::Javascript => inner.kind() == "object",
+                Language::Markdown => false,
+            };
+            if inner_is_map {
+                if let Some(val_node) = find_high_search_context_val_in_map(inner, source, language)
+                {
+                    candidates.push(val_node);
+                }
+            } else if language == Language::Python && inner.kind() == "call" {
+                if let Some(val_node) =
+                    find_high_search_context_val_in_py_dict_call(inner, source, false)
+                {
+                    candidates.push(val_node);
+                }
+            }
+        }
+
+        let children = non_comment_named_children(node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    candidates.sort_by_key(|n| (n.start_byte(), n.end_byte()));
+    let target = candidates
+        .into_iter()
+        .find(|n| {
+            n.start_position().row as u32 + 1 == finding.line
+                && !handled.contains(&(
+                    RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE,
+                    n.start_byte(),
+                    n.end_byte(),
+                ))
+        })
+        .ok_or_else(|| {
+            "could not locate literal `search_context_size: \"high\"` node in AST".to_string()
+        })?;
+
+    let replacement = replace_string_preserving_quotes(source, target, "medium")?;
+    handled.insert((
+        RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE,
+        target.start_byte(),
+        target.end_byte(),
+    ));
+
+    Ok(TextEdit {
+        start: target.start_byte(),
+        end: target.end_byte(),
+        replacement,
+        rule_id: RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE.to_string(),
+        description: "lower web search search_context_size from \"high\" to \"medium\"".to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 23: anthropic-effort-max-or-high
+// ---------------------------------------------------------------------------
+
+fn plan_anthropic_effort_max_or_high_fix<'a>(
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    calls: &[CallNode<'a>],
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+) -> Result<TextEdit, String> {
+    let call = calls
+        .iter()
+        .find(|c| {
+            c.start_line == finding.line
+                && (c.callee.ends_with("messages.create") || c.callee.ends_with("messages.stream"))
+                && !handled.contains(&(
+                    RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH,
+                    c.node.start_byte(),
+                    c.node.end_byte(),
+                ))
+        })
+        .or_else(|| {
+            calls.iter().find(|c| {
+                c.start_line <= finding.line
+                    && finding.line <= c.callee_end_line
+                    && (c.callee.ends_with("messages.create")
+                        || c.callee.ends_with("messages.stream"))
+                    && !handled.contains(&(
+                        RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH,
+                        c.node.start_byte(),
+                        c.node.end_byte(),
+                    ))
+            })
+        })
+        .ok_or_else(|| "could not locate Anthropic messages call node in AST".to_string())?;
+
+    let Some((_, _, Some(cfg_val))) =
+        find_call_named_arg(source, call.node, language, "output_config")
+    else {
+        return Err("could not locate inline `output_config` argument".to_string());
+    };
+
+    let inner = unwrap_ts_wrappers(cfg_val);
+    let bytes = source.as_bytes();
+    let eff_val = match language {
+        Language::Python => {
+            if inner.kind() == "dictionary" {
+                if non_comment_named_children(inner)
+                    .iter()
+                    .any(|c| c.kind() == "dictionary_splat")
+                {
+                    return Err("`output_config` dict contains splat; skipping".to_string());
+                }
+                find_map_pair(inner, source, "effort")
+                    .and_then(|(_, v)| v)
+                    .ok_or_else(|| "could not locate `effort` in output_config".to_string())?
+            } else if inner.kind() == "call"
+                && inner
+                    .child_by_field_name("function")
+                    .and_then(|f| f.utf8_text(bytes).ok())
+                    .map(str::trim)
+                    == Some("dict")
+            {
+                find_call_named_arg(source, inner, Language::Python, "effort")
+                    .and_then(|(_, _, v)| v)
+                    .ok_or_else(|| "could not locate `effort` in dict()".to_string())?
+            } else {
+                return Err("non-literal `output_config`; skipping for safety".to_string());
+            }
+        }
+        Language::Typescript | Language::Javascript => {
+            if inner.kind() != "object" {
+                return Err("non-literal `output_config`; skipping for safety".to_string());
+            }
+            if non_comment_named_children(inner)
+                .iter()
+                .any(|c| c.kind() == "spread_element")
+            {
+                return Err("`output_config` object contains spread; skipping".to_string());
+            }
+            find_map_pair(inner, source, "effort")
+                .and_then(|(_, v)| v)
+                .ok_or_else(|| "could not locate `effort` in output_config".to_string())?
+        }
+        Language::Markdown => return Err("unsupported language".to_string()),
+    };
+
+    let eff_inner = unwrap_ts_wrappers(eff_val);
+    let Some(old_val) = plain_simple_string_value(eff_inner, source, language) else {
+        return Err("non-literal `output_config.effort`; skipping for safety".to_string());
+    };
+    if !old_val.eq_ignore_ascii_case("high") && !old_val.eq_ignore_ascii_case("max") {
+        return Err(format!(
+            "`output_config.effort` is \"{old_val}\", not \"high\" or \"max\""
+        ));
+    }
+
+    let replacement = replace_string_preserving_quotes(source, eff_inner, "medium")?;
+    handled.insert((
+        RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH,
+        call.node.start_byte(),
+        call.node.end_byte(),
+    ));
+
+    Ok(TextEdit {
+        start: eff_inner.start_byte(),
+        end: eff_inner.end_byte(),
+        replacement,
+        rule_id: RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH.to_string(),
+        description: format!("lower output_config.effort from \"{old_val}\" to \"medium\""),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 24: cache-openai-volatile-prompt-cache-key
+// ---------------------------------------------------------------------------
+
+fn is_simple_receiver_chain(node: Node<'_>, language: Language) -> bool {
+    let inner = unwrap_ts_wrappers(node);
+    match inner.kind() {
+        "identifier" | "this" | "super" => true,
+        "attribute" if language == Language::Python => inner
+            .child_by_field_name("object")
+            .is_some_and(|o| is_simple_receiver_chain(o, language)),
+        "member_expression" if language != Language::Python => inner
+            .child_by_field_name("object")
+            .is_some_and(|o| is_simple_receiver_chain(o, language)),
+        _ => false,
+    }
+}
+
+fn is_static_literal_arg(node: Node<'_>, source: &str, language: Language) -> bool {
+    let inner = unwrap_ts_wrappers(node);
+    match inner.kind() {
+        "integer" | "float" | "number" | "true" | "false" | "none" | "null" | "undefined" => true,
+        "string" | "template_string" => {
+            plain_simple_string_value(inner, source, language).is_some()
+        }
+        "unary_operator" | "unary_expression" => non_comment_named_children(inner)
+            .first()
+            .is_some_and(|c| is_static_literal_arg(*c, source, language)),
+        "keyword_argument" if language == Language::Python => inner
+            .child_by_field_name("value")
+            .is_some_and(|v| is_static_literal_arg(v, source, language)),
+        _ => false,
+    }
+}
+
+/// Returns `true` ONLY when `node` is a purely volatile expression matching the
+/// rule's exact volatile identifier/member list (with zero non-volatile dynamic
+/// identifiers such as `tenant_id`, `org_id`, `user_id`, or `workspaceId`).
+fn is_purely_volatile_cache_key_expr(node: Node<'_>, source: &str, language: Language) -> bool {
+    use tt_inspect_rules_tier1::rules::cache_openai_volatile_prompt_cache_key::{
+        is_volatile_identifier, match_volatile_member,
+    };
+
+    let inner = unwrap_ts_wrappers(node);
+    if inner.has_error() {
+        return false;
+    }
+    let bytes = source.as_bytes();
+
+    match inner.kind() {
+        "identifier" => inner
+            .utf8_text(bytes)
+            .ok()
+            .is_some_and(|id| is_volatile_identifier(id.trim())),
+        "attribute" if language == Language::Python => {
+            let Some(obj) = inner.child_by_field_name("object") else {
+                return false;
+            };
+            let Some(attr) = inner.child_by_field_name("attribute") else {
+                return false;
+            };
+            let obj_text = obj.utf8_text(bytes).unwrap_or("").trim();
+            let attr_text = attr.utf8_text(bytes).unwrap_or("").trim();
+            if match_volatile_member(obj_text, attr_text).is_some() {
+                return is_simple_receiver_chain(obj, language)
+                    || is_purely_volatile_cache_key_expr(obj, source, language);
+            }
+            is_purely_volatile_cache_key_expr(obj, source, language)
+        }
+        "member_expression" if language != Language::Python => {
+            let Some(obj) = inner.child_by_field_name("object") else {
+                return false;
+            };
+            let Some(prop) = inner.child_by_field_name("property") else {
+                return false;
+            };
+            let obj_text = obj.utf8_text(bytes).unwrap_or("").trim();
+            let prop_text = prop.utf8_text(bytes).unwrap_or("").trim();
+            if match_volatile_member(obj_text, prop_text).is_some() {
+                return is_simple_receiver_chain(obj, language)
+                    || is_purely_volatile_cache_key_expr(obj, source, language);
+            }
+            is_purely_volatile_cache_key_expr(obj, source, language)
+        }
+        "new_expression" if language != Language::Python => {
+            let Some(ctor) = inner.child_by_field_name("constructor") else {
+                return false;
+            };
+            if ctor.utf8_text(bytes).ok().map(str::trim) != Some("Date") {
+                return false;
+            }
+            inner
+                .child_by_field_name("arguments")
+                .is_none_or(|a| non_comment_named_children(a).is_empty())
+        }
+        "call" | "call_expression" => {
+            let Some(func) = inner.child_by_field_name("function") else {
+                return false;
+            };
+            let Some(args) = inner.child_by_field_name("arguments") else {
+                return false;
+            };
+            let arg_children = non_comment_named_children(args);
+            let func_text = func.utf8_text(bytes).unwrap_or("").trim();
+
+            // Pure coercion wrappers like `str(time.time())`, `int(time.time())`, `String(Date.now())`.
+            if matches!(
+                func_text,
+                "str" | "int" | "float" | "hex" | "round" | "String" | "Number"
+            ) {
+                return arg_children.len() == 1
+                    && is_purely_volatile_cache_key_expr(arg_children[0], source, language);
+            }
+
+            is_purely_volatile_cache_key_expr(func, source, language)
+                && arg_children
+                    .iter()
+                    .all(|&a| is_static_literal_arg(a, source, language))
+        }
+        "subscript" if language == Language::Python => {
+            let Some(val) = inner.child_by_field_name("value") else {
+                return false;
+            };
+            if !is_purely_volatile_cache_key_expr(val, source, language) {
+                return false;
+            }
+            let Some(sub) = inner.child_by_field_name("subscript") else {
+                return false;
+            };
+            if sub.kind() == "slice" {
+                non_comment_named_children(sub)
+                    .iter()
+                    .all(|&c| is_static_literal_arg(c, source, language))
+            } else {
+                is_static_literal_arg(sub, source, language)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn flatten_plus_concat<'a>(
+    node: Node<'a>,
+    source: &'a str,
+    language: Language,
+    out: &mut Vec<Node<'a>>,
+) -> bool {
+    let inner = unwrap_ts_wrappers(node);
+    let is_bin = match language {
+        Language::Python => inner.kind() == "binary_operator",
+        Language::Typescript | Language::Javascript => inner.kind() == "binary_expression",
+        Language::Markdown => false,
+    };
+    if is_bin {
+        let is_plus = inner
+            .child_by_field_name("operator")
+            .and_then(|op| op.utf8_text(source.as_bytes()).ok())
+            .map(str::trim)
+            == Some("+");
+        if !is_plus {
+            return false;
+        }
+        let Some(left) = inner.child_by_field_name("left") else {
+            return false;
+        };
+        let Some(right) = inner.child_by_field_name("right") else {
+            return false;
+        };
+        return flatten_plus_concat(left, source, language, out)
+            && flatten_plus_concat(right, source, language, out);
+    }
+    out.push(inner);
+    true
+}
+
+fn ends_with_version_suffix(kebab: &str) -> bool {
+    kebab
+        .rsplit_once("-v")
+        .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn build_stable_key_from_prefix(leading_prefix: &str, path: &Path, ordinal: &mut usize) -> String {
+    let mut base = sanitize_kebab(leading_prefix);
+    if base.len() > 48 {
+        base.truncate(48);
+        base = base.trim_end_matches('-').to_string();
+    }
+    if base.is_empty() {
+        let key = derive_prompt_cache_key(path, *ordinal);
+        *ordinal += 1;
+        key
+    } else if ends_with_version_suffix(&base) {
+        base
+    } else {
+        format!("{base}-v1")
+    }
+}
+
+fn extract_volatile_cache_key_prefix_and_quote(
+    val: Node<'_>,
+    source: &str,
+    language: Language,
+) -> Result<(String, char), String> {
+    let inner = unwrap_ts_wrappers(val);
+    if inner.has_error() {
+        return Err("syntax error in prompt_cache_key expression; skipping".to_string());
+    }
+    let bytes = source.as_bytes();
+
+    // Case 1: Python f-string.
+    if language == Language::Python && inner.kind() == "string" {
+        let raw = inner
+            .utf8_text(bytes)
+            .map_err(|_| "non-UTF-8 prompt_cache_key string".to_string())?;
+        let parsed = parse_python_string_literal(raw)?;
+        if !parsed.is_f {
+            return Err("not an interpolated f-string; skipping".to_string());
+        }
+        let quote_char = if parsed.delim.starts_with('\'') {
+            '\''
+        } else {
+            '"'
+        };
+
+        let mut string_start_end = None;
+        let mut interps: Vec<Node<'_>> = Vec::new();
+        for child in non_comment_named_children(inner) {
+            match child.kind() {
+                "string_start" => string_start_end = Some(child.end_byte()),
+                "interpolation" => interps.push(child),
+                _ => {}
+            }
+        }
+        if interps.is_empty() {
+            return Err("f-string has no interpolations; skipping".to_string());
+        }
+
+        for interp in &interps {
+            let expr = interp
+                .child_by_field_name("expression")
+                .or_else(|| {
+                    non_comment_named_children(*interp)
+                        .into_iter()
+                        .find(|c| !matches!(c.kind(), "format_specifier" | "type_conversion"))
+                })
+                .ok_or_else(|| "could not parse f-string interpolation expression".to_string())?;
+            if !is_purely_volatile_cache_key_expr(expr, source, language) {
+                return Err(
+                    "prompt_cache_key interpolates non-volatile dynamic identifier (e.g. tenant/org scope); skipping for safety"
+                        .to_string(),
+                );
+            }
+        }
+
+        let start_pos = string_start_end.unwrap_or(inner.start_byte());
+        let first_interp_start = interps[0].start_byte();
+        let leading = if first_interp_start >= start_pos {
+            source[start_pos..first_interp_start].to_string()
+        } else {
+            String::new()
+        };
+        return Ok((leading, quote_char));
+    }
+
+    // Case 2: JS/TS template literal.
+    if matches!(language, Language::Typescript | Language::Javascript)
+        && inner.kind() == "template_string"
+    {
+        if inner
+            .parent()
+            .is_some_and(|p| p.kind() == "call_expression")
+        {
+            return Err("tagged template literal; skipping for safety".to_string());
+        }
+        let subs: Vec<Node<'_>> = non_comment_named_children(inner)
+            .into_iter()
+            .filter(|c| c.kind() == "template_substitution")
+            .collect();
+        if subs.is_empty() {
+            return Err("template literal has no substitutions; skipping".to_string());
+        }
+        for sub in &subs {
+            let sub_children = non_comment_named_children(*sub);
+            if sub_children.len() != 1
+                || !is_purely_volatile_cache_key_expr(sub_children[0], source, language)
+            {
+                return Err(
+                    "prompt_cache_key interpolates non-volatile dynamic identifier (e.g. tenant/org scope); skipping for safety"
+                        .to_string(),
+                );
+            }
+        }
+        let body_start = inner.start_byte() + 1;
+        let first_sub_start = subs[0].start_byte();
+        let leading = if first_sub_start >= body_start {
+            source[body_start..first_sub_start].to_string()
+        } else {
+            String::new()
+        };
+        return Ok((leading, '"'));
+    }
+
+    // Case 3: Binary `+` concatenation.
+    let is_bin = match language {
+        Language::Python => inner.kind() == "binary_operator",
+        Language::Typescript | Language::Javascript => inner.kind() == "binary_expression",
+        Language::Markdown => false,
+    };
+    if is_bin {
+        let mut parts = Vec::new();
+        if !flatten_plus_concat(inner, source, language, &mut parts) || parts.is_empty() {
+            return Err("non-additive binary expression in prompt_cache_key; skipping".to_string());
+        }
+        let mut leading = String::new();
+        let mut seen_dynamic = false;
+        let mut quote_char = '"';
+        let mut captured_quote = false;
+
+        for part in parts {
+            if let Some(static_str) = plain_simple_string_value(part, source, language) {
+                if !captured_quote {
+                    if let Ok(raw) = part.utf8_text(bytes) {
+                        if raw.trim().starts_with('\'') {
+                            quote_char = '\'';
+                        }
+                    }
+                    captured_quote = true;
+                }
+                if !seen_dynamic {
+                    leading.push_str(static_str);
+                }
+            } else if is_purely_volatile_cache_key_expr(part, source, language) {
+                seen_dynamic = true;
+            } else {
+                return Err(
+                    "prompt_cache_key concatenates non-volatile dynamic identifier (e.g. tenant/org scope); skipping for safety"
+                        .to_string(),
+                );
+            }
+        }
+
+        if !seen_dynamic {
+            return Err("concatenation has no volatile dynamic sub-expression".to_string());
+        }
+        return Ok((leading, quote_char));
+    }
+
+    // Case 4: Standalone purely-volatile expression (e.g. `str(uuid.uuid4())`, `crypto.randomUUID()`).
+    if is_purely_volatile_cache_key_expr(inner, source, language) {
+        return Ok((String::new(), '"'));
+    }
+
+    Err(
+        "prompt_cache_key uses non-volatile or complex dynamic expression; skipping for manual review"
+            .to_string(),
+    )
+}
+
+fn plan_openai_volatile_prompt_cache_key_fix<'a>(
+    tree: &'a Tree,
+    source: &'a str,
+    language: Language,
+    path: &Path,
+    finding: &Finding,
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    ordinal: &mut usize,
+) -> Result<TextEdit, String> {
+    let bytes = source.as_bytes();
+    let mut matches: Vec<(u32, Node<'a>)> = Vec::new();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        let value_node = match node.kind() {
+            "keyword_argument" if language == Language::Python => node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+                .filter(|n| n.trim() == "prompt_cache_key")
+                .and_then(|_| node.child_by_field_name("value")),
+            "pair" => pair_key_name(node, source)
+                .filter(|&k| k == "prompt_cache_key")
+                .and_then(|_| node.child_by_field_name("value")),
+            _ => None,
+        };
+
+        if let Some(val) = value_node {
+            let entry_line = node.start_position().row as u32 + 1;
+            matches.push((entry_line, val));
+            continue;
+        }
+
+        let children = non_comment_named_children(node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    matches.sort_by_key(|(_, n)| (n.start_byte(), n.end_byte()));
+    let (_, val_node) = matches
+        .into_iter()
+        .find(|(line, val)| {
+            *line == finding.line
+                && !handled.contains(&(
+                    RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY,
+                    val.start_byte(),
+                    val.end_byte(),
+                ))
+        })
+        .ok_or_else(|| {
+            "could not locate volatile `prompt_cache_key` value node in AST".to_string()
+        })?;
+
+    let (leading_prefix, quote_char) =
+        extract_volatile_cache_key_prefix_and_quote(val_node, source, language)?;
+    let stable_key = build_stable_key_from_prefix(&leading_prefix, path, ordinal);
+    let replacement = format!("{quote_char}{stable_key}{quote_char}");
+
+    handled.insert((
+        RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY,
+        val_node.start_byte(),
+        val_node.end_byte(),
+    ));
+
+    Ok(TextEdit {
+        start: val_node.start_byte(),
+        end: val_node.end_byte(),
+        replacement,
+        rule_id: RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY.to_string(),
+        description: format!("replace volatile prompt_cache_key with stable \"{stable_key}\""),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Autofixer 25: prompt-dynamic-prefix-breaks-cache
+// ---------------------------------------------------------------------------
+
+fn dynamic_prefix_volatile_token_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(datetime|utcnow|now\b|today|timestamp|uuid|random|date\.|time\.|date\.now|toisostring)",
+        )
+        .expect("dynamic prefix volatile token regex is valid")
+    })
+}
+
+fn rewrite_python_dynamic_prefix_fstring(source: &str, node: Node<'_>) -> Result<String, String> {
+    if node.has_error() || node.kind() != "string" {
+        return Err("node is not a valid Python string literal".to_string());
+    }
+    let bytes = source.as_bytes();
+    let raw = node
+        .utf8_text(bytes)
+        .map_err(|_| "non-UTF-8 string literal".to_string())?;
+    let parsed = parse_python_string_literal(raw)?;
+    if !parsed.is_f {
+        return Err("string is not an f-string".to_string());
+    }
+
+    let mut string_start: Option<Node<'_>> = None;
+    let mut string_end: Option<Node<'_>> = None;
+    let mut content_children: Vec<Node<'_>> = Vec::new();
+    for child in non_comment_named_children(node) {
+        match child.kind() {
+            "string_start" => string_start = Some(child),
+            "string_end" => string_end = Some(child),
+            _ => content_children.push(child),
+        }
+    }
+
+    let (Some(start_node), Some(end_node)) = (string_start, string_end) else {
+        return Err("Python f-string missing start/end delimiter nodes".to_string());
+    };
+
+    // Find first non-whitespace content child; it MUST be a volatile interpolation.
+    let first_sig = content_children.into_iter().find(|c| {
+        if c.kind() == "string_content" {
+            !c.utf8_text(bytes).unwrap_or("").trim().is_empty()
+        } else {
+            true
+        }
+    });
+    let Some(first_interp) = first_sig.filter(|c| c.kind() == "interpolation") else {
+        return Err("first content child of f-string is not a volatile interpolation".to_string());
+    };
+
+    let interp_text = first_interp
+        .utf8_text(bytes)
+        .map_err(|_| "non-UTF-8 interpolation".to_string())?;
+    if !dynamic_prefix_volatile_token_regex().is_match(interp_text) {
+        return Err("leading interpolation is not a recognized volatile token".to_string());
+    }
+
+    let tail_raw = &source[first_interp.end_byte()..end_node.start_byte()];
+    let trimmed_start = tail_raw.trim_start();
+    let after_esc_nl = if !parsed.is_raw {
+        trimmed_start.strip_prefix("\\n").unwrap_or(trimmed_start)
+    } else {
+        trimmed_start
+    };
+    let static_body = after_esc_nl.trim_start().trim_end_matches([' ', '\t']);
+
+    if static_body.is_empty() {
+        return Err("no static text follows leading volatile interpolation; skipping".to_string());
+    }
+    if static_body.starts_with('{') {
+        return Err(
+            "multiple consecutive leading interpolations; skipping for manual review".to_string(),
+        );
+    }
+    if ends_with_odd_backslashes(static_body) {
+        return Err("static body ends with dangling backslash; skipping".to_string());
+    }
+    if parsed.delim.len() == 3 {
+        let q = parsed.delim.chars().next().unwrap();
+        if static_body.starts_with(q) || interp_text.ends_with(q) {
+            return Err("triple-quoted reorder hits boundary quote; skipping".to_string());
+        }
+    }
+
+    let start_text = start_node.utf8_text(bytes).unwrap_or("f\"");
+    let end_text = end_node.utf8_text(bytes).unwrap_or("\"");
+    Ok(format!("{start_text}{static_body} {interp_text}{end_text}"))
+}
+
+fn rewrite_js_dynamic_prefix_template(source: &str, node: Node<'_>) -> Result<String, String> {
+    if node.has_error() || node.kind() != "template_string" {
+        return Err("node is not a valid JS/TS template string".to_string());
+    }
+    if node.parent().is_some_and(|p| p.kind() == "call_expression") {
+        return Err("tagged template literal; skipping for safety".to_string());
+    }
+    let bytes = source.as_bytes();
+    let raw = node
+        .utf8_text(bytes)
+        .map_err(|_| "non-UTF-8 template literal".to_string())?;
+    if !(raw.starts_with('`') && raw.ends_with('`') && raw.len() >= 2) {
+        return Err("malformed template string".to_string());
+    }
+
+    let first_sig = non_comment_named_children(node).into_iter().find(|c| {
+        if c.kind() == "string_fragment" {
+            !c.utf8_text(bytes).unwrap_or("").trim().is_empty()
+        } else {
+            true
+        }
+    });
+    let Some(first_sub) = first_sig.filter(|c| c.kind() == "template_substitution") else {
+        return Err("first child of template literal is not a volatile substitution".to_string());
+    };
+
+    let sub_text = first_sub
+        .utf8_text(bytes)
+        .map_err(|_| "non-UTF-8 template substitution".to_string())?;
+    if !dynamic_prefix_volatile_token_regex().is_match(sub_text) {
+        return Err("leading template substitution is not a recognized volatile token".to_string());
+    }
+
+    let tail_raw = &source[first_sub.end_byte()..node.end_byte() - 1];
+    let trimmed_start = tail_raw.trim_start();
+    let after_esc_nl = trimmed_start.strip_prefix("\\n").unwrap_or(trimmed_start);
+    let static_body = after_esc_nl.trim_start().trim_end_matches([' ', '\t']);
+
+    if static_body.is_empty() {
+        return Err("no static text follows leading volatile substitution; skipping".to_string());
+    }
+    if static_body.starts_with("${") {
+        return Err(
+            "multiple consecutive leading substitutions; skipping for manual review".to_string(),
+        );
+    }
+    if ends_with_odd_backslashes(static_body) {
+        return Err("static body ends with dangling backslash; skipping".to_string());
+    }
+
+    Ok(format!("`{static_body} {sub_text}`"))
+}
+
+fn plan_prompt_dynamic_prefix_breaks_cache_fix<'a>(
+    tree: &'a Tree,
+    source: &'a str,
+    language: Language,
+    finding: &Finding,
+    handled: &mut HashSet<(&'static str, usize, usize)>,
+    existing_edits: &[TextEdit],
+) -> Result<Option<TextEdit>, String> {
+    let target_kind = match language {
+        Language::Python => "string",
+        Language::Typescript | Language::Javascript => "template_string",
+        Language::Markdown => return Err("unsupported language".to_string()),
+    };
+
+    let mut candidates: Vec<Node<'a>> = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == target_kind
+            && node.start_position().row as u32 + 1 == finding.line
+            && !handled.contains(&(
+                RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
+                node.start_byte(),
+                node.end_byte(),
+            ))
+        {
+            candidates.push(node);
+        }
+        let children = non_comment_named_children(node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    candidates.sort_by_key(|n| (n.start_byte(), n.end_byte()));
+
+    let mut last_err: Option<String> = None;
+    for node in candidates {
+        // CRITICAL SPAN-CONFLICT GUARD: if a higher-priority rule (such as
+        // `prompt-volatile-in-system-prompt`'s 2-block Anthropic split) already
+        // rewrites this span, defer cleanly without emitting a conflicting edit.
+        if edits_already_cover_span(existing_edits, node.start_byte(), node.end_byte()) {
+            handled.insert((
+                RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
+                node.start_byte(),
+                node.end_byte(),
+            ));
+            return Ok(None);
+        }
+
+        let rewritten = match language {
+            Language::Python => rewrite_python_dynamic_prefix_fstring(source, node),
+            Language::Typescript | Language::Javascript => {
+                rewrite_js_dynamic_prefix_template(source, node)
+            }
+            Language::Markdown => Err("unsupported language".to_string()),
+        };
+
+        match rewritten {
+            Ok(replacement) => {
+                handled.insert((
+                    RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
+                    node.start_byte(),
+                    node.end_byte(),
+                ));
+                return Ok(Some(TextEdit {
+                    start: node.start_byte(),
+                    end: node.end_byte(),
+                    replacement,
+                    rule_id: RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE.to_string(),
+                    description: "move leading volatile interpolation to end of prompt".to_string(),
+                }));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        "could not locate unambiguous dynamic-prefix f-string or template literal on flagged line"
+            .to_string()
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // SARIF 2.1.0 deterministic fix conversion (`--fix-dry-run --format sarif`)
 // ---------------------------------------------------------------------------
 
@@ -6944,6 +8131,7 @@ client.responses.create(
     model="gpt-5.4",
     prompt_cache_key="agent-v1",
     store=False,
+    max_tool_calls=10,
     tools=[t for t in ALL_TOOLS if t["enabled"]],
     input="hi",
 )
@@ -7325,8 +8513,8 @@ resp = client.chat.completions.create(
     // -----------------------------------------------------------------------
 
     #[test]
-    fn supported_autofix_rules_has_20_entries_and_matches_core() {
-        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 20);
+    fn supported_autofix_rules_has_25_entries_and_matches_core() {
+        assert_eq!(SUPPORTED_AUTOFIX_RULES.len(), 25);
         assert_eq!(
             SUPPORTED_AUTOFIX_RULES,
             tt_inspect_core::output::AUTOFIXABLE_RULE_IDS
@@ -9104,7 +10292,496 @@ export async function buildCache(doc: string) {
     }
 
     // -----------------------------------------------------------------------
-    // Existing should-detect fixtures round-trip verification (all 20 rules)
+    // 21–25. Wave 16A-1 autofixers (OpenAI Responses tool calls, web search
+    //        context size, Anthropic effort, volatile cache key, dynamic prefix)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn autofix_openai_responses_unbounded_tool_calls_clamps_and_inserts() {
+        let py_insert = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.responses.create(
+    model="gpt-5.4",
+    store=False,
+    prompt_cache_key="search-v1",
+    tools=[{"type": "web_search_preview"}],
+    input="Latest docs",
+)
+"#;
+        let fixed_py = assert_round_trip(
+            py_insert,
+            Language::Python,
+            "src/tools.py",
+            RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS,
+        );
+        assert!(fixed_py.contains("max_tool_calls=10,"));
+
+        let py_clamp = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.responses.create(
+    model="gpt-5.4",
+    store=False,
+    prompt_cache_key="search-v1",
+    tools=MY_TOOLS,
+    max_tool_calls=60,
+    input="Deep dive",
+)
+"#;
+        let fixed_py_clamp = assert_round_trip(
+            py_clamp,
+            Language::Python,
+            "src/tools.py",
+            RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS,
+        );
+        assert!(fixed_py_clamp.contains("max_tool_calls=10,"));
+
+        let ts_insert = r#"import OpenAI from "openai";
+const client = new OpenAI();
+export async function run(prompt: string) {
+  return client.responses.create({
+    model: "gpt-5.4",
+    store: false,
+    prompt_cache_key: "run-v1",
+    tools: [{ type: "web_search" }],
+    input: prompt,
+  });
+}
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_insert,
+            Language::Typescript,
+            "src/tools.ts",
+            RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS,
+        );
+        assert!(fixed_ts.contains("max_tool_calls: 10,"));
+
+        let js_null = r#"const OpenAI = require("openai");
+const client = new OpenAI();
+client.responses.create({
+  model: "gpt-5.4",
+  store: false,
+  prompt_cache_key: "run-v1",
+  tools: myTools,
+  max_tool_calls: undefined,
+  input: "hi",
+});
+"#;
+        let fixed_js = assert_round_trip(
+            js_null,
+            Language::Javascript,
+            "src/tools.js",
+            RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS,
+        );
+        assert!(fixed_js.contains("max_tool_calls: 10,"));
+    }
+
+    #[test]
+    fn autofix_openai_web_search_high_context_size_preserves_quotes() {
+        let py_single = r#"from openai import OpenAI
+client = OpenAI()
+resp = client.responses.create(
+    model="gpt-5.4",
+    store=False,
+    prompt_cache_key="search-v1",
+    max_tool_calls=5,
+    tools=[{'type': 'web_search_preview', 'search_context_size': 'high'}],
+    input="Latest benchmarks",
+)
+"#;
+        let fixed_py = assert_round_trip(
+            py_single,
+            Language::Python,
+            "src/web_search.py",
+            RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE,
+        );
+        assert!(fixed_py.contains("'search_context_size': 'medium'"));
+
+        let ts_double = r#"import OpenAI from "openai";
+const client = new OpenAI();
+export async function search(q: string) {
+  return client.chat.completions.create({
+    model: "gpt-4o-search-preview",
+    max_tokens: 512,
+    web_search_options: { search_context_size: "high" },
+    messages: [{ role: "user", content: q }],
+  });
+}
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_double,
+            Language::Typescript,
+            "src/web_search.ts",
+            RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE,
+        );
+        assert!(fixed_ts.contains(r#"web_search_options: { search_context_size: "medium" }"#));
+
+        let js_single = r#"const WEB_SEARCH = { type: 'web_search', search_context_size: 'high' };
+module.exports = { WEB_SEARCH };
+"#;
+        let fixed_js = assert_round_trip(
+            js_single,
+            Language::Javascript,
+            "src/web_search.js",
+            RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE,
+        );
+        assert!(fixed_js.contains("search_context_size: 'medium'"));
+    }
+
+    #[test]
+    fn autofix_anthropic_effort_max_or_high_preserves_quotes_across_endpoints() {
+        let py_high = r#"import anthropic
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-opus-4-7",
+    max_tokens=4096,
+    system=[{"type": "text", "text": "Audit.", "cache_control": {"type": "ephemeral"}}],
+    output_config={"effort": "high"},
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#;
+        let fixed_py = assert_round_trip(
+            py_high,
+            Language::Python,
+            "src/effort.py",
+            RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH,
+        );
+        assert!(fixed_py.contains(r#"output_config={"effort": "medium"}"#));
+
+        let py_beta_single = r#"from anthropic import AsyncAnthropic
+client = AsyncAnthropic()
+async def solve(prompt: str):
+    return await client.beta.messages.create(
+        model="claude-opus-4-7",
+        max_tokens=4096,
+        system=[{"type": "text", "text": "Solve.", "cache_control": {"type": "ephemeral"}}],
+        output_config={'effort': 'max'},
+        messages=[{"role": "user", "content": prompt}],
+    )
+"#;
+        let fixed_py_beta = assert_round_trip(
+            py_beta_single,
+            Language::Python,
+            "src/effort_beta.py",
+            RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH,
+        );
+        assert!(fixed_py_beta.contains("output_config={'effort': 'medium'}"));
+
+        let ts_stream = r#"import Anthropic from "@anthropic-ai/sdk";
+const client = new Anthropic();
+export function run(prompt: string) {
+  return client.messages.stream({
+    model: "claude-opus-4-7",
+    max_tokens: 4096,
+    system: [{ type: "text", text: "Plan.", cache_control: { type: "ephemeral" } }],
+    output_config: { effort: 'max' },
+    messages: [{ role: "user", content: prompt }],
+  });
+}
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_stream,
+            Language::Typescript,
+            "src/effort.ts",
+            RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH,
+        );
+        assert!(fixed_ts.contains("output_config: { effort: 'medium' }"));
+    }
+
+    #[test]
+    fn autofix_openai_volatile_prompt_cache_key_rewrites_pure_volatile_and_skips_tenant_keys() {
+        // Pure volatile Python f-string with leading static prefix.
+        let py_prefix = r#"import uuid
+from openai import OpenAI
+client = OpenAI()
+client.responses.create(
+    model="gpt-5.4",
+    store=False,
+    prompt_cache_key=f"agent-{uuid.uuid4()}",
+    input="hi",
+)
+"#;
+        let fixed_py = assert_round_trip(
+            py_prefix,
+            Language::Python,
+            "src/triage.py",
+            RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY,
+        );
+        assert!(fixed_py.contains(r#"prompt_cache_key="agent-v1""#));
+
+        // Pure volatile TS template literal -> plain double-quoted key preserving prefix.
+        let ts_prefix = r#"import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-5.4",
+  store: false,
+  prompt_cache_key: `triage-${crypto.randomUUID()}`,
+  input: "hi",
+});
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_prefix,
+            Language::Typescript,
+            "src/triage.ts",
+            RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY,
+        );
+        assert!(fixed_ts.contains(r#"prompt_cache_key: "triage-v1""#));
+
+        // JS `+` concatenation with leading static prefix.
+        let js_concat = r#"const { nanoid } = require("nanoid");
+const OpenAI = require("openai");
+const client = new OpenAI();
+client.chat.completions.create({
+  model: "gpt-5.4",
+  prompt_cache_key: "worker-" + nanoid(),
+  messages: [{ role: "user", content: "hi" }],
+});
+"#;
+        let fixed_js = assert_round_trip(
+            js_concat,
+            Language::Javascript,
+            "src/worker.js",
+            RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY,
+        );
+        assert!(fixed_js.contains(r#"prompt_cache_key: "worker-v1""#));
+
+        // Pure volatile with NO static prefix -> falls back to `derive_prompt_cache_key(path)`.
+        let py_no_prefix = r#"import uuid
+from openai import OpenAI
+client = OpenAI()
+client.responses.create(
+    model="gpt-5.4",
+    store=False,
+    prompt_cache_key=f"{uuid.uuid4()}",
+    input="hi",
+)
+"#;
+        let fixed_fallback = assert_round_trip(
+            py_no_prefix,
+            Language::Python,
+            "src/billing_router.py",
+            RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY,
+        );
+        assert!(fixed_fallback.contains(r#"prompt_cache_key="billing-router-v1""#));
+
+        // CRITICAL SAFETY GUARD: tenant / org / user / workspace-scoped keys MUST skip to skipped_manual!
+        let tenant_cases = [
+            (
+                Language::Python,
+                "src/tenant.py",
+                r#"import uuid
+from openai import OpenAI
+client = OpenAI()
+client.responses.create(
+    model="gpt-5.4",
+    store=False,
+    prompt_cache_key=f"agent-{tenant_id}-{uuid.uuid4()}",
+    input="hi",
+)
+"#,
+            ),
+            (
+                Language::Python,
+                "src/org.py",
+                r#"from openai import OpenAI
+client = OpenAI()
+client.chat.completions.create(
+    model="gpt-5.4",
+    prompt_cache_key="org-" + org_id + "-" + str(request_id),
+    messages=[{"role": "user", "content": "hi"}],
+)
+"#,
+            ),
+            (
+                Language::Typescript,
+                "src/ws.ts",
+                r#"import OpenAI from "openai";
+const client = new OpenAI();
+await client.responses.create({
+  model: "gpt-5.4",
+  store: false,
+  prompt_cache_key: `triage-${workspaceId}-${crypto.randomUUID()}`,
+  input: "hi",
+});
+"#,
+            ),
+            (
+                Language::Javascript,
+                "src/user.js",
+                r#"const OpenAI = require("openai");
+const client = new OpenAI();
+client.chat.completions.create({
+  model: "gpt-5.4",
+  prompt_cache_key: `chat-${user_id}-${Date.now()}`,
+  messages: [{ role: "user", content: "hi" }],
+});
+"#,
+            ),
+        ];
+
+        for (lang, path, src) in tenant_cases {
+            let initial = findings_for_rule(src, lang, path, RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY);
+            assert_eq!(
+                initial.len(),
+                1,
+                "expected volatile key rule to fire on tenant-scoped case {path}"
+            );
+            let outcome = fix_source(src, lang, path, &initial);
+            assert!(
+                outcome.applied_edits.is_empty(),
+                "tenant-scoped volatile key MUST NOT be auto-rewritten on {path}; got edits: {:?}",
+                outcome.applied_edits
+            );
+            assert_eq!(outcome.fixed, src);
+            assert!(
+                outcome
+                    .skipped_manual
+                    .iter()
+                    .any(|s| s.rule_id == RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY),
+                "expected skipped_manual entry for tenant-scoped key on {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn autofix_prompt_dynamic_prefix_moves_to_end_and_defers_to_anthropic_two_block_split() {
+        // Python single-quoted f-string preserves single quotes and clean single space.
+        let py_single = r#"import datetime
+system_prompt = f'{datetime.datetime.now()} You are a helpful assistant.'
+"#;
+        let fixed_py = assert_round_trip(
+            py_single,
+            Language::Python,
+            "src/prompt.py",
+            RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
+        );
+        assert!(
+            fixed_py.contains(
+                "system_prompt = f'You are a helpful assistant. {datetime.datetime.now()}'"
+            ),
+            "unexpected Python dynamic-prefix fix:\n{fixed_py}"
+        );
+
+        // TypeScript template string moves leading substitution to end.
+        let ts_tmpl = r#"const systemPrompt = `${Date.now()} You are a precise code reviewer.`;
+export { systemPrompt };
+"#;
+        let fixed_ts = assert_round_trip(
+            ts_tmpl,
+            Language::Typescript,
+            "src/prompt.ts",
+            RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
+        );
+        assert!(
+            fixed_ts
+                .contains("const systemPrompt = `You are a precise code reviewer. ${Date.now()}`;"),
+            "unexpected TS dynamic-prefix fix:\n{fixed_ts}"
+        );
+
+        // CRITICAL SPAN-CONFLICT GUARD: on a multiline Anthropic `messages.create(system=...)`
+        // where BOTH `prompt-volatile-in-system-prompt` and `prompt-dynamic-prefix-breaks-cache`
+        // fire on the same span, `prompt-volatile-in-system-prompt` wins and emits the richer
+        // 2-block split without any conflict or skipped_manual entry.
+        let py_anthropic_overlap = r#"import anthropic
+from datetime import datetime
+
+client = anthropic.Anthropic()
+resp = client.messages.create(
+    model="claude-sonnet-4-6",
+    max_tokens=1024,
+    system=f"{datetime.now()}\nYou are a principal Rust reviewer.",
+    messages=[{"role": "user", "content": "audit"}],
+)
+"#;
+        let initial_py = run_all_rules(py_anthropic_overlap, Language::Python, "src/claude.py");
+        assert!(initial_py
+            .iter()
+            .any(|f| f.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        assert!(initial_py
+            .iter()
+            .any(|f| f.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
+
+        let out_py = fix_source(
+            py_anthropic_overlap,
+            Language::Python,
+            "src/claude.py",
+            &initial_py,
+        );
+        assert!(!out_py.rolled_back_on_syntax_error);
+        assert!(out_py
+            .applied_edits
+            .iter()
+            .any(|e| e.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        assert!(
+            !out_py
+                .applied_edits
+                .iter()
+                .any(|e| e.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE),
+            "dynamic-prefix edit must defer to prompt-volatile-in-system-prompt on same span"
+        );
+        assert!(
+            !out_py
+                .skipped_manual
+                .iter()
+                .any(|s| s.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE),
+            "deferred dynamic-prefix finding must not produce noisy skipped_manual conflict: {:?}",
+            out_py.skipped_manual
+        );
+        assert!(out_py
+            .fixed
+            .contains(r#""cache_control": {"type": "ephemeral"}"#));
+        let after_py = run_all_rules(&out_py.fixed, Language::Python, "src/claude.py");
+        assert!(!after_py
+            .iter()
+            .any(|f| f.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        assert!(!after_py
+            .iter()
+            .any(|f| f.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
+
+        // Same span-conflict guard in TypeScript.
+        let ts_anthropic_overlap = r#"import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic();
+await client.messages.create({
+  model: "claude-sonnet-4-6",
+  max_tokens: 1024,
+  system: `${new Date().toISOString()}\nYou are a strict API reviewer.`,
+  messages: [{ role: "user", content: "review" }],
+});
+"#;
+        let initial_ts = run_all_rules(ts_anthropic_overlap, Language::Typescript, "src/claude.ts");
+        assert!(initial_ts
+            .iter()
+            .any(|f| f.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        assert!(initial_ts
+            .iter()
+            .any(|f| f.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
+
+        let out_ts = fix_source(
+            ts_anthropic_overlap,
+            Language::Typescript,
+            "src/claude.ts",
+            &initial_ts,
+        );
+        assert!(!out_ts.rolled_back_on_syntax_error);
+        assert!(out_ts
+            .applied_edits
+            .iter()
+            .any(|e| e.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
+        assert!(!out_ts
+            .applied_edits
+            .iter()
+            .any(|e| e.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
+        assert!(!out_ts
+            .skipped_manual
+            .iter()
+            .any(|s| s.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
+        assert!(out_ts
+            .fixed
+            .contains(r#"cache_control: { type: "ephemeral" }"#));
+    }
+
+    // -----------------------------------------------------------------------
+    // Existing should-detect fixtures round-trip verification (all 25 rules)
     // -----------------------------------------------------------------------
 
     #[test]
@@ -9159,7 +10836,18 @@ export async function buildCache(doc: string) {
             (RULE_VERCEL_AI_ANTHROPIC_CACHE_MISSING, &[]),
             (RULE_LANGGRAPH_RECURSION_LIMIT_UNBOUNDED, &[]),
             (RULE_GEMINI_CACHED_CONTENT_EXCESSIVE_TTL, &[]),
+            (RULE_OPENAI_RESPONSES_UNBOUNDED_TOOL_CALLS, &[]),
+            (RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE, &[]),
+            (RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH, &[]),
+            (RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY, &[]),
+            (RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE, &[]),
         ];
+
+        assert_eq!(
+            rules_and_expected_manual.len(),
+            SUPPORTED_AUTOFIX_RULES.len(),
+            "round-trip sweep must cover every shipped autofixer"
+        );
 
         let mut total_fixed = 0usize;
         let mut total_expected_manual = 0usize;
@@ -9210,8 +10898,8 @@ export async function buildCache(doc: string) {
         }
 
         assert!(
-            total_fixed >= 108,
-            "expected at least 108 fixtures fixed cleanly across all 20 autofixers, got {total_fixed}"
+            total_fixed >= 138,
+            "expected at least 138 fixtures fixed cleanly across all 25 autofixers, got {total_fixed}"
         );
         assert_eq!(total_expected_manual, 14);
     }

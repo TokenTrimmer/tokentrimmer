@@ -145,7 +145,7 @@ impl BoundListener {
 /// Bind `config.bind` (including ephemeral `127.0.0.1:0`), initialize the
 /// session log, and spawn the Axum proxy listener in the background.
 pub async fn spawn_bound(mut config: Config) -> Result<BoundListener, ListenerError> {
-    let log = SessionLog::new(&config.session_log_dir)
+    let log = SessionLog::new_with_trace_out(&config.session_log_dir, config.trace_out.clone())
         .map_err(|e| ListenerError::SessionLog(e.to_string()))?;
     let log = Arc::new(log);
     let http = build_http_client()?;
@@ -305,6 +305,8 @@ mod tests {
             cache_write_surcharge_usd: None,
             cache_miss_cause: Some("system_volatile_line".into()),
             first_divergent_section: Some("system".into()),
+            canonicalized_tools: None,
+            budget_rejected: None,
         })
         .unwrap();
         log.record_prefix_diff(

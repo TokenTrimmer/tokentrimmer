@@ -356,6 +356,11 @@ pub struct CacheEntry {
     pub org_id: Uuid,
     /// Dense embedding vector for the cached prompt. Dimensionality matches
     /// the embedding model (e.g. 1536 for `text-embedding-3-small`).
+    ///
+    /// Required on [`L2Cache::insert`]. On [`PostgresL2Cache::lookup`], this
+    /// field is intentionally returned empty (`Vec::new()`) to avoid shipping
+    /// the ~6 KiB vector back over the wire when callers only consume
+    /// `similarity` and the cached response/metadata.
     pub embedding: Vec<f32>,
     /// Serialized [`tt_shared::ChatCompletionResponse`] bytes (JSON).
     pub response: Vec<u8>,
@@ -710,6 +715,107 @@ fn embedding_is_finite(v: &[f32]) -> bool {
 // l2_context_text — canonicalized embedding input  (fix §2.3)
 // ---------------------------------------------------------------------------
 
+/// Exact byte length of `content` when its text parts are joined with `" "`.
+/// Returns `0` iff the joined text would be empty (matching `join(" ").is_empty()`,
+/// including edge cases like two empty `ContentPart::Text` entries joining to `" "`).
+fn content_text_len(content: &MessageContent) -> usize {
+    match content {
+        MessageContent::Text(s) => s.len(),
+        MessageContent::Parts(parts) => {
+            let mut len = 0usize;
+            let mut text_count = 0usize;
+            for p in parts {
+                if let ContentPart::Text { text } = p {
+                    len += text.len();
+                    text_count += 1;
+                }
+            }
+            if text_count > 1 {
+                len + (text_count - 1)
+            } else {
+                len
+            }
+        }
+    }
+}
+
+/// Append `content`'s text directly into `buf` (joining multi-part text blocks
+/// with a single space) without allocating intermediate `String`s or `Vec`s.
+fn append_content_text(buf: &mut String, content: &MessageContent) {
+    match content {
+        MessageContent::Text(s) => buf.push_str(s),
+        MessageContent::Parts(parts) => {
+            let mut first = true;
+            for p in parts {
+                if let ContentPart::Text { text } = p {
+                    if !first {
+                        buf.push(' ');
+                    }
+                    buf.push_str(text);
+                    first = false;
+                }
+            }
+        }
+    }
+}
+
+/// Build the canonical L2 context string in a single pre-sized `String` buffer.
+fn build_l2_context_text(req: &ChatCompletionRequest, include_tools: bool) -> Option<String> {
+    // Pass 1: compute the exact output byte length so we perform at most one
+    // heap allocation for the entire conversation.
+    let mut total_len = 0usize;
+    let mut non_empty_msgs = 0usize;
+    for msg in &req.messages {
+        let (prefix, content) = match msg {
+            Message::System { content } => ("[system] ", content),
+            Message::User { content, .. } => ("[user] ", content),
+            Message::Assistant {
+                content: Some(content),
+                ..
+            } => ("[assistant] ", content),
+            Message::Assistant { content: None, .. } => continue,
+            Message::Tool { content, .. } if include_tools => ("[tool] ", content),
+            Message::Tool { .. } => continue,
+        };
+        let text_len = content_text_len(content);
+        if text_len > 0 {
+            total_len += prefix.len() + text_len;
+            non_empty_msgs += 1;
+        }
+    }
+
+    if non_empty_msgs == 0 {
+        return None;
+    }
+    total_len += non_empty_msgs - 1; // '\n' separators between messages
+
+    // Pass 2: write directly into the single pre-sized buffer.
+    let mut out = String::with_capacity(total_len);
+    for msg in &req.messages {
+        let (prefix, content) = match msg {
+            Message::System { content } => ("[system] ", content),
+            Message::User { content, .. } => ("[user] ", content),
+            Message::Assistant {
+                content: Some(content),
+                ..
+            } => ("[assistant] ", content),
+            Message::Assistant { content: None, .. } => continue,
+            Message::Tool { content, .. } if include_tools => ("[tool] ", content),
+            Message::Tool { .. } => continue,
+        };
+        if content_text_len(content) == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(prefix);
+        append_content_text(&mut out, content);
+    }
+    debug_assert_eq!(out.len(), total_len);
+    Some(out)
+}
+
 /// Build the canonicalized text that is embedded for L2 cache lookup/insert.
 ///
 /// Using only the last user message as the embedding key causes different
@@ -732,54 +838,7 @@ fn embedding_is_finite(v: &[f32]) -> bool {
 /// This function is `pub` so the test suite can verify it directly; callers
 /// inside `crates/core` should import it from `tt_cache`.
 pub fn l2_context_text(req: &ChatCompletionRequest) -> Option<String> {
-    fn message_text(content: &MessageContent) -> String {
-        match content {
-            MessageContent::Text(s) => s.clone(),
-            MessageContent::Parts(parts) => {
-                let mut text_parts = Vec::new();
-                for p in parts {
-                    if let ContentPart::Text { text } = p {
-                        text_parts.push(text.as_str());
-                    }
-                }
-                text_parts.join(" ")
-            }
-        }
-    }
-    let mut parts: Vec<String> = Vec::new();
-
-    for msg in &req.messages {
-        match msg {
-            Message::System { content } => {
-                let t = message_text(content);
-                if !t.is_empty() {
-                    parts.push(format!("[system] {t}"));
-                }
-            }
-            Message::User { content, .. } => {
-                let t = message_text(content);
-                if !t.is_empty() {
-                    parts.push(format!("[user] {t}"));
-                }
-            }
-            Message::Assistant { content, .. } => {
-                if let Some(c) = content {
-                    let t = message_text(c);
-                    if !t.is_empty() {
-                        parts.push(format!("[assistant] {t}"));
-                    }
-                }
-            }
-            // Tool messages are omitted — opaque JSON, low semantic signal.
-            Message::Tool { .. } => {}
-        }
-    }
-
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
+    build_l2_context_text(req, false)
 }
 
 /// Build the canonicalized text for the **tool-result embedding axis**
@@ -805,61 +864,7 @@ pub fn l2_context_text(req: &ChatCompletionRequest) -> Option<String> {
 /// `pub` so the test suite can verify it directly; callers inside `crates/core`
 /// import it from `tt_cache`.
 pub fn l2_tool_context_text(req: &ChatCompletionRequest) -> Option<String> {
-    fn message_text(content: &MessageContent) -> String {
-        match content {
-            MessageContent::Text(s) => s.clone(),
-            MessageContent::Parts(parts) => {
-                let mut text_parts = Vec::new();
-                for p in parts {
-                    if let ContentPart::Text { text } = p {
-                        text_parts.push(text.as_str());
-                    }
-                }
-                text_parts.join(" ")
-            }
-        }
-    }
-    let mut parts: Vec<String> = Vec::new();
-
-    for msg in &req.messages {
-        match msg {
-            Message::System { content } => {
-                let t = message_text(content);
-                if !t.is_empty() {
-                    parts.push(format!("[system] {t}"));
-                }
-            }
-            Message::User { content, .. } => {
-                let t = message_text(content);
-                if !t.is_empty() {
-                    parts.push(format!("[user] {t}"));
-                }
-            }
-            Message::Assistant { content, .. } => {
-                if let Some(c) = content {
-                    let t = message_text(c);
-                    if !t.is_empty() {
-                        parts.push(format!("[assistant] {t}"));
-                    }
-                }
-            }
-            // The differentiator vs. `l2_context_text`: tool-result content is
-            // INCLUDED on this axis so sub-step turns differing only by tool
-            // result are distinguished (gap G4).
-            Message::Tool { content, .. } => {
-                let t = message_text(content);
-                if !t.is_empty() {
-                    parts.push(format!("[tool] {t}"));
-                }
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
+    build_l2_context_text(req, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,6 +1292,28 @@ impl PostgresL2Cache {
     }
 }
 
+/// SQL for [`PostgresL2Cache::lookup`].
+///
+/// Deliberately omits the raw `embedding` column (~6 KiB for 1536-dim vectors)
+/// from the `SELECT` projection: Postgres computes cosine distance server-side
+/// via `embedding <=> $2` and returns `similarity`, while no caller reads
+/// `CacheEntry::embedding` after `lookup()`.
+const POSTGRES_LOOKUP_SQL: &str = r#"
+    SELECT id, org_id, response, model, embedding_model,
+           input_tokens, output_tokens, baseline_cost_usd, hit_count,
+           quality_score, judge_verdict, created_at, expires_at,
+           lexical_sig, request_delta_evidence_state,
+           CAST(1.0 - (embedding <=> $2) AS REAL) AS similarity
+      FROM cache_entries
+     WHERE org_id = $1
+       AND expires_at > now()
+       AND model = $4
+       AND embedding_model = $5
+       AND CAST(1.0 - (embedding <=> $2) AS REAL) >= $3
+     ORDER BY embedding <=> $2
+     LIMIT 1
+"#;
+
 #[async_trait]
 impl L2Cache for PostgresL2Cache {
     /// Insert a [`CacheEntry`] into the `cache_entries` table.
@@ -1370,41 +1397,26 @@ impl L2Cache for PostgresL2Cache {
         let vec = pgvector::Vector::from(query_embedding.to_vec());
 
         // Run inside a transaction so `SET LOCAL hnsw.ef_search` scopes to this
-        // query only. The raised ef_search keeps recall high once the org
-        // filter discards other tenants' candidates (see [`DEFAULT_EF_SEARCH`]).
-        // `SET` does not accept bind parameters, so the value is formatted in —
-        // it is an `i64` we own (never user input), so this is injection-safe.
+        // query only (required for PgBouncer transaction pooling). The raised
+        // ef_search keeps recall high once the org filter discards other
+        // tenants' candidates (see [`DEFAULT_EF_SEARCH`]). `SET` does not accept
+        // bind parameters, so the value is formatted in — it is an `i64` we own
+        // (never user input), so this is injection-safe.
         let mut tx = self.pool.begin().await.map_err(CacheError::Sqlx)?;
         sqlx::query(&format!("SET LOCAL hnsw.ef_search = {}", self.ef_search))
             .execute(&mut *tx)
             .await
             .map_err(CacheError::Sqlx)?;
 
-        let row = sqlx::query(
-            r#"
-            SELECT id, org_id, embedding, response, model, embedding_model,
-                   input_tokens, output_tokens, baseline_cost_usd, hit_count,
-                   quality_score, judge_verdict, created_at, expires_at,
-                   lexical_sig, request_delta_evidence_state,
-                   CAST(1.0 - (embedding <=> $2) AS REAL) AS similarity
-              FROM cache_entries
-             WHERE org_id = $1
-               AND expires_at > now()
-               AND model = $4
-               AND embedding_model = $5
-               AND CAST(1.0 - (embedding <=> $2) AS REAL) >= $3
-             ORDER BY embedding <=> $2
-             LIMIT 1
-            "#,
-        )
-        .bind(org_id)
-        .bind(vec)
-        .bind(threshold)
-        .bind(chat_model)
-        .bind(embedding_model)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(CacheError::Sqlx)?;
+        let row = sqlx::query(POSTGRES_LOOKUP_SQL)
+            .bind(org_id)
+            .bind(vec)
+            .bind(threshold)
+            .bind(chat_model)
+            .bind(embedding_model)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(CacheError::Sqlx)?;
 
         tx.commit().await.map_err(CacheError::Sqlx)?;
 
@@ -1415,7 +1427,6 @@ impl L2Cache for PostgresL2Cache {
         use sqlx::Row;
         let id: Uuid = row.try_get("id").map_err(CacheError::Sqlx)?;
         let org_id: Uuid = row.try_get("org_id").map_err(CacheError::Sqlx)?;
-        let embedding_vec: pgvector::Vector = row.try_get("embedding").map_err(CacheError::Sqlx)?;
         let response_json: serde_json::Value = row.try_get("response").map_err(CacheError::Sqlx)?;
         let model: String = row.try_get("model").map_err(CacheError::Sqlx)?;
         let embedding_model_col: String =
@@ -1457,7 +1468,10 @@ impl L2Cache for PostgresL2Cache {
         let entry = CacheEntry {
             id,
             org_id,
-            embedding: embedding_vec.to_vec(),
+            // Intentionally omitted from `POSTGRES_LOOKUP_SQL` to avoid
+            // transferring ~6 KiB per hit over the wire (no lookup caller
+            // inspects `entry.embedding`).
+            embedding: Vec::new(),
             response: response_bytes,
             model,
             embedding_model: embedding_model_col,
@@ -2457,6 +2471,205 @@ mod tests {
             ca, cb,
             "the existing main key is unchanged by the tool axis — turns differing \
              only by tool result must still key identically"
+        );
+    }
+
+    // ── Single-buffer l2_context_text equivalence & lookup SQL guard ────────
+
+    #[test]
+    fn l2_context_text_single_buffer_matches_legacy() {
+        use tt_shared::messages::ImageUrl;
+
+        fn legacy_context_text(req: &ChatCompletionRequest, include_tools: bool) -> Option<String> {
+            fn message_text(content: &MessageContent) -> String {
+                match content {
+                    MessageContent::Text(s) => s.clone(),
+                    MessageContent::Parts(parts) => {
+                        let mut text_parts = Vec::new();
+                        for p in parts {
+                            if let ContentPart::Text { text } = p {
+                                text_parts.push(text.as_str());
+                            }
+                        }
+                        text_parts.join(" ")
+                    }
+                }
+            }
+            let mut parts: Vec<String> = Vec::new();
+            for msg in &req.messages {
+                match msg {
+                    Message::System { content } => {
+                        let t = message_text(content);
+                        if !t.is_empty() {
+                            parts.push(format!("[system] {t}"));
+                        }
+                    }
+                    Message::User { content, .. } => {
+                        let t = message_text(content);
+                        if !t.is_empty() {
+                            parts.push(format!("[user] {t}"));
+                        }
+                    }
+                    Message::Assistant { content, .. } => {
+                        if let Some(c) = content {
+                            let t = message_text(c);
+                            if !t.is_empty() {
+                                parts.push(format!("[assistant] {t}"));
+                            }
+                        }
+                    }
+                    Message::Tool { content, .. } if include_tools => {
+                        let t = message_text(content);
+                        if !t.is_empty() {
+                            parts.push(format!("[tool] {t}"));
+                        }
+                    }
+                    Message::Tool { .. } => {}
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+
+        let cases: Vec<ChatCompletionRequest> = vec![
+            // Empty messages -> None.
+            ChatCompletionRequest::default(),
+            // Purely multimodal / empty text -> None.
+            ChatCompletionRequest {
+                messages: vec![
+                    Message::System {
+                        content: MessageContent::Text(String::new()),
+                    },
+                    Message::User {
+                        content: MessageContent::Parts(vec![
+                            ContentPart::ImageUrl {
+                                image_url: ImageUrl {
+                                    url: "https://example.com/img.png".into(),
+                                    detail: None,
+                                },
+                            },
+                            ContentPart::Text {
+                                text: String::new(),
+                            },
+                        ]),
+                        name: None,
+                    },
+                    Message::Assistant {
+                        content: None,
+                        tool_calls: vec![],
+                        name: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            // Edge case: two empty text parts join to " " (non-empty).
+            ChatCompletionRequest {
+                messages: vec![Message::User {
+                    content: MessageContent::Parts(vec![
+                        ContentPart::Text {
+                            text: String::new(),
+                        },
+                        ContentPart::Text {
+                            text: String::new(),
+                        },
+                    ]),
+                    name: None,
+                }],
+                ..Default::default()
+            },
+            // Rich multi-turn conversation with Unicode, mixed parts, and tool messages.
+            ChatCompletionRequest {
+                messages: vec![
+                    Message::System {
+                        content: MessageContent::Text("Be concise 🚀".into()),
+                    },
+                    Message::User {
+                        content: MessageContent::Parts(vec![
+                            ContentPart::Text {
+                                text: "First part".into(),
+                            },
+                            ContentPart::ImageUrl {
+                                image_url: ImageUrl {
+                                    url: "https://example.com/a.png".into(),
+                                    detail: Some("low".into()),
+                                },
+                            },
+                            ContentPart::Text {
+                                text: "second part 日本語".into(),
+                            },
+                        ]),
+                        name: Some("alice".into()),
+                    },
+                    Message::Assistant {
+                        content: Some(MessageContent::Text("Sure thing.".into())),
+                        tool_calls: vec![],
+                        name: None,
+                    },
+                    Message::Tool {
+                        content: MessageContent::Text(r#"{"status":"ok"}"#.into()),
+                        tool_call_id: "call_1".into(),
+                    },
+                    Message::User {
+                        content: MessageContent::Text("Thanks!".into()),
+                        name: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            // Tool-only request: None for l2_context_text, Some for l2_tool_context_text.
+            ChatCompletionRequest {
+                messages: vec![Message::Tool {
+                    content: MessageContent::Text("tool output only".into()),
+                    tool_call_id: "call_2".into(),
+                }],
+                ..Default::default()
+            },
+        ];
+
+        for (idx, req) in cases.iter().enumerate() {
+            assert_eq!(
+                l2_context_text(req),
+                legacy_context_text(req, false),
+                "l2_context_text diverged on case {idx}"
+            );
+            assert_eq!(
+                l2_tool_context_text(req),
+                legacy_context_text(req, true),
+                "l2_tool_context_text diverged on case {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_lookup_sql_omits_embedding_column_from_select_list() {
+        let select_clause = POSTGRES_LOOKUP_SQL
+            .split("FROM cache_entries")
+            .next()
+            .expect("SELECT clause before FROM cache_entries");
+        let projected_cols: Vec<&str> = select_clause
+            .trim()
+            .strip_prefix("SELECT")
+            .expect("starts with SELECT")
+            .split(',')
+            .map(str::trim)
+            .collect();
+
+        assert!(
+            !projected_cols.contains(&"embedding"),
+            "PostgresL2Cache::lookup must not project the raw 6 KiB `embedding` column; got {projected_cols:?}"
+        );
+        assert!(
+            projected_cols.contains(&"embedding_model"),
+            "embedding_model must remain in the SELECT list"
+        );
+        assert!(
+            projected_cols
+                .iter()
+                .any(|col| col.contains("AS similarity") && col.contains("embedding <=> $2")),
+            "similarity expression using `embedding <=> $2` must remain in the SELECT list"
         );
     }
 }

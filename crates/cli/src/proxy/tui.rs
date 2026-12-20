@@ -313,6 +313,10 @@ pub fn format_startup_banner(
     } else {
         ""
     };
+    let trace_line = match cfg.trace_out.as_deref() {
+        Some(path) => format!("  trace out: {}\n", path.display()),
+        None => String::new(),
+    };
     format!(
         "{title} listening on http://{listen_addr} (mode: {}{budget_desc}{canonicalize_desc})\n  \
          routes: /v1/messages, /v1/chat/completions, /v1/responses, /v1beta/models (Claude Code + Codex CLI + Gemini CLI)\n  \
@@ -320,7 +324,7 @@ pub fn format_startup_banner(
          OPENAI_BASE_URL=http://{listen_addr}/v1\n  \
          GOOGLE_GEMINI_BASE_URL=http://{listen_addr}\n  \
          tip: eval \"$(tt proxy env)\" to point Claude Code, Codex, and Gemini CLI at this proxy\n  \
-         session log: {}\n",
+         session log: {}\n{trace_line}",
         cfg.mode,
         log_path.display()
     )

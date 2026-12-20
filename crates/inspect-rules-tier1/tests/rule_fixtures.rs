@@ -245,14 +245,14 @@ fn every_rule_has_min_fixtures_and_detects_correctly() {
     check_config_no_agents_md();
 }
 
-/// Verify `all_rules()` returns exactly 40 rules.
+/// Verify `all_rules()` returns exactly 45 rules.
 #[test]
-fn all_rules_count_is_40() {
+fn all_rules_count_is_45() {
     let rules = all_rules();
     assert_eq!(
         rules.len(),
-        40,
-        "all_rules() should return 40 rules, got {}",
+        45,
+        "all_rules() should return 45 rules, got {}",
         rules.len()
     );
 }
@@ -301,6 +301,11 @@ fn rule_ids_are_stable() {
         "vercel-ai-anthropic-cache-missing",
         "langgraph-recursion-limit-unbounded",
         "gemini-cached-content-excessive-ttl",
+        "openai-responses-unbounded-tool-calls",
+        "openai-web-search-high-context-size",
+        "anthropic-effort-max-or-high",
+        "agent-sdk-unbounded-turns-or-budget",
+        "mcp-unfiltered-list-tools-passthrough",
     ];
     let rule_ids: Vec<&str> = all_rules().iter().map(|r| r.id()).collect();
     // Check all expected IDs are present.

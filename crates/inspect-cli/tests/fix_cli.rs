@@ -630,9 +630,9 @@ export async function deepThink(prompt: string) {
 }
 
 #[test]
-fn cli_wave10_five_new_framework_autofixers_round_trip_and_twenty_total() {
-    assert_eq!(tt_inspect_core::output::AUTOFIXABLE_RULE_IDS.len(), 20);
-    assert_eq!(tt_inspect_cli::fix::SUPPORTED_AUTOFIX_RULES.len(), 20);
+fn cli_wave10_five_new_framework_autofixers_round_trip_and_twenty_five_total() {
+    assert_eq!(tt_inspect_core::output::AUTOFIXABLE_RULE_IDS.len(), 25);
+    assert_eq!(tt_inspect_cli::fix::SUPPORTED_AUTOFIX_RULES.len(), 25);
 
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
@@ -861,7 +861,7 @@ export async function warmCache(doc: string) {
         "expected 0 edits on second pass; stderr:\n{stderr_again}"
     );
 
-    // 5. Clean HTML & badge reports reflect 40 Tier-1 rules and 20 autofixers.
+    // 5. Clean HTML & badge reports reflect 45 Tier-1 rules and 25 autofixers.
     let (ok_html, stdout_html, stderr_html) = run_tt_inspect(&[
         src.to_str().unwrap(),
         "--format",
@@ -874,8 +874,8 @@ export async function warmCache(doc: string) {
         "expected clean HTML scan to exit 0; stderr:\n{stderr_html}\nstdout tail:\n{}",
         &stdout_html[stdout_html.len().saturating_sub(1800)..]
     );
-    assert!(stdout_html.contains("No rules fired — clean scan across 40 Tier-1 rules."));
-    assert!(stdout_html.contains("40 deterministic Tier-1 rules &middot; 20 AST-safe autofixers"));
+    assert!(stdout_html.contains("No rules fired — clean scan across 45 Tier-1 rules."));
+    assert!(stdout_html.contains("45 deterministic Tier-1 rules &middot; 25 AST-safe autofixers"));
 
     let (ok_badge, stdout_badge, stderr_badge) = run_tt_inspect(&[
         src.to_str().unwrap(),
@@ -889,5 +889,154 @@ export async function warmCache(doc: string) {
         "expected clean badge scan to exit 0; stderr:\n{stderr_badge}\nstdout:\n{stdout_badge}"
     );
     let badge_val: serde_json::Value = serde_json::from_str(&stdout_badge).unwrap();
-    assert_eq!(badge_val["message"], "passing (40 rules)");
+    assert_eq!(badge_val["message"], "passing (45 rules)");
+}
+
+#[test]
+fn cli_wave16_five_new_autofixers_round_trip_sarif_and_safety_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_file(&dir.path().join("package.json"), "{}\n");
+    write_file(
+        &dir.path().join("AGENTS.md"),
+        "# Agent Rules\n\nKeep prompts concise.\n",
+    );
+
+    let py_openai = src.join("responses_search.py");
+    write_file(
+        &py_openai,
+        r#"import uuid
+from openai import OpenAI
+
+client = OpenAI()
+
+def research(query: str):
+    return client.responses.create(
+        model="gpt-5.4",
+        store=False,
+        max_output_tokens=1024,
+        prompt_cache_key=f"research-{uuid.uuid4()}",
+        tools=[{"type": "web_search_preview", "search_context_size": "high"}],
+        input=query,
+    )
+"#,
+    );
+
+    let ts_claude = src.join("claude_effort.ts");
+    write_file(
+        &ts_claude,
+        r#"import Anthropic from "@anthropic-ai/sdk";
+
+const client = new Anthropic();
+
+export async function review(prompt: string) {
+  return client.messages.create({
+    model: "claude-opus-4-7",
+    max_tokens: 4096,
+    system: [{ type: "text", text: "Review PR.", cache_control: { type: "ephemeral" } }],
+    output_config: { effort: 'max' },
+    messages: [{ role: "user", content: prompt }],
+  });
+}
+"#,
+    );
+
+    let ts_prompt = src.join("dynamic_prefix.ts");
+    write_file(
+        &ts_prompt,
+        r#"export const systemPrompt = `${Date.now()} You are a strict billing reviewer.`;
+"#,
+    );
+
+    let wave16_autofix_rules = [
+        "openai-responses-unbounded-tool-calls",
+        "openai-web-search-high-context-size",
+        "anthropic-effort-max-or-high",
+        "cache-openai-volatile-prompt-cache-key",
+        "prompt-dynamic-prefix-breaks-cache",
+    ];
+
+    // 1. JSON scan marks all 5 rules `autofixable: true`.
+    let (ok_json, stdout_json, stderr_json) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--format",
+        "json",
+        "--fail-on",
+        "critical",
+    ]);
+    assert!(ok_json, "json scan failed: {stderr_json}");
+    let findings_val: serde_json::Value = serde_json::from_str(&stdout_json).unwrap();
+    let findings_arr = findings_val.as_array().unwrap();
+    for rule_id in wave16_autofix_rules {
+        assert!(
+            findings_arr
+                .iter()
+                .any(|f| f["rule_id"] == rule_id && f["autofixable"] == true),
+            "expected JSON finding with autofixable=true for {rule_id}:\n{stdout_json}"
+        );
+    }
+
+    // 2. `--fix-dry-run --format sarif` attaches deterministic SARIF `fixes` for all 5.
+    let (ok_sarif, stdout_sarif, stderr_sarif) =
+        run_tt_inspect(&[src.to_str().unwrap(), "--fix-dry-run", "--format", "sarif"]);
+    assert!(ok_sarif, "sarif dry-run failed: {stderr_sarif}");
+    let sarif_val: serde_json::Value = serde_json::from_str(&stdout_sarif).unwrap();
+    let results = sarif_val["runs"][0]["results"].as_array().unwrap();
+    for rule_id in wave16_autofix_rules {
+        assert!(
+            results.iter().any(|r| {
+                r["ruleId"] == rule_id
+                    && r["fixes"]
+                        .as_array()
+                        .is_some_and(|fs| !fs.is_empty() && fs[0]["artifactChanges"].is_array())
+            }),
+            "expected SARIF fixes[].artifactChanges[] for {rule_id}:\n{stdout_sarif}"
+        );
+    }
+
+    // 3. `--fix` applies all 5 autofixers cleanly and resolves all 5 rules.
+    let (ok_fix, stdout_fix, stderr_fix) = run_tt_inspect(&[
+        src.to_str().unwrap(),
+        "--fix",
+        "--format",
+        "json",
+        "--fail-on",
+        "high",
+    ]);
+    assert!(
+        ok_fix,
+        "expected Wave 16 --fix to resolve all High+ findings; stdout:\n{stdout_fix}\nstderr:\n{stderr_fix}"
+    );
+    let remaining: serde_json::Value = serde_json::from_str(&stdout_fix).unwrap();
+    let remaining_ids: Vec<&str> = remaining
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["rule_id"].as_str())
+        .collect();
+    for rule_id in wave16_autofix_rules {
+        assert!(
+            !remaining_ids.contains(&rule_id),
+            "expected 0 remaining findings for {rule_id}, got {remaining_ids:?}"
+        );
+    }
+
+    let fixed_py = std::fs::read_to_string(&py_openai).unwrap();
+    let fixed_ts = std::fs::read_to_string(&ts_claude).unwrap();
+    let fixed_prompt = std::fs::read_to_string(&ts_prompt).unwrap();
+
+    assert!(fixed_py.contains(r#"prompt_cache_key="research-v1""#));
+    assert!(fixed_py.contains(r#""search_context_size": "medium""#));
+    assert!(fixed_py.contains("max_tool_calls=10"));
+    assert!(fixed_ts.contains("output_config: { effort: 'medium' }"));
+    assert!(fixed_prompt.contains("`You are a strict billing reviewer. ${Date.now()}`"));
+
+    // 4. Second `--fix` pass is strictly idempotent (0 edits).
+    let (ok_again, _stdout_again, stderr_again) =
+        run_tt_inspect(&[src.to_str().unwrap(), "--fix", "--fail-on", "high"]);
+    assert!(ok_again, "second --fix failed: {stderr_again}");
+    assert!(
+        stderr_again.contains("Applied 0 deterministic fix(es)"),
+        "expected 0 edits on second pass; stderr:\n{stderr_again}"
+    );
 }

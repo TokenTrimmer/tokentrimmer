@@ -557,6 +557,32 @@ pub(crate) fn l2_verify_decision(
     }
 }
 
+/// Fire-and-forget `hit_count` increment on a served L2 semantic cache hit.
+///
+/// Decouples the `UPDATE cache_entries SET hit_count = hit_count + 1` Postgres
+/// round-trip from the response hot path. When `tracker` is `Some` (REL-3), the
+/// spawned future is tracked so graceful shutdown can drain in-flight bumps via
+/// `close()` + `wait()`; when `None`, falls back to bare `tokio::spawn`.
+fn spawn_l2_hit_count_bump(
+    tracker: Option<&tokio_util::task::TaskTracker>,
+    cache: std::sync::Arc<dyn tt_cache::L2Cache>,
+    entry_id: Uuid,
+) {
+    let fut = async move {
+        if let Err(e) = cache.bump_hit_count(entry_id).await {
+            tracing::debug!(error = %e, %entry_id, "l2 bump_hit_count failed");
+        }
+    };
+    match tracker {
+        Some(t) => {
+            t.spawn(fut);
+        }
+        None => {
+            tokio::spawn(fut);
+        }
+    }
+}
+
 /// L2 semantic-cache lookup (step 3b). `None` falls through to dispatch.
 /// `Some(Err(_))` preserves the original `build_hit_l2_response(...)?` error
 /// propagation (a hit whose body fails to deserialize). Best-effort on the
@@ -676,8 +702,15 @@ pub(super) async fn try_l2_hit(
             );
             metrics::counter!("cache_lookups_total", "tier" => "l2", "result" => "hit")
                 .increment(1);
-            // Cache hit — best-effort bump and return.
-            let _ = l2.cache.bump_hit_count(entry.id).await;
+            // Cache hit — best-effort async hit-count bump so the response is
+            // not stalled on a synchronous Postgres UPDATE RTT. Only reached
+            // after the verify gate admits the hit (rejected hits return early
+            // above and never bump hit_count).
+            spawn_l2_hit_count_bump(
+                state.telemetry_tracker.as_ref(),
+                std::sync::Arc::clone(&l2.cache),
+                entry.id,
+            );
             // 3b-judge. Close the QualityRiskBand → L2 join: spawn the sampled
             // async quality judge on the SERVED-FROM-L2 response. This is the
             // dedicated judge-on-L2-hit path — the only production code path

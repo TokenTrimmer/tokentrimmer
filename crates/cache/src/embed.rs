@@ -19,10 +19,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use dashmap::{mapref::entry::Entry, DashMap};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::watch;
 use tt_shared::{
     context::ProviderCredentials,
     messages::{EmbeddingInput, EmbeddingsRequest},
@@ -283,14 +286,28 @@ impl EmbeddingProvider for MockEmbedder {
 /// (each `text-embedding-3-small` vector is ~6 KiB, so 512 entries ≈ 3 MiB).
 pub const DEFAULT_EMBED_CACHE_CAPACITY: usize = 512;
 
+/// Maximum time a coalesced waiter will wait on an in-flight leader embedding
+/// call before falling back to calling the inner embedder directly. Bounds
+/// tail latency if a leader stalls while remaining generous enough for normal
+/// upstream embedding calls.
+pub const DEFAULT_EMBED_COALESCE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Normalize embedding input for cache identity (NFC + trailing-whitespace
 /// trim), mirroring the L1 cache-key normalization in [`crate::key`]. Two
 /// inputs that differ only in Unicode encoding form or trailing whitespace
 /// share one cached vector — the same cache-identity contract the gateway
 /// already applies at the L1 key layer.
-fn normalize_embed_input(text: &str) -> String {
-    let nfc: String = text.nfc().collect();
-    nfc.trim_end_matches([' ', '\t', '\n', '\r']).to_owned()
+///
+/// Pure-ASCII inputs are already in Unicode NFC form, so they take a
+/// zero-allocation borrowed fast path.
+fn normalize_embed_input(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text.trim_end_matches([' ', '\t', '\n', '\r']));
+    }
+    let mut nfc: String = text.nfc().collect();
+    let trimmed_len = nfc.trim_end_matches([' ', '\t', '\n', '\r']).len();
+    nfc.truncate(trimmed_len);
+    Cow::Owned(nfc)
 }
 
 /// 32-byte SHA-256 content key of the normalized embedding input. Collision-
@@ -352,15 +369,49 @@ impl EmbedLru {
     }
 }
 
+type InFlightSender = Arc<watch::Sender<Option<Vec<f32>>>>;
+
+/// RAII guard for the single-flight leader of an in-flight embedding call.
+///
+/// Guarantees that on every exit path — normal completion, provider error,
+/// task cancellation (future drop), or panic unwind — the `in_flight` entry is
+/// removed and the sender is dropped so waiting callers wake immediately and
+/// never wedge.
+struct InFlightGuard<'a> {
+    in_flight: &'a DashMap<[u8; 32], InFlightSender>,
+    key: [u8; 32],
+    tx: InFlightSender,
+}
+
+impl InFlightGuard<'_> {
+    fn publish(&self, vector: Vec<f32>) {
+        // Ignore send errors — they only mean no waiters are subscribed.
+        let _ = self.tx.send(Some(vector));
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        // Identity-check with `Arc::ptr_eq` so a guard can never accidentally
+        // evict a newer leader's entry for the same key.
+        self.in_flight
+            .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.tx));
+    }
+}
+
 /// An [`EmbeddingProvider`] that wraps another provider with a bounded,
-/// thread-safe, in-process LRU memoization layer keyed on a hash of the
-/// normalized input text.
+/// thread-safe, in-process LRU memoization layer and single-flight coalescing
+/// keyed on a hash of the normalized input text.
 ///
 /// Repeated identical text — the dominant case inside a loop or a hot prompt —
 /// reuses the one already-computed vector instead of re-calling the embedding
-/// API, cutting both latency and embedding spend. The wrapper preserves the
-/// public [`EmbeddingProvider`] contract verbatim (same `embed` signature, same
-/// `model()`), so it is a drop-in around an existing embedder (e.g.
+/// API, cutting both latency and embedding spend. Concurrent cold bursts for
+/// the same prompt coalesce onto a single in-flight leader call so N identical
+/// concurrent misses pay for **1** upstream embedding call instead of N.
+///
+/// The wrapper preserves the public [`EmbeddingProvider`] contract verbatim
+/// (same `embed` signature, same `model()`), so it is a drop-in around an
+/// existing embedder (e.g.
 /// `MemoizingEmbedder::new(Arc::new(OpenAIEmbedder::new(..)))`).
 ///
 /// The cache is scoped to the wrapped embedder, so every entry belongs to one
@@ -384,6 +435,8 @@ impl EmbedLru {
 pub struct MemoizingEmbedder {
     inner: Arc<dyn EmbeddingProvider>,
     cache: Mutex<EmbedLru>,
+    in_flight: DashMap<[u8; 32], InFlightSender>,
+    coalesce_wait_timeout: Duration,
 }
 
 impl MemoizingEmbedder {
@@ -401,37 +454,111 @@ impl MemoizingEmbedder {
         Self {
             inner,
             cache: Mutex::new(EmbedLru::new(capacity)),
+            in_flight: DashMap::new(),
+            coalesce_wait_timeout: DEFAULT_EMBED_COALESCE_TIMEOUT,
         }
+    }
+
+    /// Override the bounded timeout waiters spend awaiting an in-flight leader
+    /// before falling back directly to the inner embedder.
+    #[must_use]
+    pub fn with_coalesce_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.coalesce_wait_timeout = timeout;
+        self
+    }
+
+    fn cache_get(&self, key: &[u8; 32]) -> Option<Vec<f32>> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+    }
+
+    fn cache_put(&self, key: [u8; 32], vector: Vec<f32>) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put(key, vector);
     }
 }
 
 #[async_trait]
 impl EmbeddingProvider for MemoizingEmbedder {
-    /// Return the memoized vector for `text` when present; otherwise call the
-    /// wrapped embedder and cache the result.
+    /// Return the memoized vector for `text` when present; otherwise coalesce
+    /// concurrent misses onto a single in-flight call to the wrapped embedder
+    /// and cache the result.
     ///
-    /// The cache lock is never held across the `.await`: a miss releases the
-    /// lock, embeds, then re-acquires to store. Two concurrent misses for the
-    /// same text may both call the inner embedder (no single-flight) — correct,
-    /// since they compute the same vector — but the common sequential
-    /// repeated-prompt path calls the inner embedder exactly once.
+    /// Neither the LRU mutex nor any `DashMap` shard lock is ever held across
+    /// an `.await`. Leaders own an RAII drop guard that cleans up the
+    /// `in_flight` slot and drops the broadcast channel on error, panic, or
+    /// cancellation so waiters wake immediately and fall back cleanly. Waiters
+    /// also bound their wait by `coalesce_wait_timeout` before falling back.
     async fn embed(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
         let truncated = truncate_for_embedding(text, MAX_EMBED_INPUT_CHARS);
         let key = embed_cache_key(&truncated);
-        if let Some(hit) = self
-            .cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
-        {
+        if let Some(hit) = self.cache_get(&key) {
             return Ok(hit);
         }
-        let vector = self.inner.embed(&truncated).await?;
-        self.cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .put(key, vector.clone());
-        Ok(vector)
+
+        enum Role<'a> {
+            Leader(InFlightGuard<'a>),
+            Waiter(watch::Receiver<Option<Vec<f32>>>),
+        }
+
+        let role = match self.in_flight.entry(key) {
+            Entry::Occupied(occ) => Role::Waiter(occ.get().subscribe()),
+            Entry::Vacant(vac) => {
+                let (tx, _rx) = watch::channel(None);
+                let tx = Arc::new(tx);
+                vac.insert(Arc::clone(&tx));
+                Role::Leader(InFlightGuard {
+                    in_flight: &self.in_flight,
+                    key,
+                    tx,
+                })
+            }
+        };
+
+        match role {
+            Role::Leader(guard) => {
+                // Close the window where a prior leader populated the LRU and
+                // dropped its `in_flight` entry between our initial `cache_get`
+                // and our `in_flight.entry(key)` claim.
+                if let Some(hit) = self.cache_get(&key) {
+                    guard.publish(hit.clone());
+                    return Ok(hit);
+                }
+                let vector = self.inner.embed(&truncated).await?;
+                // Populate the LRU BEFORE publishing / removing `in_flight` so
+                // subsequent arrivals observe the cached vector immediately.
+                self.cache_put(key, vector.clone());
+                guard.publish(vector.clone());
+                Ok(vector)
+            }
+            Role::Waiter(mut rx) => {
+                // The leader may have published between our subscribe and now.
+                if let Some(hit) = rx.borrow_and_update().clone() {
+                    return Ok(hit);
+                }
+
+                // Wait (bounded) for the leader to publish or drop.
+                let _ = tokio::time::timeout(self.coalesce_wait_timeout, rx.changed()).await;
+
+                if let Some(hit) = rx.borrow().clone() {
+                    return Ok(hit);
+                }
+
+                // Leader failed, was cancelled/panicked, or timed out. Re-check
+                // the LRU first (another fallback caller may have filled it),
+                // then fall back directly to the inner embedder.
+                if let Some(hit) = self.cache_get(&key) {
+                    return Ok(hit);
+                }
+                let vector = self.inner.embed(&truncated).await?;
+                self.cache_put(key, vector.clone());
+                Ok(vector)
+            }
+        }
     }
 
     fn model(&self) -> &str {
@@ -711,6 +838,297 @@ mod memoize_tests {
         assert_eq!(
             seen[0], expected,
             "MemoizingEmbedder must forward truncated text to inner embedder"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Single-flight coalescing + ASCII fast-path equivalence (Wave 16A-2)
+    // -----------------------------------------------------------------------
+
+    /// Embedder whose first `gate_first_n` calls block on a `Notify` gate (and
+    /// optionally return an error on the first call), enabling deterministic
+    /// concurrent coalescing tests without flaky sleeps.
+    struct GatedCountingEmbedder {
+        calls: AtomicUsize,
+        first_entered: tokio::sync::Notify,
+        release_first: tokio::sync::Notify,
+        fail_first: bool,
+        model: String,
+    }
+
+    impl GatedCountingEmbedder {
+        fn new(fail_first: bool) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                first_entered: tokio::sync::Notify::new(),
+                release_first: tokio::sync::Notify::new(),
+                fail_first,
+                model: "gated-v1".to_string(),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for GatedCountingEmbedder {
+        async fn embed(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+            let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call_idx == 0 {
+                self.first_entered.notify_one();
+                self.release_first.notified().await;
+                if self.fail_first {
+                    return Err(EmbedError::EmptyInput);
+                }
+            }
+            Ok(vec![text.len() as f32, (call_idx + 1) as f32])
+        }
+
+        fn model(&self) -> &str {
+            &self.model
+        }
+    }
+
+    /// Wait until the single-flight slot for `key` has at least `expected`
+    /// subscribed waiters, guaranteeing deterministic fan-in before releasing
+    /// the leader gate.
+    async fn wait_for_waiters(mem: &MemoizingEmbedder, key: &[u8; 32], expected: usize) {
+        for _ in 0..500 {
+            if let Some(sender) = mem.in_flight.get(key) {
+                if sender.receiver_count() >= expected {
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("timed out waiting for {expected} coalesced waiters to subscribe");
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_burst_coalesces_to_single_inner_call() {
+        let inner = GatedCountingEmbedder::new(false);
+        let mem = Arc::new(MemoizingEmbedder::new(inner.clone()));
+        let prompt = "identical cold prompt under concurrent burst";
+        let key = embed_cache_key(prompt);
+
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let mem = Arc::clone(&mem);
+            handles.push(tokio::spawn(async move { mem.embed(prompt).await }));
+        }
+
+        // Wait until the leader is inside `inner.embed` and all 7 waiters are
+        // subscribed to its watch channel.
+        tokio::time::timeout(Duration::from_secs(2), inner.first_entered.notified())
+            .await
+            .expect("leader should enter inner embedder");
+        wait_for_waiters(&mem, &key, 7).await;
+
+        // Release the leader — all 8 tasks must resolve with the leader's vector.
+        inner.release_first.notify_one();
+
+        let expected = vec![prompt.len() as f32, 1.0];
+        for handle in handles {
+            let vec = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("task must not hang")
+                .expect("task must not panic")
+                .expect("embed must succeed");
+            assert_eq!(vec, expected);
+        }
+
+        assert_eq!(
+            inner.count(),
+            1,
+            "8 concurrent identical cold requests must trigger exactly 1 inner embed() call"
+        );
+        assert!(
+            mem.in_flight.is_empty(),
+            "in_flight map must be drained after leader completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_leader_allows_waiters_to_fall_back_without_hanging() {
+        let inner = GatedCountingEmbedder::new(true);
+        let mem = Arc::new(MemoizingEmbedder::new(inner.clone()));
+        let prompt = "transiently failing cold prompt";
+        let key = embed_cache_key(prompt);
+
+        let leader = {
+            let mem = Arc::clone(&mem);
+            tokio::spawn(async move { mem.embed(prompt).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), inner.first_entered.notified())
+            .await
+            .expect("leader should enter inner embedder");
+
+        let waiter = {
+            let mem = Arc::clone(&mem);
+            tokio::spawn(async move { mem.embed(prompt).await })
+        };
+        wait_for_waiters(&mem, &key, 1).await;
+
+        // Release leader so call #0 fails with EmptyInput; waiter must wake up
+        // immediately and succeed via fallback (call #1).
+        inner.release_first.notify_one();
+
+        let leader_res = tokio::time::timeout(Duration::from_secs(2), leader)
+            .await
+            .expect("leader must not hang")
+            .unwrap();
+        assert!(
+            matches!(leader_res, Err(EmbedError::EmptyInput)),
+            "leader should propagate its error"
+        );
+
+        let waiter_vec = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must not hang when leader fails")
+            .unwrap()
+            .expect("waiter fallback should succeed");
+        assert_eq!(waiter_vec, vec![prompt.len() as f32, 2.0]);
+        assert!(
+            mem.in_flight.is_empty(),
+            "failed leader's RAII guard must clear in_flight"
+        );
+
+        // Waiter's fallback populated the LRU cache, so a subsequent call hits.
+        let cached = mem.embed(prompt).await.unwrap();
+        assert_eq!(cached, waiter_vec);
+        assert_eq!(inner.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_does_not_wedge_waiters() {
+        let inner = GatedCountingEmbedder::new(false);
+        let mem = Arc::new(MemoizingEmbedder::new(inner.clone()));
+        let prompt = "cancelled leader prompt";
+        let key = embed_cache_key(prompt);
+
+        let leader = {
+            let mem = Arc::clone(&mem);
+            tokio::spawn(async move { mem.embed(prompt).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), inner.first_entered.notified())
+            .await
+            .expect("leader should enter inner embedder");
+
+        let waiter = {
+            let mem = Arc::clone(&mem);
+            tokio::spawn(async move { mem.embed(prompt).await })
+        };
+        wait_for_waiters(&mem, &key, 1).await;
+
+        // Cancel the leader mid-flight; its RAII guard must unblock the waiter.
+        leader.abort();
+        let _ = leader.await;
+
+        let waiter_vec = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must not wedge when leader is cancelled")
+            .unwrap()
+            .expect("waiter fallback should succeed");
+        assert_eq!(waiter_vec, vec![prompt.len() as f32, 2.0]);
+        assert!(
+            mem.in_flight.is_empty(),
+            "cancelled leader's RAII guard must clear in_flight"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiter_timeout_falls_back_cleanly_when_leader_stalls() {
+        let inner = GatedCountingEmbedder::new(false);
+        let mem = Arc::new(
+            MemoizingEmbedder::new(inner.clone())
+                .with_coalesce_wait_timeout(Duration::from_millis(25)),
+        );
+        let prompt = "stalled leader prompt";
+        let key = embed_cache_key(prompt);
+
+        let leader = {
+            let mem = Arc::clone(&mem);
+            tokio::spawn(async move { mem.embed(prompt).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), inner.first_entered.notified())
+            .await
+            .expect("leader should enter inner embedder");
+
+        let waiter = {
+            let mem = Arc::clone(&mem);
+            tokio::spawn(async move { mem.embed(prompt).await })
+        };
+        wait_for_waiters(&mem, &key, 1).await;
+
+        // Do NOT release the leader yet: waiter must time out after 25ms and
+        // succeed via its own fallback call.
+        let waiter_vec = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must time out and fall back rather than hang")
+            .unwrap()
+            .expect("waiter fallback must succeed");
+        assert_eq!(waiter_vec, vec![prompt.len() as f32, 2.0]);
+
+        // Clean up the leader task.
+        inner.release_first.notify_one();
+        let _ = leader.await;
+        assert!(mem.in_flight.is_empty());
+    }
+
+    #[test]
+    fn normalize_embed_input_ascii_fast_path_matches_legacy() {
+        fn legacy_normalize(text: &str) -> String {
+            let nfc: String = text.nfc().collect();
+            nfc.trim_end_matches([' ', '\t', '\n', '\r']).to_owned()
+        }
+
+        // Pure ASCII cases must borrow without allocating AND match legacy.
+        for ascii in [
+            "",
+            "   \t\r\n",
+            "hello world",
+            "hello world   \t\r\n",
+            "  leading preserved\nmiddle\n\n  ",
+            "[system] Be brief.\n[user] Explain ownership.\n",
+        ] {
+            let out = normalize_embed_input(ascii);
+            assert!(
+                matches!(out, Cow::Borrowed(_)),
+                "pure ASCII input {ascii:?} must borrow without allocating"
+            );
+            let expected = legacy_normalize(ascii);
+            assert_eq!(out.as_ref(), expected);
+            assert_eq!(
+                embed_cache_key(ascii),
+                <[u8; 32]>::from(Sha256::digest(expected.as_bytes()))
+            );
+        }
+
+        // Non-ASCII cases (NFC, NFD, CJK, emoji, Hangul Jamo) must match legacy.
+        for unicode in [
+            "caf\u{00E9}",
+            "cafe\u{0301}",
+            "cafe\u{0301}   \n\t",
+            "\u{1100}\u{1161}\r\n",
+            "日本語 🚀  ",
+            "a\u{0308}b\u{0301} ",
+        ] {
+            let out = normalize_embed_input(unicode);
+            let expected = legacy_normalize(unicode);
+            assert_eq!(out.as_ref(), expected);
+            assert_eq!(
+                embed_cache_key(unicode),
+                <[u8; 32]>::from(Sha256::digest(expected.as_bytes()))
+            );
+        }
+
+        // NFC and NFD forms still hash to the identical 32-byte key.
+        assert_eq!(
+            embed_cache_key("caf\u{00E9}"),
+            embed_cache_key("cafe\u{0301}  \n")
         );
     }
 }
