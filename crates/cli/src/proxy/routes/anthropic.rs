@@ -89,6 +89,7 @@ pub async fn post_messages(
                 request_model,
                 preview_headers,
                 prefix_snapshot,
+                canon.changed,
             );
             (resp.status, response_headers, body).into_response()
         }
@@ -141,6 +142,7 @@ mod tests {
             no_color: false,
             show_prefix_diff: false,
             canonicalize_tools: false,
+            trace_out: None,
         }
     }
 
@@ -221,6 +223,7 @@ mod tests {
                 no_color: false,
                 show_prefix_diff: false,
                 canonicalize_tools: false,
+                trace_out: None,
             }),
             http: reqwest::Client::new(),
             log: log.clone(),
@@ -292,6 +295,8 @@ mod tests {
             cache_write_surcharge_usd: None,
             cache_miss_cause: None,
             first_divergent_section: None,
+            canonicalized_tools: None,
+            budget_rejected: None,
         })
         .unwrap();
 

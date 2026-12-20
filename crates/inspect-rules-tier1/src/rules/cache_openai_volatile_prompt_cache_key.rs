@@ -36,7 +36,10 @@ impl Default for CacheOpenaiVolatilePromptCacheKeyRule {
     }
 }
 
-fn is_volatile_identifier(ident: &str) -> bool {
+/// Return `true` when `ident` matches a volatile per-request identifier
+/// (`uuid*`, `request_id`, `trace_id`, `timestamp`, `nanoid`, `ulid`, etc.).
+#[must_use]
+pub fn is_volatile_identifier(ident: &str) -> bool {
     let lower = ident.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -73,7 +76,8 @@ fn is_volatile_identifier(ident: &str) -> bool {
 /// Inspect a member / attribute chain (e.g. `Date.now`, `datetime.now`,
 /// `time.time`, `crypto.randomUUID`, `req.request_id`) and return a matched
 /// volatile label if present.
-fn match_volatile_member(obj_text: &str, prop_text: &str) -> Option<String> {
+#[must_use]
+pub fn match_volatile_member(obj_text: &str, prop_text: &str) -> Option<String> {
     let obj_tail = obj_text.rsplit('.').next().unwrap_or(obj_text).trim();
     let prop = prop_text.trim();
 

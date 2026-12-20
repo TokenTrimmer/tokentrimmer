@@ -52,12 +52,14 @@ enum Command {
         #[arg(long)]
         migrate_only: bool,
     },
-    /// Scan a codebase for token-waste patterns (or run `tt inspect lsp` for
-    /// real-time IDE diagnostics and Quick Fixes over stdio).
+    /// Scan a codebase for token-waste patterns, run `tt inspect init` to
+    /// scaffold configs/CI workflows, or run `tt inspect lsp` for real-time IDE
+    /// diagnostics and Quick Fixes over stdio.
     Inspect {
-        /// Path to scan (rule mode), `lsp` to start the real-time IDE language
-        /// server over stdio, or path to scope the diff to (`--cost-diff` mode).
-        /// Defaults to `.` when omitted.
+        /// Path to scan (rule mode), `init` to scaffold `.tokentrimmer/inspect.toml`,
+        /// `.tokentrimmer/budgets.toml`, and GitHub Actions workflow, `lsp` to start
+        /// the real-time IDE language server over stdio, or path to scope the diff
+        /// to (`--cost-diff` mode). Defaults to `.` when omitted.
         #[arg(default_value = ".")]
         path: String,
         /// Fail the process if any finding meets or exceeds this severity
@@ -643,7 +645,11 @@ enum Command {
         /// upstream (default: off, byte-identical passthrough).
         #[arg(long)]
         canonicalize_tools: bool,
-        /// Optional proxy subcommand (e.g. `tt proxy run`, `tt proxy report`).
+        /// Optional dedicated JSONL path to mirror each strictly value-free
+        /// proxy request log line (zero prompt/response bodies ever written).
+        #[arg(long, value_name = "PATH")]
+        trace_out: Option<PathBuf>,
+        /// Optional proxy subcommand (e.g. `tt proxy run`, `tt proxy analyze`, `tt proxy report`).
         /// With no action, runs the local proxy listener.
         #[command(subcommand)]
         action: Option<ProxyAction>,
@@ -896,6 +902,14 @@ enum ProxyAction {
         /// Override the session log directory (default: `~/.tokentrimmer/sessions`).
         #[arg(long, value_name = "DIR")]
         session_log: Option<String>,
+        /// Optional dedicated JSONL path to mirror each strictly value-free
+        /// proxy request log line for this run (zero prompt/response bodies).
+        #[arg(long, value_name = "PATH")]
+        trace_out: Option<PathBuf>,
+        /// Write a strictly value-free machine-readable JSON run summary to
+        /// `<PATH>` on session exit (before propagating the child exit code).
+        #[arg(long, value_name = "PATH")]
+        summary_json: Option<PathBuf>,
         /// Disable best-effort gateway cost preview headers.
         #[arg(long)]
         no_preview: bool,
@@ -903,6 +917,155 @@ enum ProxyAction {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Analyze a value-free `tt proxy` JSONL trace file for spend, prompt-cache
+    /// hit ratio, quadratic token growth, thrash streaks, retry loops, and
+    /// plain-English root causes (with optional CI gates).
+    Analyze {
+        /// Path to the JSONL trace file to analyze.
+        #[arg(value_name = "TRACE_PATH")]
+        trace_path: PathBuf,
+        /// Output format: `table` (default), `markdown`, or `json`.
+        #[arg(long, value_enum, default_value_t = tt_cli::proxy::analyze::AnalyzeFormat::Table)]
+        format: tt_cli::proxy::analyze::AnalyzeFormat,
+        /// Exit non-zero if total trace cost exceeds this USD ceiling.
+        #[arg(long, value_name = "USD")]
+        max_cost_usd: Option<f64>,
+        /// Exit non-zero if any prompt-cache thrash event occurred in the trace.
+        #[arg(long)]
+        fail_on_thrash: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InspectInitProvider {
+    Auto,
+    Anthropic,
+    Openai,
+    Both,
+}
+
+impl From<InspectInitProvider> for tt_inspect_cli::init::ProviderChoice {
+    fn from(value: InspectInitProvider) -> Self {
+        match value {
+            InspectInitProvider::Auto => Self::Auto,
+            InspectInitProvider::Anthropic => Self::Anthropic,
+            InspectInitProvider::Openai => Self::Openai,
+            InspectInitProvider::Both => Self::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InspectInitVisibility {
+    Private,
+    Public,
+}
+
+impl From<InspectInitVisibility> for tt_inspect_cli::init::RepoVisibility {
+    fn from(value: InspectInitVisibility) -> Self {
+        match value {
+            InspectInitVisibility::Private => Self::Private,
+            InspectInitVisibility::Public => Self::Public,
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tt inspect init",
+    version,
+    about = "Scaffold .tokentrimmer/inspect.toml, .tokentrimmer/budgets.toml, and a least-privilege GitHub Actions workflow."
+)]
+struct InspectInitArgs {
+    /// Target repository directory.
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    path: PathBuf,
+
+    /// Provider SDK hint (`auto` scans repo source files for Anthropic/OpenAI imports).
+    #[arg(long, value_enum, default_value_t = InspectInitProvider::Auto)]
+    provider: InspectInitProvider,
+
+    /// Repository visibility: `private` uses PR comment findings (no GHAS required);
+    /// `public` enables SARIF Code Scanning upload.
+    #[arg(long, value_enum, default_value_t = InspectInitVisibility::Private)]
+    visibility: InspectInitVisibility,
+
+    /// Advisory mode: report cost increases and budget exceedances without failing PRs.
+    #[arg(long)]
+    advisory: bool,
+
+    /// Emit a lightweight zero-third-party-action workflow running
+    /// `tt-inspect . --format github --changed-only` (native PR annotations on
+    /// private repos with zero GHAS; `contents: read` only).
+    #[arg(long)]
+    annotations_only: bool,
+
+    /// Ceiling for `[global].max_pr_delta_usd` in `.tokentrimmer/budgets.toml`.
+    #[arg(long, default_value_t = 5.0)]
+    max_pr_delta_usd: f64,
+
+    /// Ceiling for `[globs."src/**"].max_call_usd` in `.tokentrimmer/budgets.toml`.
+    #[arg(long, default_value_t = 0.25)]
+    max_call_usd: f64,
+
+    /// Scaffold or update `.pre-commit-config.yaml` with the pinned `tt-inspect` hook.
+    #[arg(long)]
+    pre_commit: bool,
+
+    /// Scaffold `.vscode/tasks.json` running `tt-inspect .` and print `tt-inspect lsp` editor guidance.
+    #[arg(long)]
+    vscode: bool,
+
+    /// Overwrite existing `.tokentrimmer/inspect.toml`, `.tokentrimmer/budgets.toml`, workflow, pre-commit, or VS Code task files.
+    #[arg(long)]
+    force: bool,
+
+    /// Print what would be written without creating or modifying any files.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Disable colored output (accepted for parity with global `--no-color`).
+    #[arg(long)]
+    no_color: bool,
+}
+
+impl From<&InspectInitArgs> for tt_inspect_cli::init::InitOptions {
+    fn from(a: &InspectInitArgs) -> Self {
+        Self {
+            path: a.path.clone(),
+            provider: a.provider.into(),
+            visibility: a.visibility.into(),
+            advisory: a.advisory,
+            annotations_only: a.annotations_only,
+            max_pr_delta_usd: a.max_pr_delta_usd,
+            max_call_usd: a.max_call_usd,
+            pre_commit: a.pre_commit,
+            vscode: a.vscode,
+            force: a.force,
+            dry_run: a.dry_run,
+        }
+    }
+}
+
+fn inspect_init_argv_if_requested(raw: &[String]) -> Option<Vec<String>> {
+    let mut idx = 1usize;
+    let mut saw_no_color = false;
+    while raw.get(idx).is_some_and(|a| a == "--no-color") {
+        saw_no_color = true;
+        idx += 1;
+    }
+    if raw.get(idx).is_some_and(|a| a == "inspect") && raw.get(idx + 1).is_some_and(|a| a == "init")
+    {
+        let mut out = Vec::with_capacity(raw.len());
+        out.push("tt inspect init".to_string());
+        if saw_no_color {
+            out.push("--no-color".to_string());
+        }
+        out.extend(raw.iter().skip(idx + 2).cloned());
+        Some(out)
+    } else {
+        None
+    }
 }
 
 #[derive(Subcommand)]
@@ -1286,6 +1449,19 @@ async fn main() -> anyhow::Result<()> {
     let _tracing_guard = tt_telemetry::tracing::init("tokentrimmer")
         .map_err(|e| anyhow::anyhow!("tracing init: {e}"))?;
 
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(init_argv) = inspect_init_argv_if_requested(&raw_args) {
+        let init_args = InspectInitArgs::parse_from(init_argv);
+        tt_cli::ui::init(init_args.no_color);
+        let opts = tt_inspect_cli::init::InitOptions::from(&init_args);
+        let outcome = tt_inspect_cli::init::scaffold(&opts)?;
+        print!(
+            "{}",
+            tt_inspect_cli::init::format_init_summary(&outcome, &opts)
+        );
+        return Ok(());
+    }
+
     let cli = Cli::parse();
     tt_cli::ui::init(cli.no_color);
     match cli.command {
@@ -1597,8 +1773,9 @@ async fn main() -> anyhow::Result<()> {
                 cost::{CostControlBackend, HttpCostBackend},
                 resources::{cost_ledger, inspect_baseline},
                 tools::{
-                    budget_cache_health, compare_model_pricing, cost_control, explain_rule,
-                    find_route_for, fix_prompt_cache_payload, inspect_diff, inspect_prompt_cache,
+                    analyze_agent_loop_cost, budget_cache_health, compare_model_pricing,
+                    cost_control, explain_rule, find_route_for, fix_prompt_cache_payload,
+                    generate_inspect_config, inspect_diff, inspect_prompt_cache,
                     lookup_semantic_cache, preview_cost,
                 },
                 Server,
@@ -1628,6 +1805,12 @@ async fn main() -> anyhow::Result<()> {
             server
                 .tools
                 .register(Box::new(explain_rule::ExplainRuleTool));
+            server
+                .tools
+                .register(Box::new(generate_inspect_config::GenerateInspectConfigTool));
+            server
+                .tools
+                .register(Box::new(analyze_agent_loop_cost::AnalyzeAgentLoopCostTool));
             server
                 .tools
                 .register(Box::new(inspect_diff::InspectDiffTool));
@@ -2167,6 +2350,8 @@ async fn main() -> anyhow::Result<()> {
                     tt_api_base,
                     upstream_gemini,
                     session_log,
+                    trace_out,
+                    summary_json,
                     no_preview,
                     command,
                 }),
@@ -2174,7 +2359,7 @@ async fn main() -> anyhow::Result<()> {
         } => {
             use tt_cli::proxy::{
                 config::{validate_session_budget_usd, Config},
-                run::{resolve_run_mode, run_with_config},
+                run::{resolve_run_mode, run_with_config_and_summary},
             };
             if let Some(budget_usd) = budget {
                 if let Err(err) = validate_session_budget_usd(budget_usd) {
@@ -2199,15 +2384,29 @@ async fn main() -> anyhow::Result<()> {
             .with_enforce_session_budget(enforce_budget)
             .with_no_color(no_color)
             .with_show_prefix_diff(show_prefix_diff)
-            .with_canonicalize_tools(canonicalize_tools);
+            .with_canonicalize_tools(canonicalize_tools)
+            .with_trace_out(trace_out);
             if let Some(gemini_url) = upstream_gemini {
                 cfg = cfg.with_upstream_gemini(gemini_url);
             }
             cfg.gateway_base_url = ctx.base_url;
-            let outcome = run_with_config(cfg, &command, true).await?;
+            let outcome =
+                run_with_config_and_summary(cfg, &command, true, summary_json.as_deref()).await?;
             if outcome.exit_code != 0 {
                 std::process::exit(outcome.exit_code);
             }
+        }
+        Command::Proxy {
+            action:
+                Some(ProxyAction::Analyze {
+                    trace_path,
+                    format,
+                    max_cost_usd,
+                    fail_on_thrash,
+                }),
+            ..
+        } => {
+            tt_cli::proxy::analyze::run_analyze(&trace_path, format, max_cost_usd, fail_on_thrash)?;
         }
         Command::Proxy {
             port,
@@ -2223,6 +2422,7 @@ async fn main() -> anyhow::Result<()> {
             enforce_session_budget,
             show_prefix_diff,
             canonicalize_tools,
+            trace_out,
             action: None,
         } => {
             use tt_cli::proxy::{
@@ -2259,7 +2459,8 @@ async fn main() -> anyhow::Result<()> {
             .with_enforce_session_budget(enforce_session_budget)
             .with_no_color(no_color)
             .with_show_prefix_diff(show_prefix_diff)
-            .with_canonicalize_tools(canonicalize_tools);
+            .with_canonicalize_tools(canonicalize_tools)
+            .with_trace_out(trace_out);
             if let Some(gemini_url) = upstream_gemini {
                 cfg = cfg.with_upstream_gemini(gemini_url);
             }
@@ -3732,8 +3933,11 @@ where
     }
 
     // `tt inspect lsp` speaks JSON-RPC 2.0 Content-Length framing on stdout,
-    // and `--list-rules` / `--explain` print clean human or JSON output directly.
-    if non_flag.get(1).is_some_and(|arg| arg.as_str() == "lsp")
+    // `tt inspect init` prints clean scaffolding output, and `--list-rules` /
+    // `--explain` print clean human or JSON output directly.
+    if non_flag
+        .get(1)
+        .is_some_and(|arg| matches!(arg.as_str(), "lsp" | "init"))
         || args
             .iter()
             .any(|a| a == "--list-rules" || a == "--explain" || a.starts_with("--explain="))
@@ -3846,7 +4050,7 @@ where
         .collect();
     matches!(
         non_flag.as_slice(),
-        [sub, action, ..] if sub.as_str() == "proxy" && matches!(action.as_str(), "report" | "status" | "env" | "run")
+        [sub, action, ..] if sub.as_str() == "proxy" && matches!(action.as_str(), "report" | "status" | "env" | "run" | "analyze")
     )
 }
 
@@ -5578,5 +5782,142 @@ mod mcp_install_cli_flag_tests {
         assert!(inspect_emits_machine_output_to_stdout([
             "tt", "inspect", ".", "--format", "compact"
         ]));
+        assert!(inspect_emits_machine_output_to_stdout([
+            "tt",
+            "inspect",
+            "init",
+            "--dry-run"
+        ]));
+        assert!(proxy_report_emits_to_stdout([
+            "tt",
+            "proxy",
+            "analyze",
+            "/tmp/trace.jsonl",
+            "--format",
+            "json"
+        ]));
+    }
+
+    #[test]
+    fn wave16_proxy_trace_analyze_and_inspect_init_flags_parse_cleanly() {
+        let proxy_trace = Cli::try_parse_from([
+            "tt",
+            "proxy",
+            "--mode",
+            "bypass",
+            "--trace-out",
+            "/tmp/live.jsonl",
+        ])
+        .expect("tt proxy --trace-out must parse");
+        match proxy_trace.command {
+            Command::Proxy {
+                trace_out,
+                action: None,
+                ..
+            } => {
+                assert_eq!(
+                    trace_out.as_deref(),
+                    Some(std::path::Path::new("/tmp/live.jsonl"))
+                );
+            }
+            _ => panic!("expected Command::Proxy listener"),
+        }
+
+        let run_trace = Cli::try_parse_from([
+            "tt",
+            "proxy",
+            "run",
+            "--trace-out",
+            "/tmp/run.jsonl",
+            "--summary-json",
+            "/tmp/summary.json",
+            "--",
+            "true",
+        ])
+        .expect("tt proxy run --trace-out --summary-json must parse");
+        match run_trace.command {
+            Command::Proxy {
+                action:
+                    Some(ProxyAction::Run {
+                        trace_out,
+                        summary_json,
+                        command,
+                        ..
+                    }),
+                ..
+            } => {
+                assert_eq!(
+                    trace_out.as_deref(),
+                    Some(std::path::Path::new("/tmp/run.jsonl"))
+                );
+                assert_eq!(
+                    summary_json.as_deref(),
+                    Some(std::path::Path::new("/tmp/summary.json"))
+                );
+                assert_eq!(command, vec!["true".to_string()]);
+            }
+            _ => panic!("expected Command::Proxy Run"),
+        }
+
+        let analyze_cli = Cli::try_parse_from([
+            "tt",
+            "proxy",
+            "analyze",
+            "/tmp/run.jsonl",
+            "--format",
+            "markdown",
+            "--max-cost-usd",
+            "1.5",
+            "--fail-on-thrash",
+        ])
+        .expect("tt proxy analyze flags must parse");
+        match analyze_cli.command {
+            Command::Proxy {
+                action:
+                    Some(ProxyAction::Analyze {
+                        trace_path,
+                        format,
+                        max_cost_usd,
+                        fail_on_thrash,
+                    }),
+                ..
+            } => {
+                assert_eq!(trace_path, std::path::PathBuf::from("/tmp/run.jsonl"));
+                assert_eq!(format, tt_cli::proxy::analyze::AnalyzeFormat::Markdown);
+                assert_eq!(max_cost_usd, Some(1.5));
+                assert!(fail_on_thrash);
+            }
+            _ => panic!("expected Command::Proxy Analyze"),
+        }
+
+        // `tt inspect init` pre-dispatch parity (including global `--no-color`).
+        let init_raw: Vec<String> = [
+            "tt",
+            "--no-color",
+            "inspect",
+            "init",
+            "--provider",
+            "anthropic",
+            "--annotations-only",
+            "--advisory",
+            "--dry-run",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let init_argv = inspect_init_argv_if_requested(&init_raw).expect("must match inspect init");
+        let parsed = InspectInitArgs::try_parse_from(init_argv).expect("init args parse");
+        assert!(parsed.no_color);
+        assert!(parsed.annotations_only);
+        assert!(parsed.advisory);
+        assert!(parsed.dry_run);
+        let opts = tt_inspect_cli::init::InitOptions::from(&parsed);
+        assert_eq!(
+            opts.provider,
+            tt_inspect_cli::init::ProviderChoice::Anthropic
+        );
+        assert!(opts.annotations_only);
+        assert!(opts.advisory);
+        assert!(opts.dry_run);
     }
 }

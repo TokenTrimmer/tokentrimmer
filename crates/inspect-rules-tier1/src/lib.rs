@@ -11,6 +11,8 @@ pub use catalog::{
 
 pub use rules::AgentNoTerminationConditionRule;
 pub use rules::AgentRunawayLoopTripwireRule;
+pub use rules::AgentSdkUnboundedTurnsOrBudgetRule;
+pub use rules::AnthropicEffortMaxOrHighRule;
 pub use rules::CacheAnthropicBelowMinTokensRule;
 pub use rules::CacheAnthropicBreakpointOverflowRule;
 pub use rules::CacheAnthropicPromptCacheMissingRule;
@@ -31,6 +33,7 @@ pub use rules::InlineDataOffloadCandidateRule;
 pub use rules::LanggraphRecursionLimitUnboundedRule;
 pub use rules::LibAnthropicSdkNoCacheControlRule;
 pub use rules::McpToolSchemaBloatRule;
+pub use rules::McpUnfilteredListToolsPassthroughRule;
 pub use rules::ModelDeprecatedRule;
 pub use rules::ModelFlagshipForClassificationRule;
 pub use rules::ModelFlagshipForExtractionRule;
@@ -38,7 +41,9 @@ pub use rules::ModelReasoningEffortDefaultHighRule;
 pub use rules::ModelThinkingBudgetExcessiveRule;
 pub use rules::OpenaiReasoningDeprecatedMaxTokensRule;
 pub use rules::OpenaiResponsesStoreDefaultTrueRule;
+pub use rules::OpenaiResponsesUnboundedToolCallsRule;
 pub use rules::OpenaiStreamMissingIncludeUsageRule;
+pub use rules::OpenaiWebSearchHighContextSizeRule;
 pub use rules::OutputNGreaterThanOneRule;
 pub use rules::OutputNoMaxTokensRule;
 pub use rules::PromptBloatedSystemRule;
@@ -113,6 +118,15 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(VercelAiAnthropicCacheMissingRule::new()),
         Box::new(LanggraphRecursionLimitUnboundedRule::new()),
         Box::new(GeminiCachedContentExcessiveTtlRule::new()),
+        // Wave-16A-1 2026 Tier-1 rules (#41-#45): OpenAI Responses unbounded
+        // tool calls, OpenAI web search high context size, Anthropic effort
+        // max/high, agent SDK unbounded turns/budget, and MCP unfiltered
+        // list_tools passthrough.
+        Box::new(OpenaiResponsesUnboundedToolCallsRule::new()),
+        Box::new(OpenaiWebSearchHighContextSizeRule::new()),
+        Box::new(AnthropicEffortMaxOrHighRule::new()),
+        Box::new(AgentSdkUnboundedTurnsOrBudgetRule::new()),
+        Box::new(McpUnfilteredListToolsPassthroughRule::new()),
     ]
 }
 

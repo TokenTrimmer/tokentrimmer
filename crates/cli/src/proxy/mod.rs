@@ -2,6 +2,7 @@
 //!
 //! See `docs/superpowers/specs/2026-05-28-trackB-claude-code-codex-proxy-design.md`.
 
+pub mod analyze;
 pub mod canonicalize;
 pub mod config;
 pub mod env;

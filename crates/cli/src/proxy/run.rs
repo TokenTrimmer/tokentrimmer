@@ -9,16 +9,16 @@
 
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio::process::{Child, Command};
 
 use crate::proxy::config::{Config, CredentialPolicy, Mode};
 use crate::proxy::listener::spawn_bound;
-use crate::proxy::session::Rollup;
+use crate::proxy::session::{build_run_summary_json, Rollup, RunSummaryJson};
 use crate::proxy::tui::{self, HudConfig};
 
 /// Graceful listener drain timeout once the wrapped child has already exited.
@@ -76,9 +76,43 @@ pub fn exit_code_from_status(status: ExitStatus) -> i32 {
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub exit_code: i32,
+    pub duration_secs: f64,
     pub listen_addr: SocketAddr,
     pub rollup: Rollup,
     pub session_log_path: PathBuf,
+    pub trace_path: Option<PathBuf>,
+}
+
+impl RunOutcome {
+    /// Build a strictly value-free [`RunSummaryJson`] snapshot for `--summary-json`.
+    #[must_use]
+    pub fn summary_json(&self) -> RunSummaryJson {
+        build_run_summary_json(
+            &self.rollup,
+            self.exit_code,
+            self.duration_secs,
+            self.trace_path.as_deref(),
+        )
+    }
+}
+
+/// Write a strictly value-free [`RunSummaryJson`] file to `path`, creating
+/// parent directories as needed.
+pub fn write_summary_json(path: &Path, summary: &RunSummaryJson) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "create parent directories for --summary-json {}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    let mut rendered = serde_json::to_string_pretty(summary).context("serialize RunSummaryJson")?;
+    rendered.push('\n');
+    std::fs::write(path, rendered)
+        .with_context(|| format!("write --summary-json to {}", path.display()))
 }
 
 /// Launch an ephemeral loopback proxy with `config`, execute `command` with
@@ -86,9 +120,21 @@ pub struct RunOutcome {
 /// down the proxy on child exit, and optionally print the session summary to
 /// stderr.
 pub async fn run_with_config(
+    config: Config,
+    command: &[String],
+    print_summary_to_stderr: bool,
+) -> Result<RunOutcome> {
+    run_with_config_and_summary(config, command, print_summary_to_stderr, None).await
+}
+
+/// Variant of [`run_with_config`] that also writes a strictly value-free
+/// [`RunSummaryJson`] file to `summary_json_path` on session exit (prior to
+/// propagating any non-zero child exit code).
+pub async fn run_with_config_and_summary(
     mut config: Config,
     command: &[String],
     print_summary_to_stderr: bool,
+    summary_json_path: Option<&Path>,
 ) -> Result<RunOutcome> {
     let (program, args) = command
         .split_first()
@@ -119,6 +165,7 @@ pub async fn run_with_config(
     // Disable inline HUD redraws while the child process owns the TTY.
     config.no_tui = true;
 
+    let started = Instant::now();
     let bound = spawn_bound(config)
         .await
         .context("start ephemeral tt proxy listener")?;
@@ -144,14 +191,29 @@ pub async fn run_with_config(
 
     let status = wait_for_child_with_signals(&mut child).await;
     let _ = bound.shutdown_with_timeout(SHUTDOWN_DRAIN_TIMEOUT).await;
+    let duration_secs = started.elapsed().as_secs_f64();
     let status = status?;
     let exit_code = exit_code_from_status(status);
     let rollup = log.snapshot();
+    let trace_path = log.trace_path().map(Path::to_path_buf);
+
+    let outcome = RunOutcome {
+        exit_code,
+        duration_secs,
+        listen_addr,
+        rollup,
+        session_log_path: log.path().to_path_buf(),
+        trace_path,
+    };
+
+    if let Some(summary_path) = summary_json_path {
+        write_summary_json(summary_path, &outcome.summary_json())?;
+    }
 
     if print_summary_to_stderr {
-        tui::print_summary(&rollup, log.path(), session_budget_usd);
+        tui::print_summary(&outcome.rollup, log.path(), session_budget_usd);
         if show_prefix_diff {
-            if let Some(diff_block) = tui::format_prefix_diff_block(&rollup, hud) {
+            if let Some(diff_block) = tui::format_prefix_diff_block(&outcome.rollup, hud) {
                 let mut stderr = std::io::stderr().lock();
                 let _ = writeln!(stderr, "{diff_block}");
                 let _ = stderr.flush();
@@ -159,12 +221,7 @@ pub async fn run_with_config(
         }
     }
 
-    Ok(RunOutcome {
-        exit_code,
-        listen_addr,
-        rollup,
-        session_log_path: log.path().to_path_buf(),
-    })
+    Ok(outcome)
 }
 
 async fn wait_for_child_with_signals(child: &mut Child) -> Result<ExitStatus> {

@@ -28,9 +28,7 @@ use tt_inspect_cli::git_diff::{
     fix_paths_scoped_with_filter_and_ignore, scan_paths_scoped_with_filter_and_ignore, DiffTarget,
     GitDiffScope,
 };
-use tt_inspect_cli::init::{
-    format_gitlab_ci_tip, format_lsp_guidance, InitOptions, ProviderChoice, RepoVisibility,
-};
+use tt_inspect_cli::init::{format_init_summary, InitOptions, ProviderChoice, RepoVisibility};
 use tt_inspect_core::Severity;
 
 #[derive(Parser, Debug)]
@@ -38,7 +36,7 @@ use tt_inspect_core::Severity;
     name = "tt-inspect",
     version,
     about = "Scan codebases for LLM token waste and gate PRs on projected model cost diffs.",
-    after_help = "Subcommands:\n  tt-inspect lsp               Start the real-time IDE Language Server (JSON-RPC 2.0 over stdio)\n  tt-inspect init [OPTIONS]    Scaffold .tokentrimmer/budgets.toml, GitHub Actions workflow, and optional .pre-commit-config.yaml\n  tt-inspect inspect [PATH...] Alias for `tt-inspect [PATH...]` (drop-in parity with `tt inspect`)"
+    after_help = "Subcommands:\n  tt-inspect lsp               Start the real-time IDE Language Server (JSON-RPC 2.0 over stdio)\n  tt-inspect init [OPTIONS]    Scaffold .tokentrimmer/inspect.toml, .tokentrimmer/budgets.toml, GitHub Actions workflow, and optional .pre-commit-config.yaml\n  tt-inspect inspect [PATH...] Alias for `tt-inspect [PATH...]` (drop-in parity with `tt inspect`)"
 )]
 struct Args {
     /// Path(s) to scan (rule mode) or to scope the diff to (`--cost-diff` mode).
@@ -312,7 +310,7 @@ impl From<CliVisibility> for RepoVisibility {
 #[command(
     name = "tt-inspect init",
     version,
-    about = "Scaffold .tokentrimmer/budgets.toml and a least-privilege GitHub Actions workflow."
+    about = "Scaffold .tokentrimmer/inspect.toml, .tokentrimmer/budgets.toml, and a least-privilege GitHub Actions workflow."
 )]
 struct InitArgs {
     /// Target repository directory.
@@ -332,6 +330,12 @@ struct InitArgs {
     #[arg(long)]
     advisory: bool,
 
+    /// Emit a lightweight zero-third-party-action workflow running
+    /// `tt-inspect . --format github --changed-only` (native PR annotations on
+    /// private repos with zero GHAS; `contents: read` only).
+    #[arg(long)]
+    annotations_only: bool,
+
     /// Ceiling for `[global].max_pr_delta_usd` in `.tokentrimmer/budgets.toml`.
     #[arg(long, default_value_t = 5.0)]
     max_pr_delta_usd: f64,
@@ -348,7 +352,7 @@ struct InitArgs {
     #[arg(long)]
     vscode: bool,
 
-    /// Overwrite existing `.tokentrimmer/budgets.toml`, workflow, pre-commit, or VS Code task files.
+    /// Overwrite existing `.tokentrimmer/inspect.toml`, `.tokentrimmer/budgets.toml`, workflow, pre-commit, or VS Code task files.
     #[arg(long)]
     force: bool,
 
@@ -364,6 +368,7 @@ impl From<&InitArgs> for InitOptions {
             provider: a.provider.into(),
             visibility: a.visibility.into(),
             advisory: a.advisory,
+            annotations_only: a.annotations_only,
             max_pr_delta_usd: a.max_pr_delta_usd,
             max_call_usd: a.max_call_usd,
             pre_commit: a.pre_commit,
@@ -763,44 +768,7 @@ fn run_cost_diff(
 fn run_init(args: &InitArgs) -> anyhow::Result<()> {
     let opts = InitOptions::from(args);
     let outcome = tt_inspect_cli::init::scaffold(&opts)?;
-
-    println!("TokenTrimmer Inspect init");
-    println!("  Provider: {}", outcome.provider.label());
-    let sdk_labels = outcome.stack.sdk_labels();
-    if !sdk_labels.is_empty() {
-        println!("  Stack: {}", sdk_labels.join(", "));
-    }
-    for file in &outcome.files {
-        println!(
-            "  [{}] {}",
-            file.status.label(),
-            file.relative_path.display()
-        );
-    }
-
-    if args.dry_run {
-        for file in &outcome.files {
-            println!(
-                "\n--- {} ---\n{}",
-                file.relative_path.display(),
-                file.content
-            );
-        }
-    }
-
-    if args.vscode {
-        println!("\n{}", format_lsp_guidance());
-    } else if outcome.stack.has_vscode_dir {
-        println!(
-            "\nTip: .vscode/ detected — run `tt-inspect init --vscode` to scaffold .vscode/tasks.json, or wire `tt-inspect lsp` in your editor."
-        );
-    }
-
-    if outcome.stack.has_gitlab_ci {
-        println!("\n{}", format_gitlab_ci_tip());
-    }
-
-    println!("\nNext: run `tt-inspect .` to check prompt-cache and spend patterns locally.");
+    print!("{}", format_init_summary(&outcome, &opts));
     Ok(())
 }
 
@@ -817,6 +785,13 @@ fn init_argv_if_requested(raw: &[String]) -> Option<Vec<String>> {
         let mut out = Vec::with_capacity(raw.len().saturating_sub(1));
         out.push("tt-inspect init".to_string());
         out.extend(raw.iter().skip(2).cloned());
+        Some(out)
+    } else if raw.get(1).is_some_and(|arg| arg == "inspect")
+        && raw.get(2).is_some_and(|arg| arg == "init")
+    {
+        let mut out = Vec::with_capacity(raw.len().saturating_sub(2));
+        out.push("tt-inspect init".to_string());
+        out.extend(raw.iter().skip(3).cloned());
         Some(out)
     } else {
         None
@@ -1448,15 +1423,18 @@ resp = client.chat.completions.create(
             .collect();
         assert!(Args::try_parse_from(normalize_inspect_argv(bad_turns)).is_err());
 
-        // `tt-inspect init --vscode`.
-        let init_vscode: Vec<String> = ["tt-inspect", "init", "--vscode"]
+        // `tt-inspect init --vscode --annotations-only`.
+        let init_vscode: Vec<String> = ["tt-inspect", "init", "--vscode", "--annotations-only"]
             .into_iter()
             .map(String::from)
             .collect();
         let init_argv = init_argv_if_requested(&init_vscode).unwrap();
         let parsed_init = InitArgs::try_parse_from(init_argv).unwrap();
         assert!(parsed_init.vscode);
-        assert!(InitOptions::from(&parsed_init).vscode);
+        assert!(parsed_init.annotations_only);
+        let init_opts = InitOptions::from(&parsed_init);
+        assert!(init_opts.vscode);
+        assert!(init_opts.annotations_only);
     }
 
     #[test]
@@ -1595,7 +1573,7 @@ resp = client.chat.completions.create(
             .to_string()
             .contains("did you mean 'model-deprecated'?"));
 
-        // --list-rules JSON output writes all 40 rules cleanly.
+        // --list-rules JSON output writes all 45 rules cleanly.
         let rules_json = tmp.path().join("rules.json");
         run_list_rules(
             None,
@@ -1606,7 +1584,7 @@ resp = client.chat.completions.create(
         .unwrap();
         let rules_arr: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&rules_json).unwrap()).unwrap();
-        assert_eq!(rules_arr.as_array().unwrap().len(), 40);
+        assert_eq!(rules_arr.as_array().unwrap().len(), 45);
 
         // --explain writes plain-English card and fails closed on typo.
         let card_path = tmp.path().join("explain.txt");

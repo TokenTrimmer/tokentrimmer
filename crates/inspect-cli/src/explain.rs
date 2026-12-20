@@ -314,10 +314,10 @@ mod tests {
     #[test]
     fn filter_catalog_handles_categories_case_insensitively_and_autofix_only() {
         let all = filter_catalog(None, false).unwrap();
-        assert_eq!(all.len(), 40);
+        assert_eq!(all.len(), 45);
 
         let autofix = filter_catalog(None, true).unwrap();
-        assert_eq!(autofix.len(), 20);
+        assert_eq!(autofix.len(), 25);
         assert!(autofix.iter().all(|m| m.autofixable));
 
         let cache = filter_catalog(Some("prompt-cache"), false).unwrap();
@@ -325,7 +325,7 @@ mod tests {
         assert!(cache.iter().all(|m| m.category == "Prompt Cache"));
 
         let loops_auto = filter_catalog(Some("Agent Loops"), true).unwrap();
-        assert_eq!(loops_auto.len(), 2);
+        assert_eq!(loops_auto.len(), 3);
         assert!(loops_auto
             .iter()
             .all(|m| m.category == "Agent Loops" && m.autofixable));

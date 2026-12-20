@@ -101,6 +101,7 @@ pub struct Config {
     pub no_color: bool,
     pub show_prefix_diff: bool,
     pub canonicalize_tools: bool,
+    pub trace_out: Option<PathBuf>,
 }
 
 impl Config {
@@ -132,6 +133,7 @@ impl Config {
             no_color: false,
             show_prefix_diff: false,
             canonicalize_tools: false,
+            trace_out: None,
         }
     }
 
@@ -157,6 +159,11 @@ impl Config {
 
     pub fn with_canonicalize_tools(mut self, canonicalize_tools: bool) -> Self {
         self.canonicalize_tools = canonicalize_tools;
+        self
+    }
+
+    pub fn with_trace_out(mut self, trace_out: Option<PathBuf>) -> Self {
+        self.trace_out = trace_out;
         self
     }
 
@@ -274,9 +281,11 @@ mod tests {
 
         let custom = cfg
             .with_upstream_gemini("http://127.0.0.1:4000")
-            .with_canonicalize_tools(true);
+            .with_canonicalize_tools(true)
+            .with_trace_out(Some(PathBuf::from("/tmp/trace.jsonl")));
         assert_eq!(custom.upstream_gemini, "http://127.0.0.1:4000");
         assert!(custom.canonicalize_tools);
+        assert_eq!(custom.trace_out, Some(PathBuf::from("/tmp/trace.jsonl")));
     }
 
     #[test]

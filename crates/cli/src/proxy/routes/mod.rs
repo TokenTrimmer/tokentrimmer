@@ -86,6 +86,7 @@ pub(crate) fn observe_or_log_response(
     request_model: Option<String>,
     preview_headers: Option<PreviewHeaders>,
     prefix_snapshot: Option<PrefixSnapshot>,
+    canonicalized_tools: bool,
 ) -> Body {
     let accounting = gateway_accounting_from_headers(resp_headers);
     let is_sse = stream_observe::is_event_stream(resp_headers);
@@ -156,6 +157,8 @@ pub(crate) fn observe_or_log_response(
             first_divergent_section: diagnostic
                 .as_ref()
                 .map(|d| d.first_divergent_section.clone()),
+            canonicalized_tools: canonicalized_tools.then_some(true),
+            budget_rejected: None,
         });
         if !state.config.no_tui {
             tui::print_live_hud(&state.log.snapshot(), hud);
@@ -180,6 +183,7 @@ pub(crate) fn observe_or_log_response(
             header_accounting: accounting,
             prefix_tracker: state.prefix_tracker.clone(),
             prefix_snapshot,
+            canonicalized_tools,
         },
     )
 }

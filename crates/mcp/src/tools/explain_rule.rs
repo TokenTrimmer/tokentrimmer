@@ -1,5 +1,5 @@
 //! `explain_rule` — 100% offline, read-only plain-English TokenTrimmer Inspect
-//! rule explainer and 40-rule catalog browser.
+//! rule explainer and 45-rule catalog browser.
 //!
 //! Zero network calls, zero API key required. Reads directly from the compiled
 //! Tier-1 rule catalog (`tt_inspect_rules_tier1::catalog`).
@@ -56,7 +56,7 @@ impl Tool for ExplainRuleTool {
             name: "explain_rule",
             description: "Explain any TokenTrimmer Inspect Tier-1 static-analysis rule in plain \
                 English (what it catches, why it costs money, how to fix it, autofix status, \
-                docs_url, and cli_command), or list all 40 shipped rules filtered by category \
+                docs_url, and cli_command), or list all 45 shipped rules filtered by category \
                 and/or autofixable_only. 100% offline and read-only — no API key required.",
             input_schema: json!({
                 "type": "object",
@@ -189,16 +189,16 @@ mod tests {
     #[tokio::test]
     async fn explain_rule_without_id_lists_and_filters_by_category_and_autofixable() {
         let all = ExplainRuleTool.call(json!({})).await.unwrap();
-        assert_eq!(all["total_rules"], json!(40));
-        assert_eq!(all["matched_count"], json!(40));
-        assert_eq!(all["rules"].as_array().unwrap().len(), 40);
+        assert_eq!(all["total_rules"], json!(45));
+        assert_eq!(all["matched_count"], json!(45));
+        assert_eq!(all["rules"].as_array().unwrap().len(), 45);
 
         let autofix = ExplainRuleTool
             .call(json!({ "autofixable_only": true }))
             .await
             .unwrap();
-        assert_eq!(autofix["total_rules"], json!(40));
-        assert_eq!(autofix["matched_count"], json!(20));
+        assert_eq!(autofix["total_rules"], json!(45));
+        assert_eq!(autofix["matched_count"], json!(25));
         for item in autofix["rules"].as_array().unwrap() {
             assert_eq!(item["autofixable"], json!(true));
             assert!(item["docs_url"]
@@ -211,8 +211,8 @@ mod tests {
             .call(json!({ "category": "Agent Loops", "autofixable_only": true }))
             .await
             .unwrap();
-        assert_eq!(loops["total_rules"], json!(40));
-        assert_eq!(loops["matched_count"], json!(2));
+        assert_eq!(loops["total_rules"], json!(45));
+        assert_eq!(loops["matched_count"], json!(3));
         for item in loops["rules"].as_array().unwrap() {
             assert_eq!(item["category"], json!("Agent Loops"));
             assert_eq!(item["autofixable"], json!(true));

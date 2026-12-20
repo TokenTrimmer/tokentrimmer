@@ -152,6 +152,7 @@ mod tests {
             no_color: false,
             show_prefix_diff: false,
             canonicalize_tools: false,
+            trace_out: None,
         }
     }
 

@@ -561,3 +561,131 @@ pub(crate) fn js_imports_module(
 
     false
 }
+
+/// Return `true` when a JS/TS AST imports any module matching `prefix`
+/// (`src == prefix || src.starts_with("{prefix}/")`) via ES `import`
+/// (excluding `import type`), CommonJS `require(...)`, or dynamic `import(...)`.
+pub(crate) fn js_imports_module_prefix(
+    tree: &Tree,
+    source: &str,
+    language: Language,
+    prefix: &str,
+) -> bool {
+    if !matches!(language, Language::Typescript | Language::Javascript) {
+        return false;
+    }
+    let matches_prefix = |s: &str| {
+        s == prefix
+            || (s.len() > prefix.len()
+                && s.starts_with(prefix)
+                && s.as_bytes()[prefix.len()] == b'/')
+    };
+    let bytes = source.as_bytes();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "import_statement" => {
+                let stmt_text = node.utf8_text(bytes).unwrap_or("").trim_start();
+                if !stmt_text.starts_with("import type ") && !stmt_text.starts_with("import type{")
+                {
+                    if let Some(src_node) = node.child_by_field_name("source") {
+                        if plain_string_literal_value(src_node, source, language)
+                            .is_some_and(matches_prefix)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            "call_expression" => {
+                if let Some(func) = node.child_by_field_name("function") {
+                    let callee = func.utf8_text(bytes).unwrap_or("").trim();
+                    if matches!(callee, "require" | "import") {
+                        if let Some(args) = node.child_by_field_name("arguments") {
+                            if let Some(first) = non_comment_named_children(args).first().copied() {
+                                if plain_string_literal_value(first, source, language)
+                                    .is_some_and(matches_prefix)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+
+    false
+}
+
+/// Return `true` when a Python AST imports any non-relative module matching
+/// `prefix` (`module == prefix || module.starts_with("{prefix}.")`).
+pub(crate) fn py_imports_module_prefix(
+    tree: &Tree,
+    source: &str,
+    language: Language,
+    prefix: &str,
+) -> bool {
+    if language != Language::Python {
+        return false;
+    }
+    let matches_prefix = |m: &str| {
+        let m = m.trim();
+        m == prefix
+            || (m.len() > prefix.len()
+                && m.starts_with(prefix)
+                && m.as_bytes()[prefix.len()] == b'.')
+    };
+    let bytes = source.as_bytes();
+    let mut stack = vec![tree.root_node()];
+
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "import_statement" => {
+                for child in non_comment_named_children(node) {
+                    match child.kind() {
+                        "dotted_name" => {
+                            if child.utf8_text(bytes).is_ok_and(matches_prefix) {
+                                return true;
+                            }
+                        }
+                        "aliased_import" => {
+                            if let Some(name) = child.child_by_field_name("name") {
+                                if name.utf8_text(bytes).is_ok_and(matches_prefix) {
+                                    return true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "import_from_statement" => {
+                // Only match absolute `dotted_name` imports, never `relative_import` (`from .agents ...`).
+                if let Some(mod_node) = node.child_by_field_name("module_name") {
+                    if mod_node.kind() == "dotted_name"
+                        && mod_node.utf8_text(bytes).is_ok_and(matches_prefix)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+
+    false
+}
