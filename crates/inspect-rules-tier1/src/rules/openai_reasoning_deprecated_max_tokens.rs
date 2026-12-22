@@ -4,9 +4,9 @@
 //! GPT-5/6 models (`o1*`, `o3*`, `o4-mini*`, `gpt-5*`, `gpt-6*`) that pass the
 //! deprecated `max_tokens` parameter instead of `max_completion_tokens`.
 //!
-//! OpenAI reasoning and GPT-5/6 series models reject `max_tokens` with HTTP 400
-//! on Chat Completions and require `max_completion_tokens` (which caps both
-//! reasoning and visible output tokens).
+//! OpenAI's API reference: "`max_tokens` is deprecated. O-series models and some
+//! other reasoning models reject it." `max_completion_tokens` replaces it and
+//! limits reasoning and visible output together.
 
 use tt_inspect_core::ast::call_sites;
 use tt_inspect_core::parse::parse_cached;
@@ -14,8 +14,9 @@ use tt_inspect_core::{Finding, Language, Rule, Severity};
 
 use super::ast_util::{
     collect_matching_call_nodes, find_top_level_arg, is_nullish_literal, is_test_fixture,
-    looks_like_openai_sdk, plain_string_literal_value, ArgMatch,
+    looks_like_openai_sdk, ArgMatch,
 };
+use super::resolve::{uses_non_vendor_endpoint, FileCtx};
 
 /// Fires on OpenAI `chat.completions.create` calls targeting reasoning/GPT-5/6
 /// models that pass deprecated `max_tokens` without `max_completion_tokens`.
@@ -44,6 +45,10 @@ fn is_chat_completions_create_callee(callee: &str, _call_text: &str) -> bool {
 pub fn is_reasoning_or_gpt56_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     let m = lower.strip_prefix("openai/").unwrap_or(&lower);
+    // The `-chat` variants do not reason and still accept `max_tokens`.
+    if m.contains("-chat") {
+        return false;
+    }
     m == "o1"
         || m.starts_with("o1-")
         || m == "o3"
@@ -78,6 +83,7 @@ impl Rule for OpenaiReasoningDeprecatedMaxTokensRule {
         if !looks_like_openai_sdk(source)
             || !source.contains("chat.completions.create")
             || !source.contains("max_tokens")
+            || uses_non_vendor_endpoint(source)
         {
             return vec![];
         }
@@ -86,6 +92,7 @@ impl Rule for OpenaiReasoningDeprecatedMaxTokensRule {
             return vec![];
         };
 
+        let ctx = FileCtx::new(&tree, source, language);
         let calls = call_sites(&tree, source);
         if !calls
             .iter()
@@ -101,7 +108,7 @@ impl Rule for OpenaiReasoningDeprecatedMaxTokensRule {
             else {
                 continue;
             };
-            let Some(model) = plain_string_literal_value(model_node, source, language) else {
+            let Some(model) = ctx.literal_string(model_node) else {
                 continue;
             };
             if !is_reasoning_or_gpt56_model(model) {
@@ -144,9 +151,8 @@ impl Rule for OpenaiReasoningDeprecatedMaxTokensRule {
                 file: path.to_string(),
                 line: call.line,
                 message: format!(
-                    "OpenAI {callee}() targets `{model}` with deprecated `max_tokens`. \
-                     Reasoning and GPT-5/6 models reject `max_tokens` with HTTP 400 and \
-                     require `max_completion_tokens` instead."
+                    "{callee}() passes `max_tokens` to `{model}`. OpenAI has deprecated that \
+                     parameter, and its reasoning models reject the request."
                 ),
                 confidence: 0.95,
                 fix_hint: Some(fix_hint),

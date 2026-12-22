@@ -16,10 +16,6 @@ use crate::{Finding, Severity};
 const SARIF_SCHEMA: &str =
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json";
 
-/// Total number of shipped Tier-1 static-analysis rules advertised in clean
-/// badge / report summaries.
-const SHIPPED_TIER1_RULE_COUNT: usize = 45;
-
 /// Canonical list of rule IDs with default deterministic AST-verified autofix
 /// support in `tt-inspect --fix`.
 ///
@@ -166,11 +162,32 @@ fn severity_badge(sev: Severity) -> &'static str {
     }
 }
 
-/// Sanitize a string for a single Markdown table cell: collapse newlines/runs
-/// of whitespace and escape pipe characters so table columns never break.
-fn escape_markdown_cell(text: &str) -> String {
-    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.replace('|', "\\|")
+/// Make text safe for one cell of a Markdown table: one line, no stray pipes,
+/// and no markup outside code spans. Findings quote the scanned source, so
+/// without this a pull request could place links or HTML in its own report.
+#[must_use]
+pub fn escape_markdown_cell(text: &str) -> String {
+    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    while line.contains("``") {
+        line = line.replace("``", "`");
+    }
+    let pieces: Vec<&str> = line.split('`').collect();
+    let last = pieces.len() - 1;
+    let mut out = String::with_capacity(line.len());
+    for (i, piece) in pieces.iter().enumerate() {
+        let in_code = i % 2 == 1 && i < last;
+        if i > 0 {
+            // A backtick that nothing closes is an ordinary character.
+            out.push_str(if i == last && i % 2 == 1 { "\\`" } else { "`" });
+        }
+        if in_code {
+            out.push_str(piece);
+        } else {
+            let text = piece.replace('\\', "\\\\").replace('<', "&lt;");
+            out.push_str(&text.replace('[', "\\["));
+        }
+    }
+    out.replace('|', "\\|")
 }
 
 /// Render `findings` as a crisp Markdown findings summary table ordered by
@@ -447,7 +464,7 @@ fn severity_label(sev: Severity) -> &'static str {
 /// {
 ///   "schemaVersion": 1,
 ///   "label": "tt-inspect",
-///   "message": "passing (45 rules)",
+///   "message": "passing",
 ///   "color": "brightgreen"
 /// }
 /// ```
@@ -455,10 +472,7 @@ fn severity_label(sev: Severity) -> &'static str {
 pub fn format_badge(findings: &[Finding]) -> String {
     let (c, h, m, l) = severity_counts(findings);
     let (message, color) = if findings.is_empty() {
-        (
-            format!("passing ({SHIPPED_TIER1_RULE_COUNT} rules)"),
-            "brightgreen",
-        )
+        ("passing".to_string(), "brightgreen")
     } else {
         let mut parts = Vec::with_capacity(4);
         if c > 0 {
@@ -616,7 +630,7 @@ pub fn format_html(findings: &[Finding]) -> String {
     if rule_rows.is_empty() {
         let _ = write!(
             rule_table_html,
-            r#"<tr><td colspan="4" class="empty-cell">No rules fired — clean scan across {SHIPPED_TIER1_RULE_COUNT} Tier-1 rules.</td></tr>"#,
+            r#"<tr><td colspan="4" class="empty-cell">No findings.</td></tr>"#,
         );
     } else {
         for (rule_id, sev, count) in &rule_rows {
@@ -638,7 +652,7 @@ pub fn format_html(findings: &[Finding]) -> String {
     if ordered.is_empty() {
         let _ = write!(
             findings_html,
-            r#"<div class="clean-banner"><strong>Clean scan</strong> — 0 static-analysis findings across {SHIPPED_TIER1_RULE_COUNT} deterministic Tier-1 rules.</div>"#,
+            r#"<div class="clean-banner"><strong>Clean scan</strong> — no findings.</div>"#,
         );
     } else {
         findings_html.push_str(
@@ -858,7 +872,7 @@ pub fn format_html(findings: &[Finding]) -> String {
     <header>
       <div class="brand">
         <h1>TokenTrimmer Inspect &mdash; Static Audit Report</h1>
-        <p>tt-inspect v{version} &middot; {SHIPPED_TIER1_RULE_COUNT} deterministic Tier-1 rules &middot; {autofix_rule_count} AST-safe autofixers</p>
+        <p>tt-inspect v{version} &middot; {autofix_rule_count} rules with automatic fixes</p>
       </div>
       <div class="status-pill {status_class}">{status_text}</div>
     </header>
@@ -1051,6 +1065,24 @@ mod tests {
             confidence: 0.9,
             fix_hint: Some("do the thing".into()),
         }
+    }
+
+    #[test]
+    fn markdown_cells_neutralize_markup_quoted_from_source() {
+        assert_eq!(
+            escape_markdown_cell("x[`![a](http://e)`] | <img src=y>()"),
+            "x\\[`![a](http://e)`] \\| &lt;img src=y>()"
+        );
+        assert_eq!(
+            escape_markdown_cell("sets `a`[b](c)` <b>"),
+            "sets `a`\\[b](c)\\` &lt;b>"
+        );
+        assert_eq!(
+            escape_markdown_cell("`List<int>` stays code"),
+            "`List<int>` stays code"
+        );
+        // A backslash in the source must not undo the escape that follows it.
+        assert_eq!(escape_markdown_cell(r"a\[b](c)"), r"a\\\[b](c)");
     }
 
     #[test]
@@ -1273,9 +1305,7 @@ mod tests {
         let clean = format_html(&[]);
         assert!(clean.starts_with("<!DOCTYPE html>"));
         assert!(clean.contains("PASSING"));
-        assert!(clean.contains("No rules fired — clean scan across 45 Tier-1 rules."));
-        assert!(clean.contains("across 45 deterministic Tier-1 rules."));
-        assert!(clean.contains("45 deterministic Tier-1 rules &middot; 25 AST-safe autofixers"));
+        assert!(clean.contains("No findings."));
         assert!(clean.contains("tt-inspect . --fix-dry-run"));
         assert!(clean.contains("tt-inspect . --fix"));
         assert!(!clean.contains("<script src="));
@@ -1313,7 +1343,7 @@ mod tests {
         let clean: Value = serde_json::from_str(&format_badge(&[])).expect("valid JSON");
         assert_eq!(clean["schemaVersion"], 1);
         assert_eq!(clean["label"], "tt-inspect");
-        assert_eq!(clean["message"], "passing (45 rules)");
+        assert_eq!(clean["message"], "passing");
         assert_eq!(clean["color"], "brightgreen");
 
         let yellow_findings = vec![

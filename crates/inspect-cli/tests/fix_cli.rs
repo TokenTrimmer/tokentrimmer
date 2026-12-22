@@ -3,9 +3,13 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// Runs the scanner with every rule on, because these tests cover the
+/// experimental rules' autofixers too.
 fn run_tt_inspect(args: &[&str]) -> (bool, String, String) {
+    let every_rule = (args[0] != "init").then_some("--experimental");
     let out = Command::new(env!("CARGO_BIN_EXE_tt-inspect"))
         .args(args)
+        .args(every_rule)
         .stdin(Stdio::null())
         .output()
         .expect("spawn tt-inspect binary");
@@ -454,11 +458,11 @@ export async function classify(text: string) {
     );
     let fixed_py = std::fs::read_to_string(&py_file).unwrap();
     let fixed_ts = std::fs::read_to_string(&ts_file).unwrap();
-    assert!(fixed_py.contains(r#"model="claude-opus-4-7""#));
+    assert!(fixed_py.contains(r#"model="claude-opus-4-8""#));
     assert!(fixed_py.contains("max_tokens=1024"));
     assert!(fixed_py.contains(r#""cache_control": {"type": "ephemeral"}"#));
     assert!(fixed_py.contains(r#"f"Current time: {datetime.now()}""#));
-    assert!(fixed_ts.contains("model: 'gpt-5.4'"));
+    assert!(fixed_ts.contains("model: 'gpt-5.6-sol'"));
     assert!(fixed_ts.contains("max_completion_tokens: 1024"));
 
     // 4. `tt-inspect init --pre-commit` scaffolds budgets, workflow, and `.pre-commit-config.yaml`.
@@ -861,7 +865,7 @@ export async function warmCache(doc: string) {
         "expected 0 edits on second pass; stderr:\n{stderr_again}"
     );
 
-    // 5. Clean HTML & badge reports reflect 45 Tier-1 rules and 25 autofixers.
+    // 5. HTML and badge reports are clean.
     let (ok_html, stdout_html, stderr_html) = run_tt_inspect(&[
         src.to_str().unwrap(),
         "--format",
@@ -874,8 +878,7 @@ export async function warmCache(doc: string) {
         "expected clean HTML scan to exit 0; stderr:\n{stderr_html}\nstdout tail:\n{}",
         &stdout_html[stdout_html.len().saturating_sub(1800)..]
     );
-    assert!(stdout_html.contains("No rules fired — clean scan across 45 Tier-1 rules."));
-    assert!(stdout_html.contains("45 deterministic Tier-1 rules &middot; 25 AST-safe autofixers"));
+    assert!(stdout_html.contains("No findings."));
 
     let (ok_badge, stdout_badge, stderr_badge) = run_tt_inspect(&[
         src.to_str().unwrap(),
@@ -889,7 +892,7 @@ export async function warmCache(doc: string) {
         "expected clean badge scan to exit 0; stderr:\n{stderr_badge}\nstdout:\n{stdout_badge}"
     );
     let badge_val: serde_json::Value = serde_json::from_str(&stdout_badge).unwrap();
-    assert_eq!(badge_val["message"], "passing (45 rules)");
+    assert_eq!(badge_val["message"], "passing");
 }
 
 #[test]
@@ -942,10 +945,28 @@ export async function review(prompt: string) {
     );
 
     let ts_prompt = src.join("dynamic_prefix.ts");
+    let rules = "Cite the policy section that supports each answer. ".repeat(150);
+    let rules = rules.trim_end();
     write_file(
         &ts_prompt,
-        r#"export const systemPrompt = `${Date.now()} You are a strict billing reviewer.`;
-"#,
+        &format!(
+            r#"import OpenAI from "openai";
+
+const client = new OpenAI();
+
+export async function ask(input: string) {{
+  const systemPrompt = `${{Date.now()}} {rules}`;
+  return client.responses.create({{
+    model: "gpt-5.4",
+    store: false,
+    max_output_tokens: 1024,
+    prompt_cache_key: "billing-v1",
+    instructions: systemPrompt,
+    input,
+  }});
+}}
+"#
+        ),
     );
 
     let wave16_autofix_rules = [
@@ -1029,7 +1050,7 @@ export async function review(prompt: string) {
     assert!(fixed_py.contains(r#""search_context_size": "medium""#));
     assert!(fixed_py.contains("max_tool_calls=10"));
     assert!(fixed_ts.contains("output_config: { effort: 'medium' }"));
-    assert!(fixed_prompt.contains("`You are a strict billing reviewer. ${Date.now()}`"));
+    assert!(fixed_prompt.contains("each answer. ${Date.now()}`;"));
 
     // 4. Second `--fix` pass is strictly idempotent (0 edits).
     let (ok_again, _stdout_again, stderr_again) =

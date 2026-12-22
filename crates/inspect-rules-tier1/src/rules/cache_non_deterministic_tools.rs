@@ -35,9 +35,7 @@ impl Default for CacheNonDeterministicToolsRule {
 }
 
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 fn is_target_callee(callee: &str) -> bool {

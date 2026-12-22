@@ -34,27 +34,35 @@ fn is_agents_config_file(path: &str) -> bool {
         || lower.contains(".cursor/rules")
 }
 
-/// Secret pattern descriptors: (human label, regex pattern).
+/// Key formats that vendors publish: (what it is, regex).
 static SECRET_PATTERNS: &[(&str, &str)] = &[
-    ("Anthropic API key", r"sk-ant-[A-Za-z0-9_-]{32,}"),
-    // OpenAI scoped keys (modern): sk-proj-…, sk-svcacct-…, sk-admin-…
+    ("an Anthropic API key", r"\bsk-ant-[A-Za-z0-9_-]{32,}"),
     (
-        "OpenAI API key (scoped)",
-        r"sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}",
+        "an OpenAI API key",
+        r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}",
     ),
-    // Legacy bare OpenAI key: sk- + 32+ base62 chars. Raising the floor from
-    // the old {20,} cuts the broad false-positive class (random sk-+20 strings)
-    // while still catching real legacy keys (sk- + 48 chars).
-    ("OpenAI API key (legacy)", r"sk-[A-Za-z0-9]{32,}"),
-    ("Stripe live secret key", r"sk_live_[A-Za-z0-9]{20,}"),
-    ("AWS Access Key ID", r"AKIA[0-9A-Z]{16}"),
-    ("Google API key", r"AIza[0-9A-Za-z_-]{35}"),
-    ("GitHub personal access token", r"ghp_[A-Za-z0-9]{36,}"),
+    // Older OpenAI keys have no scope in the prefix: `sk-` and 48 characters.
+    ("an OpenAI API key", r"\bsk-[A-Za-z0-9]{32,}"),
+    ("a Stripe live key", r"\b[sr]k_live_[A-Za-z0-9]{20,}"),
+    ("an AWS access key ID", r"\bAKIA[0-9A-Z]{16}"),
+    ("a Google API key", r"\bAIza[0-9A-Za-z_-]{35}"),
     (
-        "Generic API key / secret / token",
-        r#"(?i)(api[_\-]?key|secret|token)["'\s]*[:=]\s*["'][A-Za-z0-9!@#$%^&*_\-]{20,}["']"#,
+        "a GitHub token",
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})",
     ),
+    ("a Slack token", r"\bxox[abprs]-[A-Za-z0-9-]{20,}"),
 ];
+
+/// `true` for documentation stand-ins such as `sk-ant-xxxxxxxx` or AWS's
+/// `AKIAIOSFODNN7EXAMPLE`.
+fn is_placeholder(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    let distinct: std::collections::HashSet<char> = upper.chars().collect();
+    distinct.len() < 10
+        || ["EXAMPLE", "XXXX", "YOUR", "PLACEHOLDER", "REDACTED"]
+            .iter()
+            .any(|word| upper.contains(word))
+}
 
 /// Compiled regexes, initialised once.
 static COMPILED: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
@@ -92,21 +100,21 @@ impl Rule for ConfigAgentsMdContainsSecretsRule {
 
         for (line_idx, line) in source.lines().enumerate() {
             for (label, re) in patterns {
-                if re.is_match(line) {
+                if re.find_iter(line).any(|m| !is_placeholder(m.as_str())) {
                     findings.push(Finding {
                         rule_id: self.id().to_string(),
                         severity: self.severity(),
                         file: path.to_string(),
                         line: (line_idx + 1) as u32,
                         message: format!(
-                            "Possible {label} detected in agent config file. This file is \
-                             committed to version control and read by AI tools — secret \
-                             exposure is critical."
+                            "This line holds a string in the format of {label}. AI tools send \
+                             this file to a model, and anyone who can read the repository can \
+                             read the key."
                         ),
                         confidence: 0.95,
                         fix_hint: Some(
-                            "Remove the secret immediately. Rotate the compromised key. \
-                             Use environment variables or a secrets manager instead."
+                            "Revoke the key with the vendor, then remove it here and refer to an \
+                             environment variable by name."
                                 .to_string(),
                         ),
                     });
@@ -123,6 +131,25 @@ impl Rule for ConfigAgentsMdContainsSecretsRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Varied characters, so it does not look like a placeholder.
+    fn body(len: usize) -> String {
+        "aB3dE6gH9jK2mN5p".chars().cycle().take(len).collect()
+    }
+
+    #[test]
+    fn documentation_stand_ins_and_lookalikes_do_not_fire() {
+        for line in [
+            "AKIAIOSFODNN7EXAMPLE",
+            &format!("ANTHROPIC_API_KEY=sk-ant-{}", "x".repeat(40)),
+            "sk-proj-your-key-goes-here-1234567890",
+            &format!("branch: task-{}", body(40)),
+            "api_key = \"SuperSecretDatabasePassword1234567890abc\"",
+        ] {
+            assert!(scan(line).is_empty(), "fired on {line}");
+        }
+        assert_eq!(scan("aws: AKIAQ3EGR5XZ7KDW2PLM").len(), 1);
+    }
 
     fn scan(line: &str) -> Vec<Finding> {
         ConfigAgentsMdContainsSecretsRule::new().check(line, Language::Markdown, "CLAUDE.md")
@@ -143,7 +170,7 @@ mod tests {
     #[test]
     fn detects_legacy_48char_openai_key() {
         // Legacy bare key: sk- + exactly 48 base62 chars.
-        let key = format!("token = sk-{}", "a".repeat(48));
+        let key = format!("token = sk-{}", body(48));
         assert!(!scan(&key).is_empty(), "legacy 48-char key should fire");
     }
 
@@ -161,14 +188,29 @@ mod tests {
 
     #[test]
     fn still_detects_anthropic_keys() {
-        let key = format!("ANTHROPIC_API_KEY=sk-ant-{}", "a".repeat(40));
+        let key = format!("ANTHROPIC_API_KEY=sk-ant-{}", body(40));
         let findings = scan(&key);
         assert!(!findings.is_empty(), "anthropic key should still fire");
     }
 
     #[test]
+    fn detects_every_published_token_kind() {
+        // Assembled here so that no token-shaped string sits in the source.
+        for (prefix, len) in [
+            ("rk_live_", 24),
+            ("gho_", 36),
+            ("ghs_", 36),
+            ("github_pat_", 82),
+            ("xoxb-", 40),
+        ] {
+            let line = format!("token: {prefix}{}", body(len));
+            assert_eq!(scan(&line).len(), 1, "{prefix} should fire");
+        }
+    }
+
+    #[test]
     fn ignores_non_config_files() {
-        let key = format!("sk-proj-{}", "a".repeat(30));
+        let key = format!("sk-proj-{}", body(30));
         let findings =
             ConfigAgentsMdContainsSecretsRule::new().check(&key, Language::Markdown, "README.md");
         assert!(findings.is_empty(), "non-config file must not be scanned");

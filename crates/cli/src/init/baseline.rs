@@ -15,10 +15,10 @@ pub enum BaselineError {
 pub fn run_baseline(root: &Path) -> Result<usize, BaselineError> {
     // Mirrors the invocation in crates/cli/src/main.rs::run_inspect.
     let mut engine = tt_inspect_core::Engine::new();
-    for rule in tt_inspect_rules_tier1::all_rules() {
+    for rule in tt_inspect_rules_tier1::default_rules() {
         engine.add_rule(rule);
     }
-    let findings = engine.scan(root);
+    let findings = tt_inspect_cli::config::scan_outside_tests(&engine, root);
     let dest = root.join(".claude").join("inspect-baseline.json");
     std::fs::create_dir_all(dest.parent().unwrap())?;
     let body = serde_json::json!({

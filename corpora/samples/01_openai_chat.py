@@ -5,8 +5,8 @@ client = OpenAI()
 
 def summarise(text: str) -> str:
     resp = client.chat.completions.create(
-        model="gpt-4o",
-        max_tokens=256,
+        model="gpt-6-luna",
+        max_completion_tokens=256,
         messages=[
             {"role": "system", "content": "You summarise text concisely."},
             {"role": "user", "content": text},

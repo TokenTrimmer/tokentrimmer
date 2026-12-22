@@ -731,12 +731,23 @@ impl LspServer {
     }
 
     fn load_workspace_config(&mut self, root: &Path) -> anyhow::Result<()> {
+        // Match what a scan of the workspace reports: no test files by default.
+        let skip_tests = |ignore: Option<PathIgnore>| {
+            ignore
+                .unwrap_or_else(|| PathIgnore::new(root.to_path_buf(), Vec::new()))
+                .skipping_tests_under(&[root.to_path_buf()])
+        };
         let Some(cfg_path) = discover_config_path(root) else {
+            self.path_ignore = Some(skip_tests(None));
             return Ok(());
         };
         let loaded = LoadedInspectConfig::load(&cfg_path)?;
         self.rule_filter = loaded.rule_filter()?;
-        self.path_ignore = loaded.path_ignore();
+        self.path_ignore = if loaded.config.include_tests.unwrap_or(false) {
+            loaded.path_ignore()
+        } else {
+            Some(skip_tests(loaded.path_ignore()))
+        };
         self.default_max_tokens = loaded.config.default_max_tokens;
         Ok(())
     }
@@ -1411,6 +1422,7 @@ mod tests {
         std::fs::write(
             ws.path().join(".tokentrimmer/inspect.toml"),
             r#"
+experimental = true
 exclude = ["model-deprecated"]
 ignore_paths = ["ignored/**"]
 default_max_tokens = 2048

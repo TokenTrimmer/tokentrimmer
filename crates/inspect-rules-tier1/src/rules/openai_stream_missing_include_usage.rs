@@ -19,6 +19,7 @@ use super::ast_util::{
     is_boolean_false, is_boolean_true, is_nullish_literal, is_test_fixture, looks_like_openai_sdk,
     non_comment_named_children, unwrap_wrappers, ArgMatch,
 };
+use super::resolve::uses_non_vendor_endpoint;
 
 /// Fires on streaming OpenAI `chat.completions.create` calls missing
 /// `stream_options` with `include_usage: true`.
@@ -181,6 +182,10 @@ impl Rule for OpenaiStreamMissingIncludeUsageRule {
             return vec![];
         }
         if !looks_like_openai_sdk(source) || !source.contains("chat.completions.create") {
+            return vec![];
+        }
+        // Not every OpenAI-compatible server accepts `stream_options`.
+        if uses_non_vendor_endpoint(source) {
             return vec![];
         }
 

@@ -1,5 +1,5 @@
 //! `explain_rule` — 100% offline, read-only plain-English TokenTrimmer Inspect
-//! rule explainer and 45-rule catalog browser.
+//! rule explainer and rule catalog browser.
 //!
 //! Zero network calls, zero API key required. Reads directly from the compiled
 //! Tier-1 rule catalog (`tt_inspect_rules_tier1::catalog`).
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tt_inspect_cli::explain::filter_catalog;
 use tt_inspect_rules_tier1::catalog::{
-    lookup_rule, rule_catalog, suggest_similar_rule, RuleMetadata, RULE_CATEGORIES,
+    is_default_rule, lookup_rule, rule_catalog, suggest_similar_rule, RuleMetadata, RULE_CATEGORIES,
 };
 
 use crate::error::McpError;
@@ -35,6 +35,7 @@ struct Input {
 struct RuleDetailJson<'a> {
     #[serde(flatten)]
     metadata: &'a RuleMetadata,
+    runs_by_default: bool,
     docs_url: String,
     cli_command: String,
 }
@@ -43,6 +44,7 @@ impl<'a> From<&'a RuleMetadata> for RuleDetailJson<'a> {
     fn from(metadata: &'a RuleMetadata) -> Self {
         Self {
             metadata,
+            runs_by_default: is_default_rule(metadata.id),
             docs_url: metadata.docs_url(),
             cli_command: metadata.cli_command(),
         }
@@ -56,7 +58,7 @@ impl Tool for ExplainRuleTool {
             name: "explain_rule",
             description: "Explain any TokenTrimmer Inspect Tier-1 static-analysis rule in plain \
                 English (what it catches, why it costs money, how to fix it, autofix status, \
-                docs_url, and cli_command), or list all 45 shipped rules filtered by category \
+                docs_url, and cli_command), or list every rule, default and experimental, filtered by category \
                 and/or autofixable_only. 100% offline and read-only — no API key required.",
             input_schema: json!({
                 "type": "object",

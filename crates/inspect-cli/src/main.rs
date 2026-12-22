@@ -15,7 +15,7 @@ use std::process::Command as ProcCommand;
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use tt_inspect_cli::baseline;
-use tt_inspect_cli::config::{load_for_paths, resolve_settings, CliOverrides, FailOn};
+use tt_inspect_cli::config::{load_for_paths, resolve_settings, CliOverrides, FailOn, ScanScope};
 use tt_inspect_cli::cost_diff::CostProfileOverrides;
 use tt_inspect_cli::explain::{
     filter_catalog, format_actionable_tips, format_rule_explanation, format_rule_list,
@@ -192,6 +192,15 @@ struct Args {
         conflicts_with = "cost_diff"
     )]
     exclude: Vec<String>,
+
+    /// Also run the experimental rules. They cover more patterns, and many of
+    /// their findings are suggestions rather than problems.
+    #[arg(long, conflicts_with = "cost_diff")]
+    experimental: bool,
+
+    /// Also scan test files, which are skipped by default.
+    #[arg(long, conflicts_with = "cost_diff")]
+    include_tests: bool,
 
     /// List all shipped Tier-1 rules in plain English (`--format table|markdown|json`)
     /// and exit 0.
@@ -466,6 +475,7 @@ fn run_explain(rule_id: &str, output: Option<&str>) -> anyhow::Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_inspect(
+    scope: ScanScope,
     paths: &[String],
     fail_on: Option<&str>,
     output: Option<&str>,
@@ -494,6 +504,8 @@ fn run_inspect(
     let loaded_config = load_for_paths(&path_bufs, config_path, no_config)?;
     let settings = resolve_settings(
         &CliOverrides {
+            scope,
+            scan_paths: &path_bufs,
             fail_on,
             only,
             exclude,
@@ -893,6 +905,10 @@ fn main() -> anyhow::Result<()> {
             args.staged,
         );
         run_inspect(
+            ScanScope {
+                experimental: args.experimental,
+                include_tests: args.include_tests,
+            },
             &args.paths,
             args.fail_on.as_deref(),
             args.output.as_deref(),
@@ -1193,6 +1209,7 @@ resp = client.chat.completions.create(
 
         let html_out = tmp.path().join("report.html");
         run_inspect(
+            ScanScope::default(),
             &paths,
             Some("critical"),
             Some(html_out.to_str().unwrap()),
@@ -1215,6 +1232,7 @@ resp = client.chat.completions.create(
 
         let badge_out = tmp.path().join("badge.json");
         run_inspect(
+            ScanScope::default(),
             &paths,
             Some("critical"),
             Some(badge_out.to_str().unwrap()),
@@ -1235,10 +1253,11 @@ resp = client.chat.completions.create(
             serde_json::from_str(&std::fs::read_to_string(&badge_out).unwrap()).unwrap();
         assert_eq!(badge["schemaVersion"], 1);
         assert_eq!(badge["label"], "tt-inspect");
-        assert_eq!(badge["color"], "yellow");
+        assert_eq!(badge["color"], "red");
 
         let svg_out = tmp.path().join("badge.svg");
         run_inspect(
+            ScanScope::default(),
             &paths,
             Some("critical"),
             Some(svg_out.to_str().unwrap()),
@@ -1261,6 +1280,7 @@ resp = client.chat.completions.create(
 
         let sarif_out = tmp.path().join("fixes.sarif");
         run_inspect(
+            ScanScope::default(),
             &paths,
             Some("critical"),
             Some(sarif_out.to_str().unwrap()),
@@ -1542,6 +1562,7 @@ resp = client.chat.completions.create(
         let paths = vec![py_file.to_string_lossy().into_owned()];
         let json_out = tmp.path().join("filtered.json");
         run_inspect(
+            ScanScope::default(),
             &paths,
             Some("critical"),
             Some(json_out.to_str().unwrap()),
@@ -1566,6 +1587,7 @@ resp = client.chat.completions.create(
 
         // Unknown rule fails closed with suggestion.
         let bad_err = run_inspect(
+            ScanScope::default(),
             &paths,
             Some("critical"),
             Some(json_out.to_str().unwrap()),
@@ -1640,6 +1662,7 @@ resp = client.chat.completions.create(
         std::fs::write(
             tmp.path().join(".tokentrimmer/inspect.toml"),
             r#"
+experimental = true
 exclude = ["model-deprecated"]
 ignore_paths = ["ignored/**"]
 fail_on = "none"
@@ -1653,6 +1676,7 @@ fail_on = "none"
         //    sets fail_on = "none" (exits Ok despite High finding), and emits GitHub format.
         let gh_out = tmp.path().join("out.gha");
         run_inspect(
+            ScanScope::default(),
             &paths,
             None,
             Some(gh_out.to_str().unwrap()),
@@ -1681,6 +1705,7 @@ fail_on = "none"
         // 2. Compact format emits one line per finding.
         let compact_out = tmp.path().join("out.compact");
         run_inspect(
+            ScanScope::default(),
             &paths,
             None,
             Some(compact_out.to_str().unwrap()),
@@ -1703,6 +1728,7 @@ fail_on = "none"
 
         // 3. Explicit CLI `--fail-on medium` overrides config `fail_on = "none"`.
         let err = run_inspect(
+            ScanScope::default(),
             &paths,
             Some("medium"),
             Some(compact_out.to_str().unwrap()),
@@ -1724,6 +1750,7 @@ fail_on = "none"
         // 4. `--no-config` ignores `.tokentrimmer/inspect.toml` (so `legacy.py` and `model-deprecated` appear).
         let no_cfg_out = tmp.path().join("out-nocfg.compact");
         run_inspect(
+            ScanScope::default(),
             &paths,
             Some("none"),
             Some(no_cfg_out.to_str().unwrap()),

@@ -28,9 +28,7 @@ impl Default for OutputNGreaterThanOneRule {
 }
 
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 const LLM_CREATE_PATTERNS: &[&str] = &[

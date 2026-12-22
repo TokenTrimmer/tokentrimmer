@@ -1,4 +1,4 @@
 import google.generativeai as genai
 
-client = genai.GenerativeModel("gemini-2.0-flash")
+client = genai.GenerativeModel("gemini-3.6-flash")
 response = client.generate_content("Hello")

@@ -91,13 +91,13 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         id: "cache-anthropic-prompt-cache-missing",
         title: "Anthropic System Prompt Not Cached",
         category: "Prompt Cache",
-        severity: Severity::High,
+        severity: Severity::Medium,
         languages: LANGS_CODE,
         autofixable: true,
         autofix_note: None,
-        what_it_catches: "Anthropic messages.create calls sending a large static system prompt (>= 1,024 estimated tokens) without any cache_control breakpoint.",
-        why_it_costs_money: "Without cache_control, Anthropic re-processes and bills the full system prompt at 100% input price on every single request instead of the 90% discounted cached-read rate.",
-        how_to_fix: "Convert the system prompt into a structured content block with cache_control: { type: \"ephemeral\" }, or run `tt-inspect . --only cache-anthropic-prompt-cache-missing --fix`.",
+        what_it_catches: "Anthropic calls that send a fixed system prompt long enough to cache, in a file that never sets cache_control. The prompt can be written inline or held in a constant.",
+        why_it_costs_money: "Without cache_control, Anthropic bills the whole system prompt at full input price on every call. Cached reads cost 10% of that. Writing the cache costs 25% extra, so it pays off from the second call within five minutes.",
+        how_to_fix: "If the call runs more than once every five minutes, add cache_control: { type: \"ephemeral\" } to the system block, or run `tt-inspect . --only cache-anthropic-prompt-cache-missing --fix`.",
     },
     RuleMetadata {
         id: "cache-openai-volatile-prompt-cache-key",
@@ -107,9 +107,9 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         languages: LANGS_CODE,
         autofixable: true,
         autofix_note: None,
-        what_it_catches: "OpenAI calls that embed a per-request ID, UUID, trace ID, or timestamp inside prompt_cache_key.",
-        why_it_costs_money: "OpenAI uses prompt_cache_key to route shared prefixes to the same cache shard. Putting a unique value in the key gives every request its own cold shard and drops prompt-cache hit rates near 0%, billing full input price every time.",
-        how_to_fix: "Replace the dynamic value in prompt_cache_key with a stable kebab-case identifier shared by requests that reuse the same system prompt and tools (for example, \"support-triage-v1\"), or run `tt-inspect . --only cache-openai-volatile-prompt-cache-key --fix`.",
+        what_it_catches: "OpenAI requests whose prompt_cache_key contains a value that is new every time: a generated ID, the current time, or a request ID.",
+        why_it_costs_money: "OpenAI keeps cached prompts separate by key. When the key never repeats, no request can reuse another's cached prefix, so repeated instructions are not read at the lower cached price.",
+        how_to_fix: "Use a key that repeats, such as the prompt's name and version (\"support-triage-v1\") or a user or conversation ID, or run `tt-inspect . --only cache-openai-volatile-prompt-cache-key --fix`.",
     },
     RuleMetadata {
         id: "lib-anthropic-sdk-no-cache-control",
@@ -143,9 +143,9 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         languages: LANGS_CODE,
         autofixable: false,
         autofix_note: None,
-        what_it_catches: "Anthropic cache_control blocks whose cumulative static prefix is shorter than the target model's minimum cacheable token floor (1,024, 2,048, or 4,096 tokens depending on the Claude model).",
-        why_it_costs_money: "Anthropic silently ignores cache breakpoints below the model's minimum token threshold. You assume requests are cached while every call actually pays full uncached input rates.",
-        how_to_fix: "Place cache_control after combined static tools and system blocks that meet the model's minimum token floor, or remove the ineffective breakpoint on short prompts.",
+        what_it_catches: "Anthropic cache_control markers on fixed text that is clearly shorter than the model's minimum: 512 tokens for Claude 5.5 and most Claude 5 models, and 1,024 to 4,096 for older ones.",
+        why_it_costs_money: "Anthropic ignores the marker without an error, so every call pays full input price while the code looks cached.",
+        how_to_fix: "Remove the marker, or move it after enough fixed text (tools, instructions, reference documents) to reach the model's minimum.",
     },
     RuleMetadata {
         id: "cache-anthropic-tools-not-cached",
@@ -257,15 +257,15 @@ const RULE_CATALOG: &[RuleMetadata] = &[
     },
     RuleMetadata {
         id: "prompt-dynamic-prefix-breaks-cache",
-        title: "Dynamic Value at Start of Prompt",
+        title: "Changing Value Breaks Prompt Cache",
         category: "Prompt Cache",
         severity: Severity::Medium,
         languages: LANGS_CODE,
         autofixable: true,
         autofix_note: None,
-        what_it_catches: "System or prompt strings whose opening characters interpolate a changing value such as a timestamp, UUID, request ID, or Date.now()/datetime.now() call.",
-        why_it_costs_money: "Provider prompt caches hash from byte 0 of the prompt. Putting a changing value at the start busts the cache for the entire prompt on every single request, wiping out 50% to 90% cached-input discounts.",
-        how_to_fix: "Move dynamic timestamps, user IDs, and per-request context to the end of the prompt or into the user message so the leading prefix stays identical across calls, or run `tt-inspect . --only prompt-dynamic-prefix-breaks-cache --fix`.",
+        what_it_catches: "System prompts containing the current time or a random value ahead of an Anthropic cache_control marker, or ahead of 1,024 or more tokens of fixed OpenAI instructions. Dates without a time are fine: they change once a day.",
+        why_it_costs_money: "Prompt caches match from the first character. Text after a value that changes on every request is never read from the cache at the lower price, and Anthropic and newer OpenAI models also charge 25% extra to write it.",
+        how_to_fix: "Move the changing value into the user message, or into an Anthropic system block after the marked one. On OpenAI models before GPT-5.6, the end of the system prompt also works, and `--fix` makes that change.",
     },
     RuleMetadata {
         id: "prompt-verbose-few-shot",
@@ -419,15 +419,15 @@ const RULE_CATALOG: &[RuleMetadata] = &[
     },
     RuleMetadata {
         id: "model-deprecated",
-        title: "Deprecated or Legacy Model ID",
+        title: "Model Shut Down or Retiring",
         category: "Model Routing",
-        severity: Severity::Medium,
+        severity: Severity::High,
         languages: LANGS_CODE,
         autofixable: true,
         autofix_note: None,
-        what_it_catches: "LLM calls hardcoding deprecated or legacy OpenAI, Anthropic, or Google model IDs.",
-        why_it_costs_money: "Older model generations typically cost 2x to 5x more per token than their current same-tier replacements while delivering slower responses and worse prompt-cache discounts.",
-        how_to_fix: "Upgrade to the current same-tier replacement model and verify output quality, or run `tt-inspect . --only model-deprecated --fix`.",
+        what_it_catches: "Calls whose model argument is an OpenAI, Anthropic, or Google model that the vendor has shut down or given a shutdown date. Files that use another endpoint (Azure, Bedrock, Vertex, a proxy) are skipped.",
+        why_it_costs_money: "The vendor rejects requests to a model from its shutdown date, so the call fails until the name is changed. Models that still work today are reported as medium severity with the date they stop.",
+        how_to_fix: "Move to a current model and check your prompts against it, or run `tt-inspect . --only model-deprecated --fix` to change the name. Current OpenAI models limit tool calls on Chat Completions, so calls that pass tools usually need the Responses API as well.",
     },
     RuleMetadata {
         id: "model-flagship-for-classification",
@@ -513,7 +513,7 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         autofixable: true,
         autofix_note: None,
         what_it_catches: "OpenAI chat.completions.create calls targeting o1, o3, o4-mini, gpt-5, or gpt-6 models that pass max_tokens instead of max_completion_tokens.",
-        why_it_costs_money: "OpenAI rejects max_tokens with HTTP 400 on reasoning and GPT-5/6 Chat Completions calls, breaking requests and triggering retry storms. Using max_completion_tokens properly caps both reasoning and visible output spend.",
+        why_it_costs_money: "OpenAI has deprecated max_tokens, and its reasoning models reject requests that send it. max_completion_tokens replaces it and limits reasoning and visible output together.",
         how_to_fix: "Rename max_tokens to max_completion_tokens, or run `tt-inspect . --only openai-reasoning-deprecated-max-tokens --fix`.",
     },
     RuleMetadata {
@@ -563,9 +563,9 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         languages: LANGS_MARKDOWN,
         autofixable: false,
         autofix_note: None,
-        what_it_catches: "API keys, tokens, or credentials committed inside AGENTS.md, CLAUDE.md, .cursorrules, or .cursor/rules/*.md files.",
-        why_it_costs_money: "Exposed LLM provider keys in version-controlled agent config files get leaked into third-party prompts and scraped by bots, leading to unauthorized API bills and emergency key rotation.",
-        how_to_fix: "Remove the secret from the markdown file immediately, rotate the compromised key with your provider, and reference environment variables by name instead.",
+        what_it_catches: "Strings in the published key formats of Anthropic, OpenAI, AWS, Google, GitHub or Stripe inside AGENTS.md, CLAUDE.md, .cursorrules or .cursor/rules/*.md.",
+        why_it_costs_money: "Anyone who can read the file can spend on the key, and AI tools send the file's contents to a model.",
+        how_to_fix: "Revoke the key with the vendor, remove it from the file, and refer to an environment variable by name.",
     },
     RuleMetadata {
         id: "config-agents-md-too-long",
@@ -611,11 +611,36 @@ const RULE_CATALOG: &[RuleMetadata] = &[
         languages: LANGS_CODE,
         autofixable: true,
         autofix_note: None,
-        what_it_catches: "Streaming OpenAI chat.completions.create calls (stream=True / stream: true) that omit stream_options.include_usage=true.",
-        why_it_costs_money: "By default, OpenAI streaming responses omit token usage and cached-token counts, blinding cost attribution, budget alerts, and prompt-cache hit-rate monitoring.",
+        what_it_catches: "Streaming OpenAI chat.completions.create calls that do not set stream_options.include_usage. Files that use another endpoint are skipped, because not every compatible server accepts the option.",
+        why_it_costs_money: "OpenAI leaves token counts out of streamed responses unless you ask for them, so these calls are missing from any cost or cache tracking built on the response.",
         how_to_fix: "Pass stream_options={\"include_usage\": True} (Python) or stream_options: { include_usage: true } (TypeScript/JavaScript), or run `tt-inspect . --only openai-stream-missing-include-usage --fix`.",
     },
 ];
+
+/// Rules that run when nothing else is asked for.
+///
+/// A rule earns a place here only if each finding is a fact the reader can
+/// check: the vendor rejects the request, or the vendor documents the charge.
+/// `corpora/FP_REPORT.md` holds the measurements on real repositories. Every
+/// other rule is experimental and runs by name (`--only`) or `--experimental`.
+pub const DEFAULT_RULE_IDS: &[&str] = &[
+    "cache-anthropic-ttl-order-invalid",
+    "cache-anthropic-breakpoint-overflow",
+    "cache-anthropic-below-min-tokens",
+    "cache-anthropic-prompt-cache-missing",
+    "cache-openai-volatile-prompt-cache-key",
+    "config-agents-md-contains-secrets",
+    "model-deprecated",
+    "openai-reasoning-deprecated-max-tokens",
+    "openai-stream-missing-include-usage",
+    "prompt-dynamic-prefix-breaks-cache",
+];
+
+/// `true` when `id` runs by default.
+#[must_use]
+pub fn is_default_rule(id: &str) -> bool {
+    DEFAULT_RULE_IDS.contains(&id)
+}
 
 /// Return metadata for all 45 shipped Tier-1 rules in deterministic order.
 #[must_use]
@@ -706,11 +731,16 @@ pub fn suggest_similar_rule(input: &str) -> Option<&'static str> {
     None
 }
 
-/// Validated rule allowlist / denylist filter used across CLI, autofix, and MCP.
+/// Validated choice of rules used across CLI, autofix, and MCP.
+///
+/// `only` runs exactly the named rules, experimental or not. Otherwise the
+/// default rules run, or every rule when `experimental` is set. `exclude` is
+/// applied last.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleFilter {
     pub only: Vec<String>,
     pub exclude: Vec<String>,
+    pub experimental: bool,
 }
 
 fn parse_rule_list(raw: Vec<String>, flag_label: &str) -> Result<Vec<String>, String> {
@@ -747,6 +777,15 @@ impl RuleFilter {
     /// - A non-empty `only`/`exclude` argument list contains only blank entries.
     /// - The combined `only` and `exclude` sets leave 0 active rules.
     pub fn new(only: Vec<String>, exclude: Vec<String>) -> Result<Self, String> {
+        Self::with_options(only, exclude, false)
+    }
+
+    /// [`RuleFilter::new`], choosing whether experimental rules run too.
+    pub fn with_options(
+        only: Vec<String>,
+        exclude: Vec<String>,
+        experimental: bool,
+    ) -> Result<Self, String> {
         let parsed_only = parse_rule_list(only, "--only")?;
         let parsed_exclude = parse_rule_list(exclude, "--exclude")?;
 
@@ -769,6 +808,7 @@ impl RuleFilter {
         let filter = Self {
             only: parsed_only,
             exclude: parsed_exclude,
+            experimental,
         };
 
         let active_count = valid_ids.iter().filter(|id| filter.matches(id)).count();
@@ -782,16 +822,21 @@ impl RuleFilter {
         Ok(filter)
     }
 
-    /// Returns `true` when neither `only` nor `exclude` constraints are set.
+    /// Returns `true` when this filter selects exactly the default rules.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.only.is_empty() && self.exclude.is_empty()
+        self.only.is_empty() && self.exclude.is_empty() && !self.experimental
     }
 
     /// Returns `true` if `rule_id` passes this filter.
     #[must_use]
     pub fn matches(&self, rule_id: &str) -> bool {
-        if !self.only.is_empty() && !self.only.iter().any(|id| id == rule_id) {
+        let selected = if self.only.is_empty() {
+            self.experimental || is_default_rule(rule_id)
+        } else {
+            self.only.iter().any(|id| id == rule_id)
+        };
+        if !selected {
             return false;
         }
         if self.exclude.iter().any(|id| id == rule_id) {
@@ -803,9 +848,6 @@ impl RuleFilter {
     /// Filter a list of rule trait objects down to those matching this filter.
     #[must_use]
     pub fn filter_rules(&self, rules: Vec<Box<dyn Rule>>) -> Vec<Box<dyn Rule>> {
-        if self.is_empty() {
-            return rules;
-        }
         rules
             .into_iter()
             .filter(|rule| self.matches(rule.id()))
@@ -987,7 +1029,14 @@ mod tests {
     fn rule_filter_splits_commas_dedups_validates_and_filters() {
         let empty = RuleFilter::new(vec![], vec![]).unwrap();
         assert!(empty.is_empty());
-        assert_eq!(empty.filter_rules(all_rules()).len(), 45);
+        assert_eq!(
+            empty.filter_rules(all_rules()).len(),
+            DEFAULT_RULE_IDS.len()
+        );
+
+        let every = RuleFilter::with_options(vec![], vec![], true).unwrap();
+        assert!(!every.is_empty());
+        assert_eq!(every.filter_rules(all_rules()).len(), 45);
 
         let only = RuleFilter::new(
             vec![
@@ -1008,9 +1057,10 @@ mod tests {
         let filtered = only.filter_rules(all_rules());
         assert_eq!(filtered.len(), 2);
 
-        let exclude = RuleFilter::new(
+        let exclude = RuleFilter::with_options(
             vec![],
             vec!["config-no-agents-md,output-no-max-tokens".into()],
+            true,
         )
         .unwrap();
         assert!(!exclude.matches("config-no-agents-md"));
@@ -1026,6 +1076,23 @@ mod tests {
         assert_eq!(combo.filter_rules(all_rules()).len(), 1);
         assert!(combo.matches("model-deprecated"));
         assert!(!combo.matches("output-n-greater-than-one"));
+    }
+
+    #[test]
+    fn default_rules_exist_and_experimental_rules_need_asking_for() {
+        for id in DEFAULT_RULE_IDS {
+            assert!(lookup_rule(id).is_some(), "unknown default rule {id}");
+        }
+        let default = RuleFilter::default();
+        assert!(default.matches("model-deprecated"));
+        assert!(!default.matches("output-no-max-tokens"));
+
+        let named = RuleFilter::new(vec!["output-no-max-tokens".into()], vec![]).unwrap();
+        assert!(named.matches("output-no-max-tokens"));
+
+        let excluded = RuleFilter::new(vec![], vec!["model-deprecated".into()]).unwrap();
+        assert!(!excluded.matches("model-deprecated"));
+        assert!(!excluded.matches("output-no-max-tokens"));
     }
 
     #[test]
@@ -1055,7 +1122,8 @@ mod tests {
 
         // Excluding all 45 rules -> fail closed.
         let all_ids: Vec<String> = rule_catalog().iter().map(|r| r.id.to_string()).collect();
-        let all_excluded_err = RuleFilter::new(vec![], all_ids).unwrap_err();
+        let all_excluded_err = RuleFilter::with_options(vec![], all_ids.clone(), true).unwrap_err();
+        assert!(RuleFilter::new(vec![], all_ids).is_err());
         assert!(
             all_excluded_err.contains("0 active rules"),
             "expected empty active set error: {all_excluded_err}"

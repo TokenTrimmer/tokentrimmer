@@ -4,6 +4,7 @@
 //! re-exported here for convenience.
 
 pub(crate) mod ast_util;
+pub(crate) mod resolve;
 
 pub mod agent_no_termination_condition;
 pub mod agent_runaway_loop_tripwire;

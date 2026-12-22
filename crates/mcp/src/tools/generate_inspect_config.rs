@@ -320,15 +320,12 @@ impl Tool for GenerateInspectConfigTool {
         // Validate rule IDs against the compiled Tier-1 rule catalog and active rule set.
         let compiled_rules = all_rules();
         let total_rule_count = compiled_rules.len();
-        let filter = if !only.is_empty() || !exclude.is_empty() {
-            Some(RuleFilter::new(only.clone(), exclude.clone()).map_err(McpError::InvalidParams)?)
-        } else {
-            None
-        };
-        let active_rule_count = match filter.as_ref() {
-            Some(f) => compiled_rules.iter().filter(|r| f.matches(r.id())).count(),
-            None => total_rule_count,
-        };
+        let filter =
+            RuleFilter::new(only.clone(), exclude.clone()).map_err(McpError::InvalidParams)?;
+        let active_rule_count = compiled_rules
+            .iter()
+            .filter(|r| filter.matches(r.id()))
+            .count();
 
         let init_opts = InitOptions {
             provider: provider_choice,
@@ -450,7 +447,7 @@ mod tests {
         assert!(!out.validation.annotations_only);
         assert_eq!(
             out.validation.active_rule_count,
-            out.validation.total_rule_count
+            tt_inspect_rules_tier1::DEFAULT_RULE_IDS.len()
         );
         assert!(out.validation.total_rule_count >= 40);
 

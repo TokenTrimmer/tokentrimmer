@@ -3,12 +3,10 @@
 use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::Language;
 
-/// Return `true` when the file path indicates a test fixture that should be
-/// excluded from production rule checks.
+/// Return `true` for this crate's own rule fixtures. Skipping a project's test
+/// files is the scanner's job, so that `--include-tests` works.
 pub(crate) fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 /// Return all named children of `node`, excluding comments.

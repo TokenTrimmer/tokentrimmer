@@ -52,18 +52,30 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 2
 fi
 
+# Scan $1 with every rule and write JSON to $2. A scan that breaks stops the
+# script, so that it can't pass as "no findings".
+scan_all_rules() {
+  local log
+  if ! log=$("$TT" inspect "$1" --experimental --include-tests --fail-on none --output "$2" 2>&1); then
+    echo "tt inspect failed on $1:" >&2
+    echo "$log" >&2
+    exit 2
+  fi
+}
+
 RULES_DIR="crates/inspect-rules-tier1/tests/rules"
 [[ -d "$RULES_DIR" ]] || { echo "$RULES_DIR not found" >&2; exit 2; }
 
 # --- Corpus mode: FP rate on a tree of real-world-style clean code -----------
-# Every finding on the corpus is a presumed false positive. Reports the share
-# of corpus files each rule flags and fails if any exceeds THRESHOLD_PCT.
+# Reports the share of corpus files each rule flags. Fails if a default rule
+# exceeds THRESHOLD_PCT, because every finding is presumed false. Experimental
+# rules are listed but do not fail the gate.
 if [[ -n "$CORPUS" ]]; then
   [[ -d "$CORPUS" ]] || { echo "corpus dir $CORPUS not found" >&2; exit 2; }
   TMPC=$(mktemp -d -t fp-corpus.XXXXXX)
   trap 'rm -rf "$TMPC"' EXIT
   out="$TMPC/findings.json"
-  "$TT" inspect "$CORPUS" --output "$out" --fail-on critical >/dev/null 2>&1 || true
+  scan_all_rules "$CORPUS" "$out"
   [[ -s "$out" ]] || echo "[]" >"$out"
   total_files=$(find "$CORPUS" -type f \
     \( -name '*.py' -o -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' -o -name '*.md' \) \
@@ -71,38 +83,33 @@ if [[ -n "$CORPUS" ]]; then
 
   echo "# Inspect corpus FP report"
   echo
-  echo "Corpus: \`$CORPUS\` ($total_files source files). Every finding here is a presumed false positive."
-  echo "Threshold: a rule flagging > ${THRESHOLD_PCT}% of files fails the gate."
+  echo "Corpus: \`$CORPUS\` ($total_files source files)."
+  echo "Every finding is presumed false. A default rule that flags > ${THRESHOLD_PCT}% of files fails the gate."
   echo
-  echo "_Repo-structure rules (\`config-*\`) are excluded: they assess repo layout"
-  echo "(presence/size of an AGENTS.md), not per-file code patterns, so they are"
-  echo "not meaningful on a flat code corpus._"
+  echo "_\`config-*\` rules are left out: they judge a repository's layout, not a file."
+  echo "\`model-deprecated\` is left out: the samples are pinned, so their models retire"
+  echo "over time and its findings on them are true._"
   echo
-  echo "_\`output-no-max-tokens\` is excluded: it is an intentionally high-recall"
-  echo "advisory rule that flags every LLM call missing max_tokens. Real-world OSS"
-  echo "example and demo code routinely omits max_tokens for brevity — including"
-  echo "official SDK examples — so a non-trivial FP rate on any real-code corpus is"
-  echo "structurally unavoidable without gutting the rule's coverage of production"
-  echo "code. Precision tuning cannot distinguish 'demo brevity' from 'production"
-  echo "omission' at the AST level. The rule is deliberately advisory (Severity::High"
-  echo "not Critical) so callers can gate on --fail-on critical and skip it._"
-  echo
+  default_rules=$("$TT" inspect --list-rules --format json 2>/dev/null \
+    | jq -r '.[] | select(.runs_by_default) | .id')
+  [[ -n "$default_rules" ]] || { echo "could not list the default rules" >&2; exit 2; }
   echo "| rule | files flagged | total files | FP rate | status |"
   echo "|---|---:|---:|---:|---|"
   corpus_fail=0
   for rule_dir in "$RULES_DIR"/*/; do
     rule=$(basename "$rule_dir")
-    # Skip repo-structure rules — they judge repo layout, not code patterns.
-    [[ "$rule" == config-* ]] && continue
-    # Skip high-recall advisory rules whose FP rate on real-world example code
-    # is structurally unavoidable. See comments in the rule source for rationale.
-    [[ "$rule" == output-no-max-tokens ]] && continue
+    [[ "$rule" == config-* || "$rule" == model-deprecated ]] && continue
     flagged=$(jq --arg r "$rule" '[.[] | select(.rule_id==$r) | .file] | unique | length' "$out")
     [[ "$flagged" -gt 0 ]] || continue
     rate_num=$(awk -v f="$flagged" -v n="$total_files" 'BEGIN{ if(n==0) print 0; else printf "%d", (f/n)*100 }')
     rate_pct=$(awk -v f="$flagged" -v n="$total_files" 'BEGIN{ if(n==0) print "0%"; else printf "%.0f%%", (f/n)*100 }')
     status="ok"
-    if [[ "$rate_num" -gt "$THRESHOLD_PCT" ]]; then status="FAIL (> ${THRESHOLD_PCT}%)"; corpus_fail=$((corpus_fail + 1)); fi
+    if ! grep -qxF "$rule" <<<"$default_rules"; then
+      status="experimental"
+    elif [[ "$rate_num" -gt "$THRESHOLD_PCT" ]]; then
+      status="FAIL (> ${THRESHOLD_PCT}%)"
+      corpus_fail=$((corpus_fail + 1))
+    fi
     echo "| $rule | $flagged | $total_files | $rate_pct | $status |"
   done
   total_findings=$(jq 'length' "$out")
@@ -112,7 +119,7 @@ if [[ -n "$CORPUS" ]]; then
     echo "RESULT: ${corpus_fail} rule(s) over the ${THRESHOLD_PCT}% FP threshold on the corpus."
     exit 1
   fi
-  echo "RESULT: all rules within the ${THRESHOLD_PCT}% FP threshold on the corpus."
+  echo "RESULT: all default rules within the ${THRESHOLD_PCT}% FP threshold on the corpus."
   exit 0
 fi
 
@@ -134,10 +141,12 @@ count_findings_for() {
   out="${TMPDIR_RUN}/findings.json"
   # Stage under a path that does not match the rule's is_test_fixture()
   # blocklist. Preserve the file extension so language detection works.
+  # Rules for agent instruction files only read files with these names.
   staged="${TMPDIR_RUN}/corpus/$(basename "$file")"
+  [[ "$file" == *.md ]] && staged="${TMPDIR_RUN}/corpus/AGENTS.md"
   mkdir -p "${TMPDIR_RUN}/corpus"
   cp "$file" "$staged"
-  "$TT" inspect "$staged" --output "$out" --fail-on critical >/dev/null 2>&1 || true
+  scan_all_rules "$staged" "$out"
   if [[ ! -s "$out" ]]; then
     echo 0
     return

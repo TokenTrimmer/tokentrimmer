@@ -1,26 +1,24 @@
 //! Rule: `cache-openai-volatile-prompt-cache-key`
 //!
-//! Detects interpolated or dynamically computed volatile values (`uuid`,
-//! `uuid4`, `randomUUID`, `request_id`, `trace_id`, `Date.now`,
-//! `datetime.now`, `time.time`, `timestamp`, `nanoid`, etc.) inside OpenAI's
-//! `prompt_cache_key` parameter.
+//! Reports a `prompt_cache_key` passed to an OpenAI request when part of it is
+//! new every time: a generated ID, a clock reading finer than a day, or a value
+//! named `request_id`.
 //!
-//! `prompt_cache_key` pins requests sharing a static prefix to the same prompt
-//! cache shard. Embedding a per-request ID or timestamp makes every key unique,
-//! collapsing shard reuse and prompt-cache hit rates to ~0%.
+//! OpenAI keeps cached prompts separate by key, so a key that never repeats
+//! cannot reuse the cache. A fallback (`key ?? crypto.randomUUID()`) or a key made once and
+//! reused across requests is not reported.
 
 use tt_inspect_core::parse::parse_cached;
 use tt_inspect_core::tree_sitter::Node;
 use tt_inspect_core::{Finding, Language, Rule, Severity};
 
-use super::ast_util::{
-    is_test_fixture, non_comment_named_children, pair_key_name, plain_string_literal_value,
-    static_plain_string_text, unwrap_wrappers,
+use super::ast_util::{is_test_fixture, non_comment_named_children, pair_key_name};
+use super::resolve::{
+    is_request_callee, recomputed_per_call, uses_non_vendor_endpoint, volatility, DynamicPart,
+    FileCtx, PromptPart,
 };
 
-/// Fires when `prompt_cache_key` embeds a volatile per-request identifier or
-/// timestamp (`uuid`, `uuid4`, `randomUUID`, `request_id`, `trace_id`,
-/// `Date.now`, `datetime.now`, `time.time`, `timestamp`, `nanoid`).
+/// Fires when `prompt_cache_key` changes on every request.
 pub struct CacheOpenaiVolatilePromptCacheKeyRule;
 
 impl CacheOpenaiVolatilePromptCacheKeyRule {
@@ -38,6 +36,9 @@ impl Default for CacheOpenaiVolatilePromptCacheKeyRule {
 
 /// Return `true` when `ident` matches a volatile per-request identifier
 /// (`uuid*`, `request_id`, `trace_id`, `timestamp`, `nanoid`, `ulid`, etc.).
+///
+/// The autofixer uses this wider list to decide whether a key it was already
+/// told to fix has anything worth keeping. The rule itself does not use it.
 #[must_use]
 pub fn is_volatile_identifier(ident: &str) -> bool {
     let lower = ident.to_ascii_lowercase();
@@ -96,88 +97,50 @@ pub fn match_volatile_member(obj_text: &str, prop_text: &str) -> Option<String> 
     None
 }
 
-/// Inspect a dynamic AST expression (already verified NOT to be a plain static
-/// string literal) for volatile identifiers or clock/UUID calls.
-fn find_volatile_in_expr(root: Node<'_>, source: &str, language: Language) -> Option<String> {
-    let bytes = source.as_bytes();
-    let mut stack = vec![unwrap_wrappers(root)];
+/// `true` for names that mean "one per request" by convention. Names such as
+/// `trace_id` or `conversation_uuid` can cover many requests, so they do not count.
+fn is_request_id_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase().replace('_', "");
+    matches!(lower.as_str(), "requestid" | "reqid")
+}
 
-    while let Some(node) = stack.pop() {
-        let node = unwrap_wrappers(node);
-        match node.kind() {
-            // For string literals: skip static literal text completely; only
-            // inspect dynamic interpolation/substitution subtrees!
-            "string" => {
-                if language == Language::Python {
-                    let mut cursor = node.walk();
-                    let interps: Vec<Node<'_>> = node
-                        .named_children(&mut cursor)
-                        .filter(|c| c.kind() == "interpolation")
-                        .collect();
-                    for child in interps.into_iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                continue;
-            }
-            "template_string" => {
-                let mut cursor = node.walk();
-                let subs: Vec<Node<'_>> = node
-                    .named_children(&mut cursor)
-                    .filter(|c| c.kind() == "template_substitution")
-                    .collect();
-                for child in subs.into_iter().rev() {
-                    stack.push(child);
-                }
-                continue;
-            }
-            "attribute" if language == Language::Python => {
-                if let (Some(obj), Some(attr)) = (
-                    node.child_by_field_name("object"),
-                    node.child_by_field_name("attribute"),
-                ) {
-                    let obj_text = obj.utf8_text(bytes).unwrap_or("").trim();
-                    let attr_text = attr.utf8_text(bytes).unwrap_or("").trim();
-                    if let Some(hit) = match_volatile_member(obj_text, attr_text) {
-                        return Some(hit);
-                    }
-                    // Also keep walking the object side (e.g. `datetime.now().isoformat()`).
-                    stack.push(obj);
-                    continue;
-                }
-            }
-            "member_expression" if language != Language::Python => {
-                if let (Some(obj), Some(prop)) = (
-                    node.child_by_field_name("object"),
-                    node.child_by_field_name("property"),
-                ) {
-                    let obj_text = obj.utf8_text(bytes).unwrap_or("").trim();
-                    let prop_text = prop.utf8_text(bytes).unwrap_or("").trim();
-                    if let Some(hit) = match_volatile_member(obj_text, prop_text) {
-                        return Some(hit);
-                    }
-                    stack.push(obj);
-                    continue;
-                }
-            }
-            "identifier" => {
-                if let Ok(ident) = node.utf8_text(bytes) {
-                    let ident = ident.trim();
-                    if is_volatile_identifier(ident) {
-                        return Some(ident.to_string());
-                    }
-                }
-                continue;
-            }
-            _ => {}
+/// The part of a cache key that is new on every request, if any.
+fn per_request_value<'a>(ctx: &FileCtx<'a>, key: Node<'a>, call: Node<'a>) -> Option<&'a str> {
+    ctx.prompt_parts(key).into_iter().find_map(|part| {
+        let PromptPart::Dynamic(value) = part else {
+            return None;
+        };
+        let resolved = DynamicPart {
+            expr: ctx.resolve(value.expr),
+            ..value
+        };
+        if volatility(ctx, &resolved).is_some() {
+            return recomputed_per_call(ctx, resolved.expr, call).then(|| ctx.text(value.expr));
         }
+        let name = ctx.text(value.expr);
+        let bare = ["str(", "String("]
+            .iter()
+            .find_map(|cast| name.strip_prefix(cast)?.strip_suffix(')'))
+            .unwrap_or(name);
+        is_request_id_name(bare.rsplit('.').next().unwrap_or(bare)).then_some(name)
+    })
+}
 
-        let children = non_comment_named_children(node);
-        for child in children.into_iter().rev() {
-            stack.push(child);
+/// The SDK request a node is an argument of, looking through nested dicts such
+/// as `extra_body={...}`.
+fn enclosing_request<'a>(ctx: &FileCtx<'a>, node: Node<'a>) -> Option<Node<'a>> {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "call" | "call_expression" => {
+                let callee = n.child_by_field_name("function")?;
+                return is_request_callee(ctx.text(callee)).then_some(n);
+            }
+            "pair" | "object" | "dictionary" | "keyword_argument" | "argument_list"
+            | "arguments" => cur = n.parent(),
+            _ => return None,
         }
     }
-
     None
 }
 
@@ -195,7 +158,10 @@ impl Rule for CacheOpenaiVolatilePromptCacheKeyRule {
     }
 
     fn check(&self, source: &str, language: Language, path: &str) -> Vec<Finding> {
-        if is_test_fixture(path) || !source.contains("prompt_cache_key") {
+        if is_test_fixture(path)
+            || !source.contains("prompt_cache_key")
+            || uses_non_vendor_endpoint(source)
+        {
             return vec![];
         }
 
@@ -203,6 +169,7 @@ impl Rule for CacheOpenaiVolatilePromptCacheKeyRule {
             return vec![];
         };
 
+        let ctx = FileCtx::new(&tree, source, language);
         let bytes = source.as_bytes();
         let mut findings = Vec::new();
         let mut stack = vec![tree.root_node()];
@@ -221,32 +188,26 @@ impl Rule for CacheOpenaiVolatilePromptCacheKeyRule {
             };
 
             if let Some(val) = value_node {
-                // Static string literals are never volatile.
-                if plain_string_literal_value(val, source, language).is_none()
-                    && static_plain_string_text(val, source, language).is_none()
+                if let Some(value) = enclosing_request(&ctx, node)
+                    .and_then(|call| per_request_value(&ctx, val, call))
                 {
-                    if let Some(volatile_token) = find_volatile_in_expr(val, source, language) {
-                        let line = node.start_position().row as u32 + 1;
-                        findings.push(Finding {
-                            rule_id: self.id().to_string(),
-                            severity: self.severity(),
-                            file: path.to_string(),
-                            line,
-                            message: format!(
-                                "`prompt_cache_key` embeds volatile value `{volatile_token}`. \
-                                 Per-request IDs or timestamps produce a unique cache key on \
-                                 every call, breaking OpenAI prompt-cache shard locality and \
-                                 collapsing cache hit rates."
-                            ),
-                            confidence: 0.95,
-                            fix_hint: Some(
-                                "Use a stable, low-cardinality workload or tenant key (e.g. \
-                                 \"support-triage-v1\" or f\"triage-{tenant_id}-v1\") instead of \
-                                 per-request UUIDs, trace/request IDs, or timestamps."
-                                    .to_string(),
-                            ),
-                        });
-                    }
+                    findings.push(Finding {
+                        rule_id: self.id().to_string(),
+                        severity: self.severity(),
+                        file: path.to_string(),
+                        line: node.start_position().row as u32 + 1,
+                        message: format!(
+                            "`prompt_cache_key` contains `{value}`, which is new on every \
+                             request. OpenAI keeps cached prompts separate by key, so these \
+                             requests cannot reuse each other's cache."
+                        ),
+                        confidence: 0.95,
+                        fix_hint: Some(
+                            "Use a key that repeats, such as the prompt's name and version \
+                             (\"support-triage-v1\") or a user or conversation ID."
+                                .to_string(),
+                        ),
+                    });
                 }
                 continue;
             }
@@ -313,7 +274,7 @@ client.chat.completions.create(
 )
 client.responses.create(
     model="gpt-5.4",
-    prompt_cache_key=f"trace-{trace_id}",
+    prompt_cache_key=f"trace-{request_id}",
     input="x",
 )
 "#;
@@ -384,6 +345,30 @@ client.responses.create({
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn keys_that_can_repeat_across_requests_never_fire() {
+        let rule = CacheOpenaiVolatilePromptCacheKeyRule::new();
+        for src in [
+            // A fallback for when the caller gives no key.
+            "client.responses.create({ prompt_cache_key: options?.key ?? crypto.randomUUID() });",
+            // Made once per client, not per request.
+            "layer({ config: { prompt_cache_key: crypto.randomUUID() } });",
+            "client.responses.create({ prompt_cache_key: conversationUuid });",
+            "client.responses.create({ prompt_cache_key: `t-${trace_id}` });",
+            // Reused by every turn of the loop.
+            "async function chat() { const key = crypto.randomUUID(); while (true) { await client.responses.create({ prompt_cache_key: key }); } }",
+        ] {
+            assert!(
+                rule.check(src, Language::Typescript, "/src/a.ts").is_empty(),
+                "fired on {src}"
+            );
+        }
+        let once = "async function ask() { const key = crypto.randomUUID(); return client.responses.create({ prompt_cache_key: key }); }";
+        assert_eq!(rule.check(once, Language::Typescript, "/src/a.ts").len(), 1);
+        let nested = "client.chat.completions.create(extra_body={\"prompt_cache_key\": str(uuid.uuid4())})\n";
+        assert_eq!(rule.check(nested, Language::Python, "/src/a.py").len(), 1);
     }
 
     #[test]

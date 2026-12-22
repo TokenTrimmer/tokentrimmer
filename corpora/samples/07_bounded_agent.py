@@ -7,8 +7,8 @@ def run_agent(goal: str, max_iterations: int = 8):
     history = [{"role": "user", "content": goal}]
     for step in range(max_iterations):
         resp = client.chat.completions.create(
-            model="gpt-4o",
-            max_tokens=512,
+            model="gpt-6-luna",
+            max_completion_tokens=512,
             messages=history,
             tools=TOOLS,
         )

@@ -265,7 +265,7 @@ fn run_inspect_diff(arguments: &str) -> String {
         return format!("inspect_diff: write error: {e}");
     }
     let mut engine = tt_inspect_core::Engine::new();
-    for rule in tt_inspect_rules_tier1::all_rules() {
+    for rule in tt_inspect_rules_tier1::default_rules() {
         engine.add_rule(rule);
     }
     let findings = engine.scan(tmp.path());

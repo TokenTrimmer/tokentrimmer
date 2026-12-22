@@ -61,9 +61,7 @@ const CLASSIFICATION_KEYWORDS: &[&str] = &[
 
 /// Return `true` when the file path indicates a test fixture.
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 /// Return `true` if the model string looks like a flagship model.

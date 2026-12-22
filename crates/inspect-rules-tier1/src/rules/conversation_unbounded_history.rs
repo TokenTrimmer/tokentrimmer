@@ -78,9 +78,7 @@ const LLM_IMPORT_PATTERNS: &[&str] = &[
 
 /// Return `true` when the file path indicates a test fixture.
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 impl Rule for ConversationUnboundedHistoryRule {

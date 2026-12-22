@@ -3,12 +3,12 @@
 //! Uses `tt-tokenize` to detect Anthropic `messages.create` / `messages.stream`
 //! calls with inline static strings/system blocks explicitly marked with
 //! `cache_control` whose cumulative tokenized prefix length is below
-//! Anthropic's minimum cacheable floor:
-//! - `4,096` tokens: Claude Opus 4.5 / 4.6 / 4.7 / 4.8 / 5.x, Haiku 4.5 / 5.x,
-//!   Fable / Mythos
-//! - `2,048` tokens: Claude Sonnet 4.6 / 5.x, Claude 3 / 3.5 Haiku
-//! - `1,024` tokens: Claude Sonnet 4.5 / 4.0 / 3.7 / 3.5, Opus 4.0 / 4.1 / 3,
-//!   and safe default when `model` is unspecified or dynamic
+//! Anthropic's minimum cacheable length for the model.
+//!
+//! Minimums are from
+//! <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>, read
+//! 2026-12-22; see [`anthropic_min_cache_tokens`]. Token counts here are
+//! estimates, so a prefix is only reported when it is clearly short.
 //!
 //! Anthropic silently skips caching breakpoints whose cumulative prefix
 //! (`tools` -> `system` -> `messages`) falls below the model's minimum token
@@ -63,44 +63,51 @@ fn is_anthropic_messages_call(callee: &str, call_text: &str) -> bool {
         || (is_http_post_callee(callee) && call_text.contains("/v1/messages"))
 }
 
-/// Return Anthropic's minimum cacheable token floor for `model`.
-/// Defaults safely to `1,024` when `model` is unspecified or unrecognized.
-pub fn anthropic_min_cache_tokens(model: Option<&str>) -> u32 {
-    let Some(raw) = model else {
-        return 1_024;
-    };
-    let lower = raw.trim().to_ascii_lowercase();
+/// Anthropic's minimum cacheable prompt length for `model`, or `None` when the
+/// model is not one this table knows.
+pub(crate) fn known_anthropic_min_cache_tokens(model: &str) -> Option<u32> {
+    let lower = model.trim().to_ascii_lowercase().replace('.', "-");
     let m = lower.strip_prefix("anthropic/").unwrap_or(&lower);
+    // First match wins, so longer prefixes come before the ones they contain.
+    const FLOORS: &[(&str, u32)] = &[
+        ("claude-mythos-preview", 2_048),
+        ("claude-mythos-5", 512),
+        ("claude-fable-5", 512),
+        ("claude-opus-5", 512),
+        ("claude-sonnet-5-5", 512),
+        ("claude-sonnet-5-6", 512),
+        ("claude-sonnet-5", 1_024),
+        ("claude-haiku-5", 512),
+        ("claude-opus-4-8", 1_024),
+        ("claude-opus-4-7", 2_048),
+        ("claude-opus-4-6", 4_096),
+        ("claude-opus-4-5", 4_096),
+        ("claude-haiku-4-5", 4_096),
+        ("claude-sonnet-4-6", 1_024),
+        ("claude-opus-4", 1_024),
+        ("claude-sonnet-4", 1_024),
+        ("claude-3-5-haiku", 2_048),
+        ("claude-3-haiku", 2_048),
+        ("claude-3-", 1_024),
+    ];
+    FLOORS
+        .iter()
+        .find(|(prefix, _)| m.starts_with(prefix))
+        .map(|(_, floor)| *floor)
+}
 
-    if m.starts_with("claude-opus-4-5")
-        || m.starts_with("claude-opus-4.5")
-        || m.starts_with("claude-opus-4-6")
-        || m.starts_with("claude-opus-4.6")
-        || m.starts_with("claude-opus-4-7")
-        || m.starts_with("claude-opus-4.7")
-        || m.starts_with("claude-opus-4-8")
-        || m.starts_with("claude-opus-4.8")
-        || m.starts_with("claude-opus-5")
-        || m.starts_with("claude-haiku-4-5")
-        || m.starts_with("claude-haiku-4.5")
-        || m.starts_with("claude-haiku-5")
-        || m.starts_with("claude-fable-")
-        || m.starts_with("claude-mythos-")
-    {
-        return 4_096;
-    }
+/// The smallest prefix that could be cached for `model`. An unknown model gets
+/// the lowest minimum of any model, so a finding holds whichever model runs.
+pub fn anthropic_min_cache_tokens(model: Option<&str>) -> u32 {
+    model
+        .and_then(known_anthropic_min_cache_tokens)
+        .unwrap_or(512)
+}
 
-    if m.starts_with("claude-sonnet-4-6")
-        || m.starts_with("claude-sonnet-4.6")
-        || m.starts_with("claude-sonnet-5")
-        || m.starts_with("claude-3-5-haiku")
-        || m.starts_with("claude-3.5-haiku")
-        || m.starts_with("claude-3-haiku")
-    {
-        return 2_048;
-    }
-
-    1_024
+/// `true` when an estimated length is short of `min_tokens` by more than the
+/// estimate could be wrong (20%).
+fn clearly_below(estimated: u32, min_tokens: u32) -> bool {
+    u64::from(estimated) * 10 < u64::from(min_tokens) * 8
 }
 
 fn is_map_node(node: Node<'_>, language: Language) -> bool {
@@ -282,7 +289,7 @@ fn inspect_anthropic_call(
                     let (block_tokens, has_cc) =
                         inspect_static_text_block(elem, source, language, model_for_tok)?;
                     cumulative = cumulative.saturating_add(block_tokens);
-                    if has_cc && cumulative < min_tokens {
+                    if has_cc && clearly_below(cumulative, min_tokens) {
                         return Some((
                             model_opt,
                             BelowMinHit {
@@ -322,7 +329,7 @@ fn inspect_anthropic_call(
                         &content_text,
                     ));
                     if map_has_active_cache_control(msg, source, language)
-                        && cumulative < min_tokens
+                        && clearly_below(cumulative, min_tokens)
                     {
                         return Some((
                             model_opt,
@@ -342,7 +349,7 @@ fn inspect_anthropic_call(
                         let (block_tokens, has_cc) =
                             inspect_static_text_block(block, source, language, model_for_tok)?;
                         cumulative = cumulative.saturating_add(block_tokens);
-                        if has_cc && cumulative < min_tokens {
+                        if has_cc && clearly_below(cumulative, min_tokens) {
                             return Some((
                                 model_opt,
                                 BelowMinHit {
@@ -401,24 +408,22 @@ impl Rule for CacheAnthropicBelowMinTokensRule {
             };
 
             let callee = call.callee;
-            let model_label = model_opt.as_deref().unwrap_or("unspecified model");
+            let model_label = model_opt.as_deref().unwrap_or("any Claude model");
             findings.push(Finding {
                 rule_id: self.id().to_string(),
                 severity: self.severity(),
                 file: path.to_string(),
                 line: call.line,
                 message: format!(
-                    "Anthropic {callee}() marks a static `{}` block with `cache_control`, but the \
-                     cumulative cached prefix is only ~{} estimated tokens — below the {}-token \
-                     minimum cacheable floor for {model_label}. Anthropic silently skips caching \
-                     prefixes below the floor.",
+                    "{callee}() marks a `{}` block with `cache_control`, but everything up to that \
+                     block is only about {} tokens. The minimum for {model_label} is {}, so \
+                     Anthropic ignores the marker and nothing is cached.",
                     hit.section, hit.estimated_tokens, hit.min_tokens
                 ),
                 confidence: 0.90,
                 fix_hint: Some(format!(
-                    "Remove the no-op `cache_control` breakpoint or move it after >= {} tokens \
-                     of stable prefix (e.g. combine static instructions, reference docs, and \
-                     tool schemas before setting `cache_control`).",
+                    "Remove the marker, or move it after at least {} tokens of text that stays \
+                     the same between calls (tools, instructions, reference documents).",
                     hit.min_tokens
                 )),
             });
@@ -438,23 +443,33 @@ mod tests {
     }
 
     #[test]
-    fn model_floor_thresholds_match_anthropic_tiers() {
-        assert_eq!(anthropic_min_cache_tokens(None), 1_024);
-        assert_eq!(
-            anthropic_min_cache_tokens(Some("claude-3-7-sonnet-20250219")),
-            1_024
-        );
-        assert_eq!(anthropic_min_cache_tokens(Some("claude-sonnet-4-5")), 1_024);
-        assert_eq!(anthropic_min_cache_tokens(Some("claude-sonnet-4-6")), 2_048);
-        assert_eq!(anthropic_min_cache_tokens(Some("claude-sonnet-5")), 2_048);
-        assert_eq!(
-            anthropic_min_cache_tokens(Some("claude-3-5-haiku-20241022")),
-            2_048
-        );
-        assert_eq!(anthropic_min_cache_tokens(Some("claude-haiku-4-5")), 4_096);
-        assert_eq!(anthropic_min_cache_tokens(Some("claude-opus-4-7")), 4_096);
-        assert_eq!(anthropic_min_cache_tokens(Some("claude-opus-4-8")), 4_096);
-        assert_eq!(anthropic_min_cache_tokens(Some("claude-opus-5")), 4_096);
+    fn model_floors_match_anthropics_published_minimums() {
+        for (model, floor) in [
+            ("claude-opus-5-6", 512),
+            ("claude-opus-5-5", 512),
+            ("claude-opus-5", 512),
+            ("claude-sonnet-5-6", 512),
+            ("claude-sonnet-5-5", 512),
+            ("claude-haiku-5-5", 512),
+            ("claude-fable-5-2", 512),
+            ("claude-mythos-5", 512),
+            ("claude-sonnet-5", 1_024),
+            ("claude-sonnet-4-6", 1_024),
+            ("anthropic/claude-sonnet-4.6", 1_024),
+            ("claude-opus-4-8", 1_024),
+            ("claude-opus-4-1", 1_024),
+            ("claude-mythos-preview", 2_048),
+            ("claude-opus-4-7", 2_048),
+            ("claude-3-5-haiku-20241022", 2_048),
+            ("claude-opus-4-6", 4_096),
+            ("claude-opus-4-5", 4_096),
+            ("claude-haiku-4-5", 4_096),
+        ] {
+            assert_eq!(anthropic_min_cache_tokens(Some(model)), floor, "{model}");
+        }
+        // An unknown model gets the lowest minimum, so a finding always holds.
+        assert_eq!(anthropic_min_cache_tokens(None), 512);
+        assert_eq!(anthropic_min_cache_tokens(Some("claude-next")), 512);
     }
 
     #[test]
@@ -481,70 +496,48 @@ client.messages.create(
         let f1 = rule.check(py_tiny, Language::Python, "/src/chat.py");
         assert_eq!(f1.len(), 1);
         assert_eq!(f1[0].rule_id, "cache-anthropic-below-min-tokens");
-        assert!(f1[0].message.contains("1024"));
+        assert!(f1[0].message.contains("512"), "{}", f1[0].message);
 
-        // ~1,200 tokens: passes 1024 default floor, FAILS claude-sonnet-4-6 (2048 floor).
+        // About 1,200 tokens: enough for Sonnet 4.6 (1,024), short of Opus 4.7 (2,048).
         let medium_prompt = repeat_sentence(80);
         let tok = estimate_tokens_for_model("anthropic", "claude-sonnet-4-6", &medium_prompt);
-        assert!(tok > 1_024 && tok < 2_048, "got {tok} tokens");
-
-        let ts_sonnet46 = format!(
-            r#"
+        assert!(tok > 1_024 && tok < 1_600, "got {tok} tokens");
+        let ts_call = |model: &str| {
+            format!(
+                r#"
 import Anthropic from "@anthropic-ai/sdk";
 const client = new Anthropic();
 await client.messages.create({{
-  model: "claude-sonnet-4-6",
+  model: {model},
   max_tokens: 1024,
   system: [{{ type: "text", text: "{medium_prompt}", cache_control: {{ type: "ephemeral" }} }}],
   messages: [{{ role: "user", content: query }}],
 }});
 "#
+            )
+        };
+        let f2 = rule.check(
+            &ts_call("\"claude-opus-4-7\""),
+            Language::Typescript,
+            "/src/chat.ts",
         );
-        let f2 = rule.check(&ts_sonnet46, Language::Typescript, "/src/chat.ts");
         assert_eq!(f2.len(), 1);
-        assert!(f2[0].message.contains("2048"));
+        assert!(f2[0].message.contains("2048"), "{}", f2[0].message);
+        for enough in [
+            "\"claude-sonnet-4-6\"",
+            "\"claude-opus-5-5\"",
+            "configuredModel",
+        ] {
+            assert!(
+                rule.check(&ts_call(enough), Language::Typescript, "/src/chat.ts")
+                    .is_empty(),
+                "fired for {enough}"
+            );
+        }
 
-        // Same ~1,200-token prompt on dynamic/unspecified model -> >= 1024 -> must NOT fire!
-        let ts_unspecified = format!(
-            r#"
-import Anthropic from "@anthropic-ai/sdk";
-const client = new Anthropic();
-await client.messages.create({{
-  model: configuredModel,
-  max_tokens: 1024,
-  system: [{{ type: "text", text: "{medium_prompt}", cache_control: {{ type: "ephemeral" }} }}],
-  messages: [{{ role: "user", content: query }}],
-}});
-"#
-        );
-        assert!(rule
-            .check(&ts_unspecified, Language::Typescript, "/src/chat.ts")
-            .is_empty());
-
-        // ~2,500 tokens: passes sonnet-4-6 (2048), FAILS opus-4-7 (4096).
-        let large_prompt = repeat_sentence(170);
-        let tok_large = estimate_tokens_for_model("anthropic", "claude-opus-4-7", &large_prompt);
-        assert!(
-            tok_large > 2_048 && tok_large < 4_096,
-            "got {tok_large} tokens"
-        );
-
-        let py_opus = format!(
-            r#"
-import anthropic
-client = anthropic.Anthropic()
-client.messages.create(
-    model="claude-opus-4-7",
-    max_tokens=1024,
-    system=[{{"type": "text", "text": "{large_prompt}", "cache_control": {{"type": "ephemeral"}}}}],
-    messages=[{{"role": "user", "content": q}}],
-)
-"#
-        );
-        assert_eq!(
-            rule.check(&py_opus, Language::Python, "/src/chat.py").len(),
-            1
-        );
+        // Within 20% of the minimum the estimate cannot decide, so stay quiet.
+        assert!(clearly_below(800, 1_024));
+        assert!(!clearly_below(900, 1_024));
     }
 
     #[test]

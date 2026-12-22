@@ -56,6 +56,15 @@ fn apply_lsp_edits(original: &str, edits: &[Value]) -> String {
     out
 }
 
+fn turn_on_experimental_rules(root: &Path) {
+    std::fs::create_dir_all(root.join(".tokentrimmer")).unwrap();
+    std::fs::write(
+        root.join(".tokentrimmer/inspect.toml"),
+        "experimental = true\n",
+    )
+    .unwrap();
+}
+
 fn run_git(repo: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -95,6 +104,7 @@ fn lsp_full_stdio_session_openai_quickfix_and_fix_all_to_zero_diagnostics() {
     )
     .unwrap();
     std::fs::write(ws.path().join("AGENTS.md"), "# Agent rules\n").unwrap();
+    turn_on_experimental_rules(ws.path());
     let file_path = ws.path().join("triage.py");
     std::fs::write(&file_path, "").unwrap();
     let uri = path_to_file_uri(&file_path);
@@ -283,7 +293,9 @@ resp = client.chat.completions.create(
         fixed_py.contains("sorted(tool_registry.values()"),
         "{fixed_py}"
     );
-    assert!(!fixed_py.contains("gpt-4-0613"), "{fixed_py}");
+    // The call passes tools, so moving to a current model is not a plain rename.
+    assert!(fixed_py.contains("gpt-4-0613"), "{fixed_py}");
+    let fixed_py = fixed_py.replace("gpt-4-0613", "gpt-5.6-sol");
     assert!(fixed_py.contains("# 🚀 café triage client"), "{fixed_py}");
 
     // 5. didChange with fixed source -> expect 0 diagnostics!
@@ -385,6 +397,7 @@ fn lsp_anthropic_typescript_utf16_inline_emoji_quickfix() {
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
     std::fs::write(ws.path().join("AGENTS.md"), "# Agent rules\n").unwrap();
+    turn_on_experimental_rules(ws.path());
     let file_path = ws.path().join("claude.ts");
     std::fs::write(&file_path, "").unwrap();
     let uri = path_to_file_uri(&file_path);
@@ -412,7 +425,12 @@ fn lsp_anthropic_typescript_utf16_inline_emoji_quickfix() {
 
     write_message(
         &mut writer,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": path_to_file_uri(ws.path()) }
+        }),
     )
     .unwrap();
     let _ = read_message(&mut reader).unwrap().unwrap();
@@ -652,6 +670,7 @@ deleted file mode 100644
 #[test]
 fn cli_changed_only_changed_files_only_staged_and_fix_dry_run_in_real_git_repo() {
     let repo = init_temp_git_repo();
+    turn_on_experimental_rules(repo.path());
     let src = repo.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
 
@@ -923,6 +942,7 @@ fn lsp_hover_and_inline_ignore_code_actions_work_end_to_end() {
     )
     .unwrap();
     std::fs::write(ws.path().join("AGENTS.md"), "# Agent rules\n").unwrap();
+    turn_on_experimental_rules(ws.path());
     let py_path = ws.path().join("loop_agent.py");
     std::fs::write(&py_path, "").unwrap();
     let py_uri = path_to_file_uri(&py_path);
@@ -944,7 +964,12 @@ fn lsp_hover_and_inline_ignore_code_actions_work_end_to_end() {
 
     write_message(
         &mut writer,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": path_to_file_uri(ws.path()) }
+        }),
     )
     .unwrap();
     let init_resp = read_message(&mut reader).unwrap().unwrap();
@@ -1261,6 +1286,7 @@ def agent_loop():
 #[test]
 fn cli_baseline_ratchet_mode_and_multi_turn_cost_diff_end_to_end() {
     let repo = init_temp_git_repo();
+    turn_on_experimental_rules(repo.path());
     let src = repo.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
 

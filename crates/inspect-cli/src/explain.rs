@@ -7,7 +7,7 @@ use serde::Serialize;
 use tt_inspect_core::output::is_rule_autofixable;
 use tt_inspect_core::{Finding, Severity};
 use tt_inspect_rules_tier1::catalog::{
-    lookup_rule, rule_catalog, suggest_similar_rule, RuleMetadata, RULE_CATEGORIES,
+    is_default_rule, lookup_rule, rule_catalog, suggest_similar_rule, RuleMetadata, RULE_CATEGORIES,
 };
 
 const RULE_OUTPUT_NO_MAX_TOKENS: &str = "output-no-max-tokens";
@@ -109,12 +109,28 @@ fn autofix_short_label(meta: &RuleMetadata) -> &'static str {
     }
 }
 
+fn runs_label(meta: &RuleMetadata) -> &'static str {
+    if is_default_rule(meta.id) {
+        "default"
+    } else {
+        "experimental"
+    }
+}
+
 #[derive(Serialize)]
 struct JsonRuleEntry<'a> {
     #[serde(flatten)]
     metadata: &'a RuleMetadata,
+    runs_by_default: bool,
     docs_url: String,
     cli_command: String,
+}
+
+fn defaults_first<'a>(rules: &[&'a RuleMetadata]) -> Vec<&'a RuleMetadata> {
+    let (mut first, rest): (Vec<_>, Vec<_>) =
+        rules.iter().copied().partition(|m| is_default_rule(m.id));
+    first.extend(rest);
+    first
 }
 
 /// Render a list of rules for `--list-rules` in `table`, `markdown`, or `json`
@@ -127,6 +143,7 @@ pub fn format_rule_list(rules: &[&RuleMetadata], format: ListRulesFormat) -> Str
                 .iter()
                 .map(|meta| JsonRuleEntry {
                     metadata: meta,
+                    runs_by_default: is_default_rule(meta.id),
                     docs_url: meta.docs_url(),
                     cli_command: meta.cli_command(),
                 })
@@ -138,21 +155,27 @@ pub fn format_rule_list(rules: &[&RuleMetadata], format: ListRulesFormat) -> Str
         }
         ListRulesFormat::Markdown => {
             let autofix_count = rules.iter().filter(|m| m.autofixable).count();
+            let default_count = rules.iter().filter(|m| is_default_rule(m.id)).count();
             let mut out = String::new();
             let _ = writeln!(
                 out,
-                "**{}** rule(s) ({autofix_count} auto-fixable)\n",
+                "**{}** rule(s): {default_count} run by default, the rest with `--experimental` ({autofix_count} auto-fixable)\n",
                 rules.len()
             );
-            out.push_str("| Rule ID | Severity | Auto-fix | Category | Title |\n");
-            out.push_str("|---|---|---|---|---|\n");
-            for meta in rules {
+            out.push_str("| Rule ID | Runs | Severity | Auto-fix | Category | Title |\n");
+            out.push_str("|---|---|---|---|---|---|\n");
+            for meta in defaults_first(rules) {
                 let sev = severity_label(meta.severity);
                 let fix = autofix_short_label(meta);
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} | {} | {} |",
-                    meta.id, sev, fix, meta.category, meta.title
+                    "| `{}` | {} | {} | {} | {} | {} |",
+                    meta.id,
+                    runs_label(meta),
+                    sev,
+                    fix,
+                    meta.category,
+                    meta.title
                 );
             }
             out
@@ -165,6 +188,8 @@ pub fn format_rule_list(rules: &[&RuleMetadata], format: ListRulesFormat) -> Str
                 .max()
                 .unwrap_or(7)
                 .max("RULE ID".len());
+            let default_count = rules.iter().filter(|m| is_default_rule(m.id)).count();
+            let runs_w = "experimental".len();
             let sev_w = "SEVERITY".len();
             let fix_w = "AUTOFIX".len();
             let cat_w = rules
@@ -177,28 +202,30 @@ pub fn format_rule_list(rules: &[&RuleMetadata], format: ListRulesFormat) -> Str
             let mut out = String::new();
             let _ = writeln!(
                 out,
-                "TokenTrimmer Inspect Rules ({} rule(s) | {autofix_count} auto-fixable)\n",
+                "TokenTrimmer Inspect Rules ({} rule(s) | {default_count} run by default | {autofix_count} auto-fixable)\n",
                 rules.len()
             );
             let _ = writeln!(
                 out,
-                "{:<id_w$}  {:<sev_w$}  {:<fix_w$}  {:<cat_w$}  TITLE",
-                "RULE ID", "SEVERITY", "AUTOFIX", "CATEGORY"
+                "{:<id_w$}  {:<runs_w$}  {:<sev_w$}  {:<fix_w$}  {:<cat_w$}  TITLE",
+                "RULE ID", "RUNS", "SEVERITY", "AUTOFIX", "CATEGORY"
             );
             let _ = writeln!(
                 out,
-                "{}  {}  {}  {}  {}",
+                "{}  {}  {}  {}  {}  {}",
                 "-".repeat(id_w),
+                "-".repeat(runs_w),
                 "-".repeat(sev_w),
                 "-".repeat(fix_w),
                 "-".repeat(cat_w),
                 "-".repeat(32)
             );
-            for meta in rules {
+            for meta in defaults_first(rules) {
                 let _ = writeln!(
                     out,
-                    "{:<id_w$}  {:<sev_w$}  {:<fix_w$}  {:<cat_w$}  {}",
+                    "{:<id_w$}  {:<runs_w$}  {:<sev_w$}  {:<fix_w$}  {:<cat_w$}  {}",
                     meta.id,
+                    runs_label(meta),
                     severity_label(meta.severity),
                     autofix_short_label(meta),
                     meta.category,
@@ -206,7 +233,7 @@ pub fn format_rule_list(rules: &[&RuleMetadata], format: ListRulesFormat) -> Str
                 );
             }
             out.push_str(
-                "\nTip: run `tt-inspect --explain <rule-id>` for plain-English cost impact and fix details.\n",
+                "\nRun every rule with `tt-inspect . --experimental`, or one with `--only <rule-id>`.\nTip: run `tt-inspect --explain <rule-id>` for plain-English cost impact and fix details.\n",
             );
             out
         }
@@ -244,6 +271,15 @@ pub fn format_rule_explanation(rule_id: &str) -> Result<String, String> {
     let _ = writeln!(out, "Rule ID:      {}", meta.id);
     let _ = writeln!(out, "Category:     {}", meta.category);
     let _ = writeln!(out, "Severity:     {}", severity_label(meta.severity));
+    let _ = writeln!(
+        out,
+        "Runs:         {}",
+        if is_default_rule(meta.id) {
+            "by default"
+        } else {
+            "only when named with --only, or with --experimental"
+        }
+    );
     let _ = writeln!(out, "Auto-fixable: {autofix_status}");
     let _ = writeln!(out, "Languages:    {}", meta.languages.join(", "));
     out.push('\n');
@@ -344,7 +380,7 @@ mod tests {
         assert!(table.contains("opt-in"));
 
         let md = format_rule_list(&rules, ListRulesFormat::Markdown);
-        assert!(md.contains("| Rule ID | Severity | Auto-fix | Category | Title |"));
+        assert!(md.contains("| Rule ID | Runs |"), "{md}");
         assert!(md.contains("`output-no-max-tokens`"));
 
         let json_str = format_rule_list(&rules, ListRulesFormat::Json);

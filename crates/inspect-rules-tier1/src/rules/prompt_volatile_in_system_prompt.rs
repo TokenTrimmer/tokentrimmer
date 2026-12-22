@@ -43,9 +43,7 @@ impl Default for PromptVolatileInSystemPromptRule {
 }
 
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 /// `true` if the line is in a prompt/system context, so a volatile token is

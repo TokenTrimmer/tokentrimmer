@@ -2,15 +2,16 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use tt_inspect_core::Finding;
-use tt_inspect_rules_tier1::catalog::{lookup_rule, rule_catalog};
+use tt_inspect_rules_tier1::catalog::{lookup_rule, rule_catalog, DEFAULT_RULE_IDS};
 
 pub fn identity() -> &'static str {
     static IDENTITY: OnceLock<String> = OnceLock::new();
     IDENTITY.get_or_init(|| {
         format!(
-            "{} ({} Tier 1 rules; embedded catalog {:016x}; CI release default {}; source {}; review format v1, unpriced)",
+            "{} ({} default rules, {} experimental; embedded catalog {:016x}; CI release default {}; source {}; review format v1, unpriced)",
             env!("CARGO_PKG_VERSION"),
-            rule_catalog().len(),
+            DEFAULT_RULE_IDS.len(),
+            rule_catalog().len() - DEFAULT_RULE_IDS.len(),
             crate::pricing::catalog_id(),
             crate::init::DEFAULT_RELEASE_TAG,
             option_env!("TT_BUILD_REV").unwrap_or("not recorded"),

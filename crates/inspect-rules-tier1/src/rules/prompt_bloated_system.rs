@@ -27,9 +27,7 @@ impl Default for PromptBloatedSystemRule {
 const TOKEN_THRESHOLD: usize = 4000;
 
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 impl Rule for PromptBloatedSystemRule {

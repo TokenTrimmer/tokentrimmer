@@ -2,13 +2,19 @@
 //! `docs/01-inspect-rule-catalog.md`.
 
 pub mod catalog;
+pub mod model_retirements;
 pub mod rules;
 
 pub use catalog::{
-    lookup_rule, rule_catalog, suggest_similar_rule, RuleFilter, RuleMetadata, RULE_CATEGORIES,
-    RULE_DOCS_BASE_URL,
+    is_default_rule, lookup_rule, rule_catalog, suggest_similar_rule, RuleFilter, RuleMetadata,
+    DEFAULT_RULE_IDS, RULE_CATEGORIES, RULE_DOCS_BASE_URL,
+};
+pub use model_retirements::{
+    model_retirement, model_retirements, ModelRetirement, RETIREMENTS_AS_OF,
 };
 
+pub use rules::model_deprecated::{is_model_positional_callee, is_model_selecting_callee};
+pub use rules::resolve::is_fixed_text;
 pub use rules::AgentNoTerminationConditionRule;
 pub use rules::AgentRunawayLoopTripwireRule;
 pub use rules::AgentSdkUnboundedTurnsOrBudgetRule;
@@ -57,9 +63,13 @@ pub use rules::VercelAiUnboundedToolStepsRule;
 
 use tt_inspect_core::{Finding, Language, Rule, Severity};
 
-/// Return every production Tier-1 rule.
+/// Return the rules that run by default; see [`DEFAULT_RULE_IDS`].
+pub fn default_rules() -> Vec<Box<dyn Rule>> {
+    RuleFilter::default().filter_rules(all_rules())
+}
+
+/// Return every production Tier-1 rule, including experimental ones.
 ///
-/// The CLI registers these at startup via [`tt_inspect_core::Engine::add_rule`].
 /// [`TestRule`] is **not** included — it is test-only.
 pub fn all_rules() -> Vec<Box<dyn Rule>> {
     vec![

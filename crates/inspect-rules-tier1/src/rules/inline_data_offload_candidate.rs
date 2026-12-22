@@ -62,9 +62,7 @@ const CHARS_PER_TOKEN: usize = 4;
 const REPRESENTATIVE_INPUT_USD_PER_MTOK: f64 = 3.00;
 
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 impl Rule for InlineDataOffloadCandidateRule {
@@ -361,7 +359,7 @@ mod tests {
             big_csv()
         );
         assert!(rule()
-            .check(&src, Language::Python, "crates/x/tests/fixture.py")
+            .check(&src, Language::Python, "rules/x/should-detect/fixture.py")
             .is_empty());
     }
 }

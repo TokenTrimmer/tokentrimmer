@@ -94,9 +94,7 @@ const NON_VISION_SIGNALS: &[&str] = &[
 ];
 
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 /// `true` when `model` clearly names a non-vision (text-only / audio /
@@ -439,7 +437,7 @@ mod tests {
              messages=[{'role':'user','content':[{'type':'image_url',\
              'image_url':{'url':'data:image/png;base64,iVBORw0'}}]}])\n";
         assert!(rule()
-            .check(src, Language::Python, "crates/x/tests/fixture.py")
+            .check(src, Language::Python, "rules/x/should-detect/fixture.py")
             .is_empty());
     }
 }

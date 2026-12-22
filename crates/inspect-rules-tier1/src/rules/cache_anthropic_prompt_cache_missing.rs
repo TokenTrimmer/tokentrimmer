@@ -1,16 +1,29 @@
 //! Rule: `cache-anthropic-prompt-cache-missing`
 //!
-//! Detects Anthropic SDK `messages.create(...)` calls that have a long system
-//! prompt (≥ 1 024 estimated tokens, proxied as ≥ 4 096 chars) but no
-//! `cache_control` annotation anywhere in the same call site.
+//! Reports Anthropic calls whose system prompt is fixed text long enough for
+//! Anthropic to cache, in a file that never sets `cache_control`.
+//!
+//! "Fixed" is checked, not guessed: the prompt must be a literal, a list of
+//! literal text blocks, or a name the file binds once to literal text. "Long
+//! enough" uses the model's own minimum plus a margin, because token counts
+//! here are estimates; an unknown model gets the highest minimum of any model.
 
-use tt_inspect_core::ast::call_sites;
 use tt_inspect_core::parse::parse_cached;
+use tt_inspect_core::tree_sitter::Node;
 use tt_inspect_core::{Finding, Language, Rule, Severity};
+use tt_tokenize::estimate_tokens_for_model;
 
-/// Fires when an Anthropic `messages.create` call carries a long system prompt
-/// but lacks a `cache_control` block, leaving Anthropic prompt-caching savings
-/// on the table.
+use super::ast_util::{
+    collect_matching_call_nodes, find_pair_in_map, has_opaque_spread_or_splat, is_test_fixture,
+    looks_like_anthropic_sdk, non_comment_named_children, ArgMatch,
+};
+use super::cache_anthropic_below_min_tokens::known_anthropic_min_cache_tokens;
+use super::resolve::{arg_node, uses_non_vendor_endpoint, FileCtx};
+
+/// The highest minimum of any Claude model, used when the model is unknown.
+const HIGHEST_MIN_CACHE_TOKENS: u32 = 4_096;
+
+/// Fires when a long, fixed Anthropic system prompt is never cached.
 pub struct CacheAnthropicPromptCacheMissingRule;
 
 impl CacheAnthropicPromptCacheMissingRule {
@@ -26,12 +39,24 @@ impl Default for CacheAnthropicPromptCacheMissingRule {
     }
 }
 
-/// Return `true` when the file path indicates a test fixture that should be
-/// excluded from production rule checks.
-fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+/// The full system prompt text, when all of it is fixed.
+fn static_system_text<'a>(ctx: &FileCtx<'a>, system: Node<'a>) -> Option<String> {
+    let resolved = ctx.resolve(system);
+    if !matches!(resolved.kind(), "list" | "array") {
+        return ctx.static_text(resolved);
+    }
+    let mut text = String::new();
+    for block in non_comment_named_children(resolved) {
+        let block = ctx.resolve(block);
+        if !matches!(block.kind(), "dictionary" | "object") {
+            return None;
+        }
+        let Some(ArgMatch::Value(value)) = find_pair_in_map(block, ctx.source, &["text"]) else {
+            return None;
+        };
+        text.push_str(&ctx.static_text(value)?);
+    }
+    Some(text)
 }
 
 impl Rule for CacheAnthropicPromptCacheMissingRule {
@@ -40,7 +65,7 @@ impl Rule for CacheAnthropicPromptCacheMissingRule {
     }
 
     fn severity(&self) -> Severity {
-        Severity::High
+        Severity::Medium
     }
 
     fn supported_languages(&self) -> &'static [Language] {
@@ -48,35 +73,41 @@ impl Rule for CacheAnthropicPromptCacheMissingRule {
     }
 
     fn check(&self, source: &str, language: Language, path: &str) -> Vec<Finding> {
-        if is_test_fixture(path) {
+        // `cache_control` anywhere in the file may reach this call through a
+        // helper or a later breakpoint, which would cache the system prompt too.
+        if is_test_fixture(path)
+            || !looks_like_anthropic_sdk(source)
+            || source.contains("cache_control")
+            || source.contains("cacheControl")
+            || uses_non_vendor_endpoint(source)
+        {
             return vec![];
         }
-
-        // Quick reject: must be an Anthropic SDK module.
-        let is_anthropic = source.contains("import anthropic")
-            || source.contains("from anthropic")
-            || source.contains("@anthropic-ai/sdk")
-            || source.contains("Anthropic(")
-            || source.contains("new Anthropic");
-        if !is_anthropic {
-            return vec![];
-        }
-
-        // AST-backed: inspect real `…messages.create(...)` call nodes, scoping
-        // the cache_control / long-system checks to each call's argument span.
         let Ok(tree) = parse_cached(source, language) else {
             return vec![];
         };
+        let ctx = FileCtx::new(&tree, source, language);
 
         let mut findings = Vec::new();
-        for call in call_sites(&tree, source) {
-            if !call.callee.ends_with("messages.create") {
+        for call in collect_matching_call_nodes(&tree, source, |callee, _| {
+            callee.ends_with("messages.create") || callee.ends_with("messages.stream")
+        }) {
+            if has_opaque_spread_or_splat(call.node, language) {
                 continue;
             }
-            if call.arg_contains("cache_control") {
+            let Some(text) = arg_node(&ctx, call.node, &["system"])
+                .and_then(|system| static_system_text(&ctx, system))
+            else {
                 continue;
-            }
-            if !has_long_system_literal(&call.text) {
+            };
+            let model = arg_node(&ctx, call.node, &["model"]).and_then(|m| ctx.literal_string(m));
+            let min_tokens = model
+                .and_then(known_anthropic_min_cache_tokens)
+                .unwrap_or(HIGHEST_MIN_CACHE_TOKENS);
+            let tokens =
+                estimate_tokens_for_model("anthropic", model.unwrap_or("claude-sonnet-5"), &text);
+            // Require a 20% margin over the minimum: `tokens` is an estimate.
+            if u64::from(tokens) * 10 < u64::from(min_tokens) * 12 {
                 continue;
             }
 
@@ -85,88 +116,79 @@ impl Rule for CacheAnthropicPromptCacheMissingRule {
                 severity: self.severity(),
                 file: path.to_string(),
                 line: call.line,
-                message: "Anthropic messages.create() has a long system prompt (≥1024 estimated \
-                           tokens) but no cache_control annotation. Add \
-                           cache_control: {{\"type\": \"ephemeral\"}} to reduce input cost by \
-                           up to 90%."
-                    .to_string(),
-                confidence: 0.85,
+                message: format!(
+                    "This call sends a fixed system prompt of about {tokens} tokens and never \
+                     caches it, so every call pays full input price for the same text."
+                ),
+                confidence: 0.9,
                 fix_hint: Some(
-                    "Add cache_control={\"type\": \"ephemeral\"} to the system block. \
-                     See https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching"
+                    "If you make this call more than once every five minutes, add \
+                     `cache_control: {\"type\": \"ephemeral\"}` to the system block. Cached reads \
+                     cost 10% of the input price; writing the cache costs 25% extra, so it pays \
+                     off from the second call. \
+                     https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
                         .to_string(),
                 ),
             });
         }
-
         findings
     }
 }
 
-/// Return `true` if the text contains a system literal (Python `system=`,
-/// JSON `"system":`, TS/JS `system:`) whose quoted value is ≥ 4 096 chars
-/// (≈ 1 024 tokens).
-fn has_long_system_literal(block: &str) -> bool {
-    // Find "system" markers, then scan forward for a string literal and
-    // measure its length. We handle Python `system=`, JSON `"system":`,
-    // and TypeScript/JavaScript unquoted `system:`.
-    for marker in &["system=", "\"system\":", "'system':", "system:"] {
-        let Some(pos) = block.find(marker) else {
-            continue;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn long_text(sentences: usize) -> String {
+        "Review pull requests carefully for concurrency, memory safety, and cache locality. "
+            .repeat(sentences)
+    }
+
+    fn py(source: &str) -> usize {
+        CacheAnthropicPromptCacheMissingRule::new()
+            .check(source, Language::Python, "/src/app.py")
+            .len()
+    }
+
+    #[test]
+    fn follows_a_module_constant() {
+        let src = format!(
+            "import anthropic\nSYSTEM = \"\"\"{}\"\"\".strip()\ndef ask(q):\n    return client.messages.create(model=\"claude-sonnet-4-6\", system=SYSTEM, messages=q)\n",
+            long_text(120)
+        );
+        assert_eq!(py(&src), 1);
+        // The same prompt with a marker anywhere in the file is left alone.
+        assert_eq!(py(&format!("{src}# cache_control\n")), 0);
+    }
+
+    #[test]
+    fn uses_the_models_own_minimum() {
+        let call = |model: &str, sentences: usize| {
+            format!(
+                "import anthropic\nclient.messages.create(model={model}, system=\"{}\", messages=q)\n",
+                long_text(sentences)
+            )
         };
-        let rest = &block[pos + marker.len()..];
-        let rest = rest.trim_start();
-        let literal_len = estimate_string_literal_length(rest);
-        if literal_len >= 4096 {
-            return true;
-        }
-    }
-    false
-}
-
-/// Estimate the length of the first string literal at the start of `s`.
-///
-/// Returns 0 when no string literal is found. This is intentionally
-/// conservative — it only measures single-line or reasonably-short multi-line
-/// literals that appear in the same call block.
-fn estimate_string_literal_length(s: &str) -> usize {
-    // Skip leading whitespace and `f` prefix for f-strings.
-    let s = s.trim_start_matches(|c: char| c.is_whitespace());
-    let s = s.strip_prefix('f').unwrap_or(s);
-    let s = s.strip_prefix('r').unwrap_or(s);
-
-    if s.starts_with("\"\"\"") || s.starts_with("'''") {
-        // Triple-quoted: measure until closing triple quote.
-        let (q, rest) = if let Some(stripped) = s.strip_prefix("\"\"\"") {
-            ("\"\"\"", stripped)
-        } else {
-            ("'''", &s[3..])
-        };
-        if let Some(end) = rest.find(q) {
-            return rest[..end].len();
-        }
-        // Unclosed: take as much as we have.
-        return rest.len();
+        // About 900 tokens: enough for Opus 5.5 (512), not for Sonnet 4.6 (1,024).
+        assert_eq!(py(&call("\"claude-opus-5-5\"", 60)), 1);
+        assert_eq!(py(&call("\"claude-sonnet-4-6\"", 60)), 0);
+        // An unknown model needs the highest minimum.
+        assert_eq!(py(&call("MODEL", 200)), 0);
+        assert_eq!(py(&call("MODEL", 400)), 1);
     }
 
-    if s.starts_with('"') || s.starts_with('\'') {
-        let q = if s.starts_with('"') { '"' } else { '\'' };
-        let rest = &s[1..];
-        // Find the closing quote, skipping escaped quotes.
-        let mut len = 0usize;
-        let mut chars = rest.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                chars.next(); // skip escaped char
-                len += 2;
-            } else if c == q {
-                break;
-            } else {
-                len += c.len_utf8();
-            }
+    #[test]
+    fn ignores_prompts_that_are_not_fixed() {
+        let body = long_text(200);
+        for system in [
+            format!("f\"{body}{{user}}\""),
+            format!("\"{body}\" + context"),
+            "build_prompt()".to_string(),
+        ] {
+            let src = format!(
+                "import anthropic\nclient.messages.create(model=\"claude-sonnet-4-6\", system={system}, messages=q)\n"
+            );
+            assert_eq!(py(&src), 0);
         }
-        return len;
     }
-
-    0
 }

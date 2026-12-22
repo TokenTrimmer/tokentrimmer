@@ -21,7 +21,9 @@ The corpus has two tiers (see `SOURCES.md` for the full provenance table):
 Each sample (authored or vendored) reflects **best practice** (explicit
 `max_tokens`, current models, `cache_control` where it pays off, `n`=1, bounded
 agent loops, static prompt prefixes), so any finding the rules emit on it is a
-presumed **false positive** (the w24 FP gate: FP rate must stay < 5%).
+presumed **false positive** (the w24 FP gate: FP rate must stay < 5% for every
+default rule). `model-deprecated` is exempt, because pinned samples keep naming
+models after vendors retire them.
 
 ## Measuring
 

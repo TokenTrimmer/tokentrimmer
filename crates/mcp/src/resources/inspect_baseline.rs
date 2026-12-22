@@ -21,10 +21,11 @@ impl Resource for InspectBaselineResource {
     }
     async fn read(&self) -> Result<Value, McpError> {
         let mut engine = tt_inspect_core::Engine::new();
-        for rule in tt_inspect_rules_tier1::all_rules() {
+        for rule in tt_inspect_rules_tier1::default_rules() {
             engine.add_rule(rule);
         }
-        let findings = engine.scan(std::path::Path::new("."));
+        let findings =
+            tt_inspect_cli::config::scan_outside_tests(&engine, std::path::Path::new("."));
         Ok(serde_json::json!({ "uri": self.def().uri, "findings": findings }))
     }
 }

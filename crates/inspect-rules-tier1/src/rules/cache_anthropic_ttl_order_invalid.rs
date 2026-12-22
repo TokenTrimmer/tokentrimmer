@@ -467,7 +467,11 @@ client.messages.create(
 )
 "#;
         assert!(rule
-            .check(fixture, Language::Python, "/repo/tests/test_ttl.py")
+            .check(
+                fixture,
+                Language::Python,
+                "rules/x/should-detect/test_ttl.py"
+            )
             .is_empty());
     }
 }

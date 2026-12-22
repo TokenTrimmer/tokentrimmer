@@ -69,7 +69,7 @@ fn inspect_format_sarif_with_finding_maps_to_a_result() {
     // `config-agents-md-contains-secrets` fires on a key under `.cursor/rules/`.
     // Build a clearly-fake Anthropic key at runtime so the pre-edit guard does
     // not reject this test source.
-    let fake_key = ["sk-ant-api03-", &"A".repeat(88)].concat();
+    let fake_key = ["sk-ant-api03-", &"Ab3dEf6hIj9".repeat(8)].concat();
     std::fs::create_dir_all(scan.path().join(".cursor/rules")).unwrap();
     std::fs::write(
         scan.path().join(".cursor/rules/secret.md"),

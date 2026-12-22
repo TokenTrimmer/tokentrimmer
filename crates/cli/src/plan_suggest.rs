@@ -213,10 +213,11 @@ pub fn build_plan_input_json_inner(
 /// gaps the pricing catalog alone cannot see (rule-detected workloads).
 fn finding_routes_from_scan(path: &str) -> Vec<ProposedRoute> {
     let mut engine = tt_inspect_core::Engine::new();
+    // Route suggestions come from the experimental model-choice rules.
     for rule in tt_inspect_rules_tier1::all_rules() {
         engine.add_rule(rule);
     }
-    let findings = engine.scan(std::path::Path::new(path));
+    let findings = tt_inspect_cli::config::scan_outside_tests(&engine, std::path::Path::new(path));
     let suggestions = crate::inspect_route_suggest::route_suggestions_from_findings(&findings);
     suggestions
         .iter()

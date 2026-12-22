@@ -34,9 +34,7 @@ impl Default for CacheAnthropicBreakpointOverflowRule {
 }
 
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 /// Matches a `cache_control` declaration (Python dict key `"cache_control":` /
@@ -397,7 +395,7 @@ client.messages.create(
 "#;
         let rule = CacheAnthropicBreakpointOverflowRule::new();
         assert!(rule
-            .check(py, Language::Python, "/repo/tests/test_cache.py")
+            .check(py, Language::Python, "rules/x/should-detect/test_cache.py")
             .is_empty());
     }
 }

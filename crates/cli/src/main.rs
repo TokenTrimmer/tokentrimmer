@@ -223,6 +223,13 @@ enum Command {
             conflicts_with_all = ["cost_diff", "suggest_plan", "list_rules", "explain"]
         )]
         exclude: Vec<String>,
+        /// Also run the experimental rules. They cover more patterns, and many of
+        /// their findings are suggestions rather than problems.
+        #[arg(long, conflicts_with_all = ["cost_diff", "suggest_plan", "list_rules", "explain"])]
+        experimental: bool,
+        /// Also scan test files, which are skipped by default.
+        #[arg(long, conflicts_with_all = ["cost_diff", "suggest_plan", "list_rules", "explain"])]
+        include_tests: bool,
         /// List all shipped Tier-1 rules offline (`--format table|markdown|json`) and exit 0.
         #[arg(
             long,
@@ -1507,6 +1514,8 @@ async fn main() -> anyhow::Result<()> {
             staged,
             only,
             exclude,
+            experimental,
+            include_tests,
             list_rules,
             autofix_only,
             category,
@@ -1592,6 +1601,10 @@ async fn main() -> anyhow::Result<()> {
                     })
                 };
                 run_inspect(
+                    tt_inspect_cli::config::ScanScope {
+                        experimental,
+                        include_tests,
+                    },
                     &path,
                     fail_on.as_deref(),
                     output.as_deref(),
@@ -4114,6 +4127,7 @@ fn inspect_output_format(
 /// when any finding meets or exceeds `fail_on`.
 #[allow(clippy::too_many_arguments)]
 fn run_inspect(
+    scope: tt_inspect_cli::config::ScanScope,
     path: &str,
     fail_on: Option<&str>,
     output: Option<&str>,
@@ -4148,6 +4162,8 @@ fn run_inspect(
     let loaded_config = load_for_paths(&path_bufs, config_path, no_config)?;
     let settings = resolve_settings(
         &CliOverrides {
+            scope,
+            scan_paths: &path_bufs,
             fail_on,
             only,
             exclude,

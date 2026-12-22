@@ -2,7 +2,7 @@
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, HumanMessage
 
-llm = ChatOpenAI(model="gpt-4o-mini", max_tokens=300)
+llm = ChatOpenAI(model="gpt-6-luna", max_tokens=300)
 
 def classify(text: str) -> str:
     messages = [

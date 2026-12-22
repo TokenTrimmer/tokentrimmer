@@ -121,6 +121,11 @@ use tt_inspect_core::parse::parse_cached;
 use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Engine, Finding, Language};
 use tt_inspect_rules_tier1::catalog::RuleFilter;
+use tt_inspect_rules_tier1::rules::openai_reasoning_deprecated_max_tokens::is_reasoning_or_gpt56_model;
+use tt_inspect_rules_tier1::rules::prompt_dynamic_prefix_breaks_cache::HINT_MOVE_TO_END;
+use tt_inspect_rules_tier1::{
+    is_fixed_text, is_model_positional_callee, is_model_selecting_callee, model_retirement,
+};
 
 /// Rule IDs with default deterministic autofix support (25 rules).
 pub const SUPPORTED_AUTOFIX_RULES: &[&str] = AUTOFIXABLE_RULE_IDS;
@@ -283,11 +288,11 @@ pub enum AstGuardError {
     },
 }
 
-/// Build an [`Engine`] loaded with all Tier-1 rules.
+/// Build an [`Engine`] loaded with the default Tier-1 rules.
 #[must_use]
 pub fn default_engine() -> Engine {
     let mut engine = Engine::new();
-    for rule in tt_inspect_rules_tier1::all_rules() {
+    for rule in tt_inspect_rules_tier1::default_rules() {
         engine.add_rule(rule);
     }
     engine
@@ -3340,7 +3345,9 @@ fn plan_anthropic_inline_system_cache_edit(
         return Err("could not locate inline `system` argument in Anthropic call".to_string());
     };
 
-    if !is_plain_non_interpolated_string_literal(sys_val, source, language) {
+    let wrappable = is_plain_non_interpolated_string_literal(sys_val, source, language)
+        || (sys_val.kind() == "identifier" && is_fixed_text(sys_val, source, language));
+    if !wrappable {
         return Err(
             "`system` is not a plain non-interpolated string literal; skipping for manual review"
                 .to_string(),
@@ -3728,65 +3735,86 @@ fn plan_model_reasoning_effort_fix<'a>(
 // Autofixer 10: model-deprecated
 // ---------------------------------------------------------------------------
 
-fn is_model_deprecated_callee(callee: &str) -> bool {
-    is_llm_create_callee(callee)
-        || callee.ends_with("messages.stream")
-        || callee.ends_with("responses.stream")
-        || callee.ends_with("GenerativeModel")
-        || callee.ends_with("getGenerativeModel")
-}
-
-/// Map a known deprecated model ID to its same-tier modern replacement present
-/// in `crates/shared/data/pricing.toml`.
+/// The current model to move a retired one to, when changing the name is enough.
 #[must_use]
 pub fn deprecated_model_replacement(model: &str) -> Option<&'static str> {
-    match model {
-        // OpenAI GPT-4 legacy -> gpt-5.4
-        "gpt-4-0314"
-        | "gpt-4-0613"
-        | "gpt-4-32k-0314"
-        | "gpt-4-32k-0613"
-        | "gpt-4-turbo-preview"
-        | "gpt-4-1106-preview"
-        | "gpt-4-0125-preview"
-        | "gpt-4-vision-preview" => Some("gpt-5.4"),
-        // OpenAI GPT-3.5 / legacy text-* -> gpt-5.4-mini
-        "gpt-3.5-turbo-0301" | "gpt-3.5-turbo-0613" | "text-davinci-003" | "text-davinci-002"
-        | "text-curie-001" | "text-babbage-001" | "text-ada-001" => Some("gpt-5.4-mini"),
-        // Anthropic Claude 3 Opus -> claude-opus-4-7
-        "claude-3-opus-20240229" => Some("claude-opus-4-7"),
-        // Anthropic Claude 3.5 Sonnet / 3 Sonnet / 2.x / 1.x -> claude-sonnet-4-6
-        "claude-3-5-sonnet-20240620"
-        | "claude-3-sonnet-20240229"
-        | "claude-2"
-        | "claude-2.0"
-        | "claude-2.1"
-        | "claude-1"
-        | "claude-1-100k" => Some("claude-sonnet-4-6"),
-        // Anthropic Claude 3 Haiku / Instant -> claude-haiku-4-5
-        "claude-3-haiku-20240307" | "claude-instant-1" | "claude-instant-1-100k" => {
-            Some("claude-haiku-4-5")
-        }
-        // Google Gemini Pro / PaLM bison -> gemini-3.1-pro
-        "gemini-1.5-pro-001" | "gemini-1.0-pro" | "text-bison-001" | "text-bison@001" => {
-            Some("gemini-3.1-pro")
-        }
-        // Google Gemini Flash -> gemini-3.5-flash
-        "gemini-1.5-flash-001" => Some("gemini-3.5-flash"),
-        _ => {
-            if model.starts_with("gpt-3.5-turbo-") || model.starts_with("text-davinci-") {
-                Some("gpt-5.4-mini")
-            } else if model.starts_with("claude-2") || model.starts_with("claude-1") {
-                Some("claude-sonnet-4-6")
-            } else if model.starts_with("claude-instant-") {
-                Some("claude-haiku-4-5")
-            } else if model.starts_with("text-bison") {
-                Some("gemini-3.1-pro")
-            } else {
-                None
-            }
-        }
+    model_retirement(model)
+        .filter(|r| r.name_change_only)
+        .map(|r| r.replacement)
+}
+
+/// Parameters that `model` accepts and its replacement rejects, so that renaming
+/// the model alone would swap one failing request for another.
+fn rejected_parameters(model: &str, replacement: &str) -> &'static [&'static str] {
+    if is_reasoning_or_gpt56_model(model) {
+        &[]
+    } else if replacement.starts_with("gpt-") {
+        &[
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs",
+            "stop",
+        ]
+    } else if replacement.starts_with("claude-") && !replacement.starts_with("claude-haiku-4") {
+        // https://platform.claude.com/docs/en/about-claude/model-deprecations#api-parameter-deprecations
+        &["temperature", "top_p", "top_k", "thinking"]
+    } else {
+        &[]
     }
+}
+
+/// Why renaming the model in this call would break it even though no single
+/// parameter is rejected, or `None` when the rename is enough.
+fn rename_blocker(
+    source: &str,
+    call: CallNode<'_>,
+    language: Language,
+    replacement: &str,
+) -> Option<&'static str> {
+    let arg_text = |name: &str| {
+        find_call_named_arg(source, call.node, language, name)
+            .map(|(_, _, value)| value.map_or("", |v| &source[v.byte_range()]))
+    };
+    let spreads_arguments = call
+        .node
+        .child_by_field_name("arguments")
+        .map(non_comment_named_children)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|arg| match arg.kind() {
+            "object" => non_comment_named_children(arg),
+            _ => vec![arg],
+        })
+        .any(|arg| matches!(arg.kind(), "dictionary_splat" | "spread_element"));
+    if spreads_arguments {
+        return Some("this call takes some arguments from another object, so its parameters cannot be checked");
+    }
+    if !replacement.starts_with("gpt-") {
+        return None;
+    }
+    // https://developers.openai.com/api/docs/guides/migrate-to-responses: from
+    // GPT-5.4 on, Chat Completions takes tools only with reasoning effort
+    // `none`, which some of the replacements reject.
+    let builds_chat_model = ["ChatOpenAI", "openai.chat"]
+        .iter()
+        .any(|suffix| call.callee.ends_with(suffix));
+    let sends_chat_request = call.callee.contains("ompletion");
+    if (sends_chat_request && (arg_text("tools").is_some() || arg_text("functions").is_some()))
+        || (builds_chat_model && source.contains("tools"))
+    {
+        return Some(
+            "current OpenAI models limit tool calls on Chat Completions; move the call to the Responses API",
+        );
+    }
+    let effort = arg_text("reasoning_effort").or_else(|| arg_text("reasoning"));
+    if effort.is_some_and(|e| e.contains("none") || e.contains("minimal")) {
+        return Some("this call sets a reasoning effort that some current OpenAI models reject");
+    }
+    None
 }
 
 fn find_deprecated_model_value_node<'a>(
@@ -3797,11 +3825,12 @@ fn find_deprecated_model_value_node<'a>(
     if let Some((_, _, Some(val))) = find_call_named_arg(source, call.node, language, "model") {
         return Some(val);
     }
-    if let Some((_, _, Some(val))) = find_call_named_arg(source, call.node, language, "model_name")
-    {
-        return Some(val);
+    for name in ["model_name", "modelName"] {
+        if let Some((_, _, Some(val))) = find_call_named_arg(source, call.node, language, name) {
+            return Some(val);
+        }
     }
-    if call.callee.ends_with("GenerativeModel") || call.callee.ends_with("getGenerativeModel") {
+    if is_model_positional_callee(call.callee) {
         let args = call.node.child_by_field_name("arguments")?;
         let first = non_comment_named_children(args).into_iter().next()?;
         if !matches!(
@@ -3825,7 +3854,7 @@ fn plan_model_deprecated_fix<'a>(
         .iter()
         .find(|c| {
             c.start_line == finding.line
-                && is_model_deprecated_callee(c.callee)
+                && is_model_selecting_callee(c.callee)
                 && !handled.contains(&(
                     RULE_MODEL_DEPRECATED,
                     c.node.start_byte(),
@@ -3836,7 +3865,7 @@ fn plan_model_deprecated_fix<'a>(
             calls.iter().find(|c| {
                 c.start_line <= finding.line
                     && finding.line <= c.callee_end_line
-                    && is_model_deprecated_callee(c.callee)
+                    && is_model_selecting_callee(c.callee)
                     && !handled.contains(&(
                         RULE_MODEL_DEPRECATED,
                         c.node.start_byte(),
@@ -3854,9 +3883,20 @@ fn plan_model_deprecated_fix<'a>(
     };
     let Some(target_model) = deprecated_model_replacement(model_id) else {
         return Err(format!(
-            "no deterministic modern replacement mapped for deprecated model `{model_id}`"
+            "moving off `{model_id}` needs more than a new model name; skipping for manual review"
         ));
     };
+    for name in rejected_parameters(model_id, target_model) {
+        if find_call_named_arg(source, call.node, language, name).is_some() {
+            return Err(format!(
+                "this call sets `{name}`, which `{target_model}` may reject; skipping for manual review"
+            ));
+        }
+    }
+
+    if let Some(reason) = rename_blocker(source, *call, language, target_model) {
+        return Err(format!("{reason}; skipping for manual review"));
+    }
 
     let replacement = replace_string_preserving_quotes(source, inner, target_model)?;
     handled.insert((
@@ -7300,6 +7340,7 @@ fn plan_prompt_dynamic_prefix_breaks_cache_fix<'a>(
     handled: &mut HashSet<(&'static str, usize, usize)>,
     existing_edits: &[TextEdit],
 ) -> Result<Option<TextEdit>, String> {
+    let can_move = finding.fix_hint.as_deref() == Some(HINT_MOVE_TO_END);
     let target_kind = match language {
         Language::Python => "string",
         Language::Typescript | Language::Javascript => "template_string",
@@ -7339,6 +7380,13 @@ fn plan_prompt_dynamic_prefix_breaks_cache_fix<'a>(
                 node.end_byte(),
             ));
             return Ok(None);
+        }
+        if !can_move {
+            return Err(
+                "moving the value within the system prompt does not restore caching here; \
+                 skipping for manual review"
+                    .to_string(),
+            );
         }
 
         let rewritten = match language {
@@ -7832,6 +7880,17 @@ pub fn format_fix_summary(report: &FixReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// These tests cover the experimental rules' autofixers too.
+    fn fix_path_with_every_rule(path: &Path, mode: FixMode) -> anyhow::Result<FixReport> {
+        let every_rule = RuleFilter::with_options(vec![], vec![], true).unwrap();
+        fix_paths_with_filter(
+            &[path.to_path_buf()],
+            mode,
+            FixOptions::default(),
+            Some(&every_rule),
+        )
+    }
 
     fn run_all_rules(source: &str, lang: Language, path: &str) -> Vec<Finding> {
         let mut out = Vec::new();
@@ -8452,7 +8511,7 @@ resp = client.chat.completions.create(
         std::fs::write(&file, original).unwrap();
 
         // Dry run must NOT modify the file on disk and must produce a readable diff.
-        let dry = fix_path(&src_dir, FixMode::DryRun).unwrap();
+        let dry = fix_path_with_every_rule(&src_dir, FixMode::DryRun).unwrap();
         assert_eq!(dry.files_changed(), 1);
         assert_eq!(dry.total_edits(), 4);
         assert!(!dry.file_fixes[0].written);
@@ -8478,7 +8537,7 @@ resp = client.chat.completions.create(
         );
 
         // Apply mode updates file on disk and re-scan finds 0 autofixable findings.
-        let applied = fix_path(&src_dir, FixMode::Apply).unwrap();
+        let applied = fix_path_with_every_rule(&src_dir, FixMode::Apply).unwrap();
         assert_eq!(applied.files_changed(), 1);
         assert_eq!(applied.total_edits(), 4);
         assert!(applied.file_fixes[0].written);
@@ -8499,7 +8558,7 @@ resp = client.chat.completions.create(
         assert!(on_disk.contains("sorted(registry.values()"));
 
         // Second Apply pass must be a no-op (idempotent).
-        let second = fix_path(&src_dir, FixMode::Apply).unwrap();
+        let second = fix_path_with_every_rule(&src_dir, FixMode::Apply).unwrap();
         assert_eq!(second.files_changed(), 0);
         assert_eq!(second.total_edits(), 0);
         assert!(!second
@@ -8761,7 +8820,7 @@ client.messages.create({
 
     #[test]
     fn autofix_anthropic_prompt_cache_missing_python_ts_js_and_skip_interpolated() {
-        let long_sys = "You are a principal distributed systems architect. ".repeat(90);
+        let long_sys = "You are a principal distributed systems architect. ".repeat(200);
         assert!(long_sys.len() >= 4096);
 
         let py = format!(
@@ -8828,10 +8887,22 @@ resp = client.messages.create(
 )
 "#
         );
-        let f_fstr = run_all_rules(&py_fstr, Language::Python, "src/review.py");
-        assert!(f_fstr
-            .iter()
-            .any(|f| f.rule_id == RULE_ANTHROPIC_PROMPT_CACHE_MISSING));
+        assert!(findings_for_rule(
+            &py_fstr,
+            Language::Python,
+            "src/review.py",
+            RULE_ANTHROPIC_PROMPT_CACHE_MISSING
+        )
+        .is_empty());
+        let f_fstr = [Finding {
+            rule_id: RULE_ANTHROPIC_PROMPT_CACHE_MISSING.to_string(),
+            severity: tt_inspect_core::Severity::Medium,
+            file: "src/review.py".to_string(),
+            line: 3,
+            message: "synthetic".to_string(),
+            confidence: 0.9,
+            fix_hint: None,
+        }];
         let out_fstr = fix_source(&py_fstr, Language::Python, "src/review.py", &f_fstr);
         assert!(out_fstr.applied_edits.is_empty());
         assert_eq!(out_fstr.fixed, py_fstr);
@@ -9120,37 +9191,77 @@ client.responses.create(model="o3", reasoning=cfg, store=False, input="hi")
 
     #[test]
     fn deprecated_model_replacements_all_exist_in_pricing_catalog() {
-        let cases = [
-            ("gpt-4-turbo-preview", "gpt-5.4"),
-            ("gpt-4-0613", "gpt-5.4"),
-            ("gpt-4-1106-preview", "gpt-5.4"),
-            ("gpt-4-0125-preview", "gpt-5.4"),
-            ("gpt-4-vision-preview", "gpt-5.4"),
-            ("gpt-3.5-turbo-0613", "gpt-5.4-mini"),
-            ("text-davinci-003", "gpt-5.4-mini"),
-            ("claude-3-opus-20240229", "claude-opus-4-7"),
-            ("claude-3-5-sonnet-20240620", "claude-sonnet-4-6"),
-            ("claude-3-sonnet-20240229", "claude-sonnet-4-6"),
-            ("claude-2.1", "claude-sonnet-4-6"),
-            ("claude-1-100k", "claude-sonnet-4-6"),
-            ("claude-3-haiku-20240307", "claude-haiku-4-5"),
-            ("claude-instant-1", "claude-haiku-4-5"),
-            ("gemini-1.5-pro-001", "gemini-3.1-pro"),
-            ("gemini-1.0-pro", "gemini-3.1-pro"),
-            ("text-bison-001", "gemini-3.1-pro"),
-            ("gemini-1.5-flash-001", "gemini-3.5-flash"),
-        ];
-        for (deprecated, expected) in cases {
-            assert_eq!(
-                deprecated_model_replacement(deprecated),
-                Some(expected),
-                "unexpected mapping for {deprecated}"
-            );
-            assert!(
-                crate::pricing::lookup(expected).is_ok(),
-                "replacement `{expected}` must exist in pricing.toml"
-            );
+        assert_eq!(
+            deprecated_model_replacement("gpt-4-turbo-preview"),
+            Some("gpt-5.6-sol")
+        );
+        assert_eq!(
+            deprecated_model_replacement("claude-3-haiku-20240307"),
+            Some("claude-haiku-4-5")
+        );
+        assert_eq!(
+            deprecated_model_replacement("text-davinci-003"),
+            None,
+            "moving off the Completions endpoint is more than a rename"
+        );
+
+        let unpriced: std::collections::BTreeSet<_> = tt_inspect_rules_tier1::model_retirements()
+            .filter(|r| r.name_change_only)
+            .map(|r| r.replacement)
+            .filter(|m| crate::pricing::lookup(m).is_err())
+            .collect();
+        // Not in pricing.toml yet. Remove it here once it is.
+        assert_eq!(
+            unpriced.into_iter().collect::<Vec<_>>(),
+            ["claude-sonnet-5-6"]
+        );
+    }
+
+    #[test]
+    fn autofix_model_deprecated_leaves_calls_the_replacement_would_reject() {
+        let call = |model: &str, extra: &str| {
+            format!(
+                "from openai import OpenAI\nclient = OpenAI()\nclient.chat.completions.create(model=\"{model}\", {extra}, messages=m)\n"
+            )
+        };
+        for extra in ["temperature=0.2", "max_tokens=100"] {
+            let src = call("gpt-4-turbo", extra);
+            let findings =
+                findings_for_rule(&src, Language::Python, "src/chat.py", RULE_MODEL_DEPRECATED);
+            assert_eq!(findings.len(), 1);
+            let out = fix_source(&src, Language::Python, "src/chat.py", &findings);
+            assert_eq!(out.fixed, src);
+            assert!(out.skipped_manual[0].reason.contains("may reject"));
         }
+        for (model, extra) in [
+            ("gpt-4o", "tools=t"),
+            ("o3", "tools=t"),
+            ("gpt-4o", "**options"),
+            ("gpt-5.1", "reasoning_effort=\"none\""),
+        ] {
+            let src = call(model, extra);
+            let findings =
+                findings_for_rule(&src, Language::Python, "src/chat.py", RULE_MODEL_DEPRECATED);
+            assert_eq!(findings.len(), 1, "{model} {extra}");
+            let out = fix_source(&src, Language::Python, "src/chat.py", &findings);
+            assert_eq!(out.fixed, src, "{model} {extra}");
+        }
+        // The Responses API takes tools at any effort, so there the rename is enough.
+        let fixed = assert_round_trip(
+            "from openai import OpenAI\nclient = OpenAI()\nclient.responses.create(model=\"gpt-4o\", input=q, tools=t)\n",
+            Language::Python,
+            "src/chat.py",
+            RULE_MODEL_DEPRECATED,
+        );
+        assert!(fixed.contains("gpt-6-luna"), "{fixed}");
+        // o3-mini already rejects `max_tokens`, so the rename loses nothing.
+        let fixed = assert_round_trip(
+            &call("o3-mini", "max_tokens=100"),
+            Language::Python,
+            "src/chat.py",
+            RULE_MODEL_DEPRECATED,
+        );
+        assert!(fixed.contains("max_completion_tokens=100"), "{fixed}");
     }
 
     #[test]
@@ -9170,7 +9281,7 @@ resp = client.chat.completions.create(
             "src/chat.py",
             RULE_MODEL_DEPRECATED,
         );
-        assert!(fixed_py_oai.contains(r#"model="gpt-5.4","#));
+        assert!(fixed_py_oai.contains(r#"model="gpt-5.6-sol","#));
 
         let py_anth = r#"import anthropic
 client = anthropic.Anthropic()
@@ -9186,10 +9297,10 @@ resp = client.messages.create(
             "src/claude.py",
             RULE_MODEL_DEPRECATED,
         );
-        assert!(fixed_py_anth.contains("model='claude-opus-4-7',"));
+        assert!(fixed_py_anth.contains("model='claude-opus-4-8',"));
 
         let py_gem = r#"import google.generativeai as genai
-model = genai.GenerativeModel('gemini-1.5-flash-001')
+model = genai.GenerativeModel('gemini-1.5-flash')
 "#;
         let fixed_py_gem = assert_round_trip(
             py_gem,
@@ -9197,7 +9308,7 @@ model = genai.GenerativeModel('gemini-1.5-flash-001')
             "src/gemini.py",
             RULE_MODEL_DEPRECATED,
         );
-        assert!(fixed_py_gem.contains("GenerativeModel('gemini-3.5-flash')"));
+        assert!(fixed_py_gem.contains("GenerativeModel('gemini-3.6-flash')"));
 
         // TypeScript single-quoted Anthropic + backtick Google.
         let ts_anth = r#"import Anthropic from "@anthropic-ai/sdk";
@@ -9214,7 +9325,7 @@ await client.messages.create({
             "src/claude.ts",
             RULE_MODEL_DEPRECATED,
         );
-        assert!(fixed_ts_anth.contains("model: 'claude-sonnet-4-6',"));
+        assert!(fixed_ts_anth.contains("model: 'claude-sonnet-5-5',"));
 
         let js_oai = r#"const OpenAI = require("openai");
 const client = new OpenAI();
@@ -9236,7 +9347,7 @@ client.chat.completions.create({
         };
         let out_bt = fix_source(js_oai, Language::Javascript, "src/chat.js", &[synthetic_bt]);
         assert_eq!(out_bt.applied_edits.len(), 1);
-        assert!(out_bt.fixed.contains("model: `gpt-5.4-mini`,"));
+        assert!(out_bt.fixed.contains("model: `gpt-5.6-terra`,"));
 
         // Dynamic model variable -> skipped_manual!
         let py_dyn = r#"from openai import OpenAI
@@ -9663,7 +9774,7 @@ resp = client.chat.completions.create(
         )
         .unwrap();
 
-        let report = fix_path(&src_dir, FixMode::DryRun).unwrap();
+        let report = fix_path_with_every_rule(&src_dir, FixMode::DryRun).unwrap();
         let sarif_fixes = sarif_fixes_from_report(&report);
         assert!(
             !sarif_fixes.is_empty(),
@@ -9686,7 +9797,7 @@ resp = client.chat.completions.create(
         assert_eq!(fixes.len(), 1);
         let repl = &fixes[0]["artifactChanges"][0]["replacements"][0];
         assert_eq!(repl["deletedRegion"]["startLine"], 4);
-        assert_eq!(repl["insertedContent"]["text"], "\"gpt-5.4\"");
+        assert_eq!(repl["insertedContent"]["text"], "\"gpt-5.6-sol\"");
     }
 
     // -----------------------------------------------------------------------
@@ -9985,7 +10096,7 @@ anth.messages.create(
         );
         std::fs::write(&py_path, py_all_three).unwrap();
 
-        let dry = fix_path(&src_dir, FixMode::DryRun).unwrap();
+        let dry = fix_path_with_every_rule(&src_dir, FixMode::DryRun).unwrap();
         let json_str = tt_inspect_core::output::format_json(&dry.initial_findings);
         let json_val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         let arr = json_val.as_array().unwrap();
@@ -10644,44 +10755,68 @@ client.chat.completions.create({
 
     #[test]
     fn autofix_prompt_dynamic_prefix_moves_to_end_and_defers_to_anthropic_two_block_split() {
-        // Python single-quoted f-string preserves single quotes and clean single space.
-        let py_single = r#"import datetime
-system_prompt = f'{datetime.datetime.now()} You are a helpful assistant.'
-"#;
+        let rules = "Cite the policy section that supports each answer. ".repeat(150);
+        let rules = rules.trim_end();
+
+        // Python single-quoted f-string keeps its quotes and a single space.
+        let py = format!(
+            "from datetime import datetime\nfrom openai import OpenAI\nclient = OpenAI()\ndef ask(q):\n    system_prompt = f'{{datetime.now()}} {rules}'\n    return client.responses.create(model=\"gpt-5.4\", instructions=system_prompt, input=q)\n"
+        );
         let fixed_py = assert_round_trip(
-            py_single,
+            &py,
             Language::Python,
             "src/prompt.py",
             RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
         );
         assert!(
-            fixed_py.contains(
-                "system_prompt = f'You are a helpful assistant. {datetime.datetime.now()}'"
-            ),
+            fixed_py.contains("each answer. {datetime.now()}'\n"),
             "unexpected Python dynamic-prefix fix:\n{fixed_py}"
         );
 
-        // TypeScript template string moves leading substitution to end.
-        let ts_tmpl = r#"const systemPrompt = `${Date.now()} You are a precise code reviewer.`;
-export { systemPrompt };
-"#;
+        // TypeScript template string moves the leading substitution to the end.
+        let ts = format!(
+            "import OpenAI from \"openai\";\nconst client = new OpenAI();\nexport async function ask(q: string) {{\n  const systemPrompt = `${{Date.now()}} {rules}`;\n  return client.responses.create({{ model: \"gpt-5.4\", instructions: systemPrompt, input: q }});\n}}\n"
+        );
         let fixed_ts = assert_round_trip(
-            ts_tmpl,
+            &ts,
             Language::Typescript,
             "src/prompt.ts",
             RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
         );
         assert!(
-            fixed_ts
-                .contains("const systemPrompt = `You are a precise code reviewer. ${Date.now()}`;"),
+            fixed_ts.contains("each answer. ${Date.now()}`;"),
             "unexpected TS dynamic-prefix fix:\n{fixed_ts}"
         );
 
-        // CRITICAL SPAN-CONFLICT GUARD: on a multiline Anthropic `messages.create(system=...)`
-        // where BOTH `prompt-volatile-in-system-prompt` and `prompt-dynamic-prefix-breaks-cache`
-        // fire on the same span, `prompt-volatile-in-system-prompt` wins and emits the richer
-        // 2-block split without any conflict or skipped_manual entry.
-        let py_anthropic_overlap = r#"import anthropic
+        // Moving the value within the prompt restores nothing on models that
+        // match whole messages, or inside a marked Anthropic block.
+        let whole_message = py.replace("gpt-5.4", "gpt-5.6-sol");
+        let marked_block = r#"import anthropic
+from datetime import datetime
+client = anthropic.Anthropic()
+def ask(q, handbook):
+    return client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=1024,
+        system=[{"type": "text", "text": f"{datetime.now()} Follow it. {handbook}", "cache_control": {"type": "ephemeral"}}],
+        messages=[{"role": "user", "content": q}],
+    )
+"#;
+        for src in [whole_message.as_str(), marked_block] {
+            let findings = findings_for_rule(
+                src,
+                Language::Python,
+                "src/claude.py",
+                RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
+            );
+            assert_eq!(findings.len(), 1);
+            let out = fix_source(src, Language::Python, "src/claude.py", &findings);
+            assert_eq!(out.fixed, src);
+            assert_eq!(out.skipped_manual.len(), 1);
+        }
+
+        // Without a marker, `prompt-volatile-in-system-prompt` splits the prompt in two.
+        let unmarked = r#"import anthropic
 from datetime import datetime
 
 client = anthropic.Anthropic()
@@ -10692,92 +10827,20 @@ resp = client.messages.create(
     messages=[{"role": "user", "content": "audit"}],
 )
 "#;
-        let initial_py = run_all_rules(py_anthropic_overlap, Language::Python, "src/claude.py");
-        assert!(initial_py
-            .iter()
-            .any(|f| f.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
-        assert!(initial_py
-            .iter()
-            .any(|f| f.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
-
-        let out_py = fix_source(
-            py_anthropic_overlap,
+        let fixed = assert_round_trip(
+            unmarked,
             Language::Python,
             "src/claude.py",
-            &initial_py,
+            RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT,
         );
-        assert!(!out_py.rolled_back_on_syntax_error);
-        assert!(out_py
-            .applied_edits
-            .iter()
-            .any(|e| e.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
-        assert!(
-            !out_py
-                .applied_edits
-                .iter()
-                .any(|e| e.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE),
-            "dynamic-prefix edit must defer to prompt-volatile-in-system-prompt on same span"
-        );
-        assert!(
-            !out_py
-                .skipped_manual
-                .iter()
-                .any(|s| s.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE),
-            "deferred dynamic-prefix finding must not produce noisy skipped_manual conflict: {:?}",
-            out_py.skipped_manual
-        );
-        assert!(out_py
-            .fixed
-            .contains(r#""cache_control": {"type": "ephemeral"}"#));
-        let after_py = run_all_rules(&out_py.fixed, Language::Python, "src/claude.py");
-        assert!(!after_py
-            .iter()
-            .any(|f| f.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
-        assert!(!after_py
-            .iter()
-            .any(|f| f.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
-
-        // Same span-conflict guard in TypeScript.
-        let ts_anthropic_overlap = r#"import Anthropic from "@anthropic-ai/sdk";
-
-const client = new Anthropic();
-await client.messages.create({
-  model: "claude-sonnet-4-6",
-  max_tokens: 1024,
-  system: `${new Date().toISOString()}\nYou are a strict API reviewer.`,
-  messages: [{ role: "user", content: "review" }],
-});
-"#;
-        let initial_ts = run_all_rules(ts_anthropic_overlap, Language::Typescript, "src/claude.ts");
-        assert!(initial_ts
-            .iter()
-            .any(|f| f.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
-        assert!(initial_ts
-            .iter()
-            .any(|f| f.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
-
-        let out_ts = fix_source(
-            ts_anthropic_overlap,
-            Language::Typescript,
-            "src/claude.ts",
-            &initial_ts,
-        );
-        assert!(!out_ts.rolled_back_on_syntax_error);
-        assert!(out_ts
-            .applied_edits
-            .iter()
-            .any(|e| e.rule_id == RULE_PROMPT_VOLATILE_IN_SYSTEM_PROMPT));
-        assert!(!out_ts
-            .applied_edits
-            .iter()
-            .any(|e| e.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
-        assert!(!out_ts
-            .skipped_manual
-            .iter()
-            .any(|s| s.rule_id == RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE));
-        assert!(out_ts
-            .fixed
-            .contains(r#"cache_control: { type: "ephemeral" }"#));
+        assert!(fixed.contains(r#""cache_control": {"type": "ephemeral"}"#));
+        assert!(findings_for_rule(
+            &fixed,
+            Language::Python,
+            "src/claude.py",
+            RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE
+        )
+        .is_empty());
     }
 
     // -----------------------------------------------------------------------
@@ -10805,7 +10868,14 @@ await client.messages.create({
             (RULE_ANTHROPIC_PROMPT_CACHE_MISSING, &[]),
             (RULE_OPENAI_RESPONSES_STORE_DEFAULT, &[]),
             (RULE_MODEL_REASONING_EFFORT_HIGH, &[]),
-            (RULE_MODEL_DEPRECATED, &[]),
+            (
+                RULE_MODEL_DEPRECATED,
+                &[
+                    "gpt-4o-announced.ts",
+                    "text-davinci-002.py",
+                    "text-davinci-003.ts",
+                ],
+            ),
             (
                 RULE_LIB_ANTHROPIC_SDK_NO_CACHE_CONTROL,
                 &[
@@ -10840,7 +10910,13 @@ await client.messages.create({
             (RULE_OPENAI_WEB_SEARCH_HIGH_CONTEXT_SIZE, &[]),
             (RULE_ANTHROPIC_EFFORT_MAX_OR_HIGH, &[]),
             (RULE_OPENAI_VOLATILE_PROMPT_CACHE_KEY, &[]),
-            (RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE, &[]),
+            (
+                RULE_PROMPT_DYNAMIC_PREFIX_BREAKS_CACHE,
+                &[
+                    "04_ts_openai_whole_message_date_now.ts",
+                    "05_py_anthropic_marked_block_uuid.py",
+                ],
+            ),
         ];
 
         assert_eq!(
@@ -10898,10 +10974,10 @@ await client.messages.create({
         }
 
         assert!(
-            total_fixed >= 138,
-            "expected at least 138 fixtures fixed cleanly across all 25 autofixers, got {total_fixed}"
+            total_fixed >= 136,
+            "expected at least 136 fixtures fixed cleanly across all 25 autofixers, got {total_fixed}"
         );
-        assert_eq!(total_expected_manual, 14);
+        assert_eq!(total_expected_manual, 19);
     }
 
     #[test]

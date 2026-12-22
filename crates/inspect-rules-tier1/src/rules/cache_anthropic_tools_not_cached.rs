@@ -28,9 +28,7 @@ impl Default for CacheAnthropicToolsNotCachedRule {
 }
 
 fn is_test_fixture(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.contains("/should-detect/")
-        || path.contains("/should-not-detect/")
+    path.contains("/should-detect/") || path.contains("/should-not-detect/")
 }
 
 /// `true` if the block declares a `tools` parameter (Python `tools=`,

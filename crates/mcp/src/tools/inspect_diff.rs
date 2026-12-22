@@ -285,6 +285,8 @@ struct Input {
     only_rules: Option<Vec<String>>,
     #[serde(default)]
     exclude_rules: Option<Vec<String>>,
+    #[serde(default)]
+    experimental: bool,
 }
 
 #[derive(Serialize)]
@@ -358,6 +360,11 @@ impl Tool for InspectDiffTool {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional denylist of Tier-1 rule IDs to skip during scanning and autofix. Unknown IDs fail with a suggestion."
+                    },
+                    "experimental": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Also run the experimental rules. They point at possible savings but can be wrong; the default rules report only documented failures and charges."
                     }
                 },
                 "required": ["file_path", "proposed_content"]
@@ -382,12 +389,9 @@ impl Tool for InspectDiffTool {
 
         let only_vec = inp.only_rules.unwrap_or_default();
         let exclude_vec = inp.exclude_rules.unwrap_or_default();
-        let rule_filter = if only_vec.is_empty() && exclude_vec.is_empty() {
-            None
-        } else {
-            let parsed = RuleFilter::new(only_vec, exclude_vec).map_err(McpError::InvalidParams)?;
-            (!parsed.is_empty()).then_some(parsed)
-        };
+        let rule_filter = RuleFilter::with_options(only_vec, exclude_vec, inp.experimental)
+            .map_err(McpError::InvalidParams)?;
+        let rule_filter = (!rule_filter.is_empty()).then_some(rule_filter);
 
         let raw_ext = std::path::Path::new(&inp.file_path)
             .extension()
@@ -598,6 +602,7 @@ def run(user_msg: str):
         let scan = InspectDiffTool
             .call(json!({
                 "file_path": "src/agents/runner.py",
+                "experimental": true,
                 "proposed_content": src
             }))
             .await
@@ -623,6 +628,7 @@ def run(user_msg: str):
         let fixed = InspectDiffTool
             .call(json!({
                 "file_path": "src/agents/runner.py",
+                "experimental": true,
                 "proposed_content": src,
                 "autofix": true
             }))
@@ -677,6 +683,7 @@ export async function summarize(text: string) {
         let out = InspectDiffTool
             .call(json!({
                 "file_path": "web/src/llm/summarize.ts",
+                "experimental": true,
                 "proposed_content": src,
                 "autofix": true
             }))
@@ -739,6 +746,7 @@ def run(user_msg: str):
         let py_base = InspectDiffTool
             .call(json!({
                 "file_path": "src/ignored.py",
+                "experimental": true,
                 "proposed_content": py_unignored
             }))
             .await
@@ -771,6 +779,7 @@ def run(user_msg: str):
         let py_partial_out = InspectDiffTool
             .call(json!({
                 "file_path": "src/ignored.py",
+                "experimental": true,
                 "proposed_content": py_partial
             }))
             .await
@@ -807,6 +816,7 @@ def run(user_msg: str):
         let py_both_out = InspectDiffTool
             .call(json!({
                 "file_path": "src/ignored.py",
+                "experimental": true,
                 "proposed_content": py_both
             }))
             .await
@@ -839,6 +849,7 @@ export async function summarize(text: string) {
         let ts_base = InspectDiffTool
             .call(json!({
                 "file_path": "web/src/ignored.ts",
+                "experimental": true,
                 "proposed_content": ts_unignored
             }))
             .await
@@ -866,6 +877,7 @@ export async function summarize(text: string) {
         let ts_out = InspectDiffTool
             .call(json!({
                 "file_path": "web/src/ignored.ts",
+                "experimental": true,
                 "proposed_content": ts_src
             }))
             .await
@@ -922,6 +934,7 @@ def new_handler(user_msg: str):
         let scan = InspectDiffTool
             .call(json!({
                 "file_path": "src/handlers.py",
+                "experimental": true,
                 "original_content": original,
                 "proposed_content": proposed,
                 "changed_only": true
@@ -950,6 +963,7 @@ def new_handler(user_msg: str):
         let fixed = InspectDiffTool
             .call(json!({
                 "file_path": "src/handlers.py",
+                "experimental": true,
                 "original_content": original,
                 "proposed_content": proposed,
                 "changed_only": true,
@@ -999,6 +1013,7 @@ def ask(msg: str):
         let without_opt = InspectDiffTool
             .call(json!({
                 "file_path": "src/ask.py",
+                "experimental": true,
                 "proposed_content": src,
                 "autofix": true
             }))
@@ -1024,6 +1039,7 @@ def ask(msg: str):
         let with_opt = InspectDiffTool
             .call(json!({
                 "file_path": "src/ask.py",
+                "experimental": true,
                 "proposed_content": src,
                 "autofix": true,
                 "default_max_tokens": 1024
@@ -1057,6 +1073,7 @@ def ask(msg: str):
         assert!(InspectDiffTool
             .call(json!({
                 "file_path": "src/ask.py",
+                "experimental": true,
                 "proposed_content": src,
                 "default_max_tokens": 0
             }))
@@ -1065,6 +1082,7 @@ def ask(msg: str):
         assert!(InspectDiffTool
             .call(json!({
                 "file_path": "src/ask.py",
+                "experimental": true,
                 "proposed_content": src,
                 "default_max_tokens": 250_000
             }))
@@ -1135,6 +1153,7 @@ def run(user_msg: str):
         let only_out = InspectDiffTool
             .call(json!({
                 "file_path": "src/agents/runner.py",
+                "experimental": true,
                 "proposed_content": src,
                 "only_rules": ["output-n-greater-than-one"],
                 "autofix": true
@@ -1180,6 +1199,7 @@ def run(user_msg: str):
         let excl_out = InspectDiffTool
             .call(json!({
                 "file_path": "src/agents/runner.py",
+                "experimental": true,
                 "proposed_content": src,
                 "exclude_rules": ["model-deprecated"]
             }))
@@ -1201,6 +1221,7 @@ def run(user_msg: str):
         let bad_err = InspectDiffTool
             .call(json!({
                 "file_path": "src/agents/runner.py",
+                "experimental": true,
                 "proposed_content": src,
                 "only_rules": ["model-deprected"]
             }))
@@ -1217,6 +1238,7 @@ def run(user_msg: str):
         let empty_err = InspectDiffTool
             .call(json!({
                 "file_path": "src/agents/runner.py",
+                "experimental": true,
                 "proposed_content": src,
                 "only_rules": ["model-deprecated"],
                 "exclude_rules": ["model-deprecated"]

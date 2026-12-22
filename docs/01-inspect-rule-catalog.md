@@ -3,6 +3,25 @@
 **Status:** Brainstorm + v1 launch selection
 **Purpose:** Comprehensive catalog of every detection rule TokenTrimmer Inspect should support, organized by family, with detection logic, fix recommendations, and v1 priority tagging.
 
+## Which rules run by default
+
+A plain scan runs the ten rules below and skips test files. Each reports something a vendor documents: a request that fails, a charge, or a published key format. `corpora/FP_REPORT.md` has the measurements on real repositories.
+
+| Rule | What it reports |
+|---|---|
+| `model-deprecated` | A model that a vendor has shut down, or has given a shutdown date |
+| `openai-reasoning-deprecated-max-tokens` | `max_tokens` sent to an OpenAI model that rejects it |
+| `openai-stream-missing-include-usage` | A stream that returns no token counts, so its cost can't be recorded |
+| `cache-anthropic-ttl-order-invalid` | Cache lifetimes in an order Anthropic rejects |
+| `cache-anthropic-breakpoint-overflow` | More cache markers than Anthropic accepts |
+| `cache-anthropic-below-min-tokens` | A cache marker on text too short to be cached |
+| `cache-anthropic-prompt-cache-missing` | A long, fixed system prompt sent without caching |
+| `cache-openai-volatile-prompt-cache-key` | A cache key that is new on every request |
+| `prompt-dynamic-prefix-breaks-cache` | A value that changes on every request ahead of a long fixed prompt |
+| `config-agents-md-contains-secrets` | An API key in an agent instruction file |
+
+The other rules are experimental. They point at possible savings and are often wrong about a given call. Run them all with `--experimental` (or `experimental = true` in `.tokentrimmer/inspect.toml`), or one at a time with `--only <rule>`. `--include-tests` scans test files as well.
+
 ---
 
 ## Reading this catalog
@@ -82,9 +101,9 @@ Every rule has the following fields:
 
 ### `model-deprecated`
 - **Tier:** 1 · **Severity:** medium · **Priority:** **P0**
-- **Detect:** Use of deprecated or legacy model identifiers inside LLM calls (e.g., `gpt-3.5-turbo-0301`, `gpt-4-turbo-preview`, `gpt-4-1106-preview`, `gpt-4-0125-preview`, `gpt-4-vision-preview`, `text-davinci-003`, `claude-1.x`, `claude-2.x`, `claude-3-opus-20240229`, `claude-3-sonnet-20240229`, `claude-3-haiku-20240307`, `claude-3-5-sonnet-20240620`, `gemini-1.0-pro`, `gemini-1.5-pro-001`, `gemini-1.5-flash-001`). Ships in the Tier-1 rule pack (`all_rules()`).
-- **Why it costs:** Older models are often more expensive per quality unit and may be sunset.
-- **Fix:** Recommend current catalog equivalents (`gpt-5.4` / `gpt-5.4-mini`, `claude-sonnet-4-6` / `claude-haiku-4-5`, `gemini-3.5-flash` / `gemini-3.1-pro`).
+- **Detect:** The `model` argument of an OpenAI, Anthropic, Google, LangChain or Vercel AI SDK call names a model in the dated table in `crates/inspect-rules-tier1/src/model_retirements.rs`. IDs must match exactly. Files that point the SDK at another endpoint are skipped, because that service sets its own model lifecycle.
+- **Why it costs:** Requests to the model fail from the vendor's shutdown date. High severity once that date has passed, medium before it.
+- **Fix:** Move to the replacement in the table. `--fix` changes the name when that is enough, and leaves calls that set a parameter the new model rejects.
 
 ### `model-reasoning-effort-default-high`
 - **Tier:** 1 · **Severity:** medium · **Priority:** **P1** · **Autofix:** `--fix` supported

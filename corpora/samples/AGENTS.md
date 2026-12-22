@@ -3,8 +3,8 @@
 A short, representative agent-config file so the corpus looks like a real repo.
 
 ## Models
-- Default: `gpt-4o` for chat, `gpt-4o-mini` for lightweight classification.
-- Always set an explicit `max_tokens`.
+- Default: `gpt-6.2-sol` for reasoning, `gpt-6-luna` for chat and lightweight classification.
+- Always set an explicit output limit.
 
 ## Caching
 - Cache long Anthropic system prompts and tool schemas with `cache_control`.

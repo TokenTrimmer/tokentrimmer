@@ -5,6 +5,6 @@ deprecated_model_name = "gpt-3.5-turbo-0301"
 import openai
 client = openai.OpenAI()
 response = client.chat.completions.create(
-    model="gpt-4",
+    model="gpt-6-luna",
     messages=[{"role": "user", "content": "Hello"}]
 )

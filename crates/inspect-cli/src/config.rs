@@ -91,6 +91,10 @@ pub struct InspectConfig {
     pub default_max_tokens: Option<u32>,
     /// Optional baseline JSON path (resolved relative to repository root).
     pub baseline: Option<String>,
+    /// Run the experimental rules as well as the default ones.
+    pub experimental: Option<bool>,
+    /// Scan test files, which are skipped by default.
+    pub include_tests: Option<bool>,
 }
 
 impl InspectConfig {
@@ -123,7 +127,8 @@ impl InspectConfig {
         let only = self.only.clone().unwrap_or_default();
         let exclude = self.exclude.clone().unwrap_or_default();
         if !only.is_empty() || !exclude.is_empty() {
-            RuleFilter::new(only, exclude).map_err(|e| anyhow::anyhow!("{e}"))?;
+            RuleFilter::with_options(only, exclude, self.experimental.unwrap_or(false))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
 
         Ok(())
@@ -143,6 +148,8 @@ pub struct PathIgnore {
     root_dir: PathBuf,
     canonical_root: PathBuf,
     patterns: Vec<String>,
+    /// Scan roots under which test files are skipped; empty when tests are scanned.
+    skip_tests_under: Vec<PathBuf>,
 }
 
 impl PathIgnore {
@@ -159,18 +166,43 @@ impl PathIgnore {
             root_dir,
             canonical_root,
             patterns: cleaned,
+            skip_tests_under: Vec::new(),
         }
     }
 
-    /// Returns `true` when no ignore patterns are configured.
+    /// Also skip test files found while walking `scan_paths`. A file or test
+    /// folder that `scan_paths` names directly is still scanned.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
+    pub fn skipping_tests_under(mut self, scan_paths: &[PathBuf]) -> Self {
+        self.skip_tests_under = scan_paths
+            .iter()
+            .map(|p| canonicalize_best_effort(p))
+            .filter(|p| p.is_dir() && !p.file_name().is_some_and(is_test_dir_name))
+            .collect();
+        self
     }
 
-    /// Returns `true` when `file` matches any configured ignore glob pattern.
+    /// Returns `true` when nothing is ignored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty() && self.skip_tests_under.is_empty()
+    }
+
+    /// Returns `true` when `file` matches a configured ignore glob pattern, or
+    /// is a test file under a root where tests are skipped.
     #[must_use]
     pub fn is_ignored(&self, file: &Path) -> bool {
+        if !self.skip_tests_under.is_empty() {
+            let canonical = canonicalize_best_effort(file);
+            let is_test = self
+                .skip_tests_under
+                .iter()
+                .filter_map(|root| canonical.strip_prefix(root).ok())
+                .any(is_test_path);
+            if is_test {
+                return true;
+            }
+        }
         if self.patterns.is_empty() {
             return false;
         }
@@ -181,7 +213,7 @@ impl PathIgnore {
     /// Filter out all findings whose file matches any configured ignore glob.
     #[must_use]
     pub fn filter_findings(&self, findings: Vec<Finding>) -> Vec<Finding> {
-        if self.patterns.is_empty() {
+        if self.is_empty() {
             return findings;
         }
         findings
@@ -219,6 +251,61 @@ impl PathIgnore {
     }
 }
 
+fn is_test_dir_name(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "test"
+                | "tests"
+                | "__tests__"
+                | "__mocks__"
+                | "__fixtures__"
+                | "fixtures"
+                | "testdata"
+                | "e2e"
+        )
+    )
+}
+
+/// `true` when a path relative to the scan root is test code, by the folder and
+/// file names pytest, Jest, Vitest and Playwright use.
+#[must_use]
+pub fn is_test_path(relative: &Path) -> bool {
+    let Some(file) = relative.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    // Agent instruction files are live wherever they sit: a key in
+    // `tests/CLAUDE.md` is as exposed as one in the root.
+    if [".md", ".mdc", ".cursorrules"]
+        .iter()
+        .any(|ext| file.ends_with(ext))
+    {
+        return false;
+    }
+    let in_test_dir = relative
+        .parent()
+        .is_some_and(|dir| dir.iter().any(is_test_dir_name));
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    in_test_dir
+        || file == "conftest.py"
+        || (file.ends_with(".py") && (stem.starts_with("test_") || stem.ends_with("_test")))
+        // `-d` marks type tests, which never run.
+        || [".test", ".spec", ".test-d", ".spec-d"]
+            .iter()
+            .any(|suffix| stem.ends_with(suffix))
+}
+
+/// Scan `root` with `engine`, leaving out findings in test code.
+#[must_use]
+pub fn scan_outside_tests(engine: &tt_inspect_core::Engine, root: &Path) -> Vec<Finding> {
+    let mut findings = engine.scan(root);
+    findings.retain(|f| {
+        let file = Path::new(&f.file);
+        !is_test_path(file.strip_prefix(root).unwrap_or(file))
+    });
+    findings
+}
+
 /// A validated, loaded `.tokentrimmer/inspect.toml` together with its location
 /// and logical repository root.
 #[derive(Debug, Clone)]
@@ -247,16 +334,13 @@ impl LoadedInspectConfig {
         })
     }
 
-    /// Build a [`RuleFilter`] if `only` or `exclude` is configured.
+    /// Build a [`RuleFilter`] unless the config asks for the default rules.
     pub fn rule_filter(&self) -> anyhow::Result<Option<RuleFilter>> {
-        let only = self.config.only.clone().unwrap_or_default();
-        let exclude = self.config.exclude.clone().unwrap_or_default();
-        if only.is_empty() && exclude.is_empty() {
-            Ok(None)
-        } else {
-            let filter = RuleFilter::new(only, exclude).map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(Some(filter))
-        }
+        build_rule_filter(
+            self.config.only.clone().unwrap_or_default(),
+            self.config.exclude.clone().unwrap_or_default(),
+            self.config.experimental.unwrap_or(false),
+        )
     }
 
     /// Build a [`PathIgnore`] matcher if `ignore_paths` is non-empty.
@@ -281,6 +365,16 @@ impl LoadedInspectConfig {
             Some(self.root_dir.join(p))
         }
     }
+}
+
+fn build_rule_filter(
+    only: Vec<String>,
+    exclude: Vec<String>,
+    experimental: bool,
+) -> anyhow::Result<Option<RuleFilter>> {
+    let filter = RuleFilter::with_options(only, exclude, experimental)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok((!filter.is_empty()).then_some(filter))
 }
 
 /// Walk up from `start` (or its parent if `start` is a file) looking for
@@ -344,9 +438,21 @@ pub fn load_for_paths(
     }
 }
 
+/// What a scan covers beyond the defaults (`--experimental`, `--include-tests`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanScope {
+    /// Run the experimental rules as well as the default ones.
+    pub experimental: bool,
+    /// Scan test files, which are skipped by default.
+    pub include_tests: bool,
+}
+
 /// CLI flag overrides passed into [`resolve_settings`].
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides<'a> {
+    pub scope: ScanScope,
+    /// Paths being scanned; test files are skipped relative to these.
+    pub scan_paths: &'a [PathBuf],
     pub fail_on: Option<&'a str>,
     pub only: &'a [String],
     pub exclude: &'a [String],
@@ -397,11 +503,8 @@ pub fn resolve_settings(
             cfg.and_then(|c| c.exclude.clone()).unwrap_or_default(),
         )
     };
-    let rule_filter = if only.is_empty() && exclude.is_empty() {
-        None
-    } else {
-        Some(RuleFilter::new(only, exclude).map_err(|e| anyhow::anyhow!("{e}"))?)
-    };
+    let experimental = cli.scope.experimental || cfg.and_then(|c| c.experimental).unwrap_or(false);
+    let rule_filter = build_rule_filter(only, exclude, experimental)?;
 
     // 3. default_max_tokens: CLI > config
     let default_max_tokens = cli
@@ -417,8 +520,15 @@ pub fn resolve_settings(
         loaded.and_then(LoadedInspectConfig::resolve_baseline_path)
     };
 
-    // 5. ignore_paths from config (disabled via `--no-config` since `loaded` is `None`).
-    let path_ignore = loaded.and_then(LoadedInspectConfig::path_ignore);
+    // 5. ignore_paths from config (disabled via `--no-config` since `loaded` is
+    //    `None`), plus test files unless they were asked for.
+    let mut path_ignore = loaded.and_then(LoadedInspectConfig::path_ignore);
+    let include_tests =
+        cli.scope.include_tests || cfg.and_then(|c| c.include_tests).unwrap_or(false);
+    if !include_tests {
+        let base = path_ignore.unwrap_or_else(|| PathIgnore::new(PathBuf::from("."), Vec::new()));
+        path_ignore = Some(base.skipping_tests_under(cli.scan_paths)).filter(|p| !p.is_empty());
+    }
 
     Ok(ResolvedInspectSettings {
         fail_on,
@@ -501,6 +611,33 @@ fn normalize_rel_slash(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_paths_follow_the_common_test_runners() {
+        for path in [
+            "tests/client.py",
+            "sdk/test/client.ts",
+            "src/__tests__/client.ts",
+            "src/test_client.py",
+            "src/client_test.py",
+            "src/client.test.ts",
+            "src/client.spec.tsx",
+            "src/client.test-d.ts",
+            "src/conftest.py",
+        ] {
+            assert!(is_test_path(Path::new(path)), "{path} is test code");
+        }
+        for path in [
+            "src/index.ts",
+            "examples/cost.py",
+            "src/latest.py",
+            "src/contest/entry.py",
+            "src/testing_plan.py",
+            "tests/CLAUDE.md",
+        ] {
+            assert!(!is_test_path(Path::new(path)), "{path} is not test code");
+        }
+    }
 
     #[test]
     fn parse_valid_config_with_all_fields() {
@@ -693,6 +830,8 @@ baseline = ".tokentrimmer/base.json"
         let cli_only = vec!["output-n-greater-than-one".to_string()];
         let cli_baseline = PathBuf::from("/tmp/explicit-base.json");
         let overrides = CliOverrides {
+            scope: ScanScope::default(),
+            scan_paths: &[],
             fail_on: Some("low"),
             only: &cli_only,
             exclude: &[],

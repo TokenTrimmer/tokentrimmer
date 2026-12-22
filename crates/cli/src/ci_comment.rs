@@ -6,6 +6,7 @@
 //! 3. Actionable route suggestions to optimize PR spend before merging.
 
 use serde::{Deserialize, Serialize};
+use tt_inspect_core::output::escape_markdown_cell;
 use tt_inspect_core::Finding;
 
 use crate::cost_diff::{self, CostDiffReport, CostProfile};
@@ -85,7 +86,11 @@ pub fn generate_pr_comment(
         for f in findings {
             out.push_str(&format!(
                 "| `{}` | `{:?}` | `{}` | {} | {} |\n",
-                f.rule_id, f.severity, f.file, f.line, f.message
+                f.rule_id,
+                f.severity,
+                escape_markdown_cell(&f.file.replace('`', "")),
+                f.line,
+                escape_markdown_cell(&f.message)
             ));
         }
         out.push('\n');
@@ -202,10 +207,11 @@ pub fn run_ci_comment(opts: CiCommentOpts) -> anyhow::Result<()> {
 
     // 3. Tier-1 findings scan over the scoped path.
     let mut engine = tt_inspect_core::Engine::new();
-    for rule in tt_inspect_rules_tier1::all_rules() {
+    for rule in tt_inspect_rules_tier1::default_rules() {
         engine.add_rule(rule);
     }
-    let findings = engine.scan(std::path::Path::new(&opts.path));
+    let findings =
+        tt_inspect_cli::config::scan_outside_tests(&engine, std::path::Path::new(&opts.path));
 
     // 4. Render + print (stdout is the machine-readable surface for CI).
     let config = CiCommentConfig {

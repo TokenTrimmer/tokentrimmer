@@ -610,7 +610,8 @@ fn mcp_zero_key_local_mode_serves_offline_tools_and_guards_remote_tools() {
                     "arguments":{
                         "file_path":"src/demo.py",
                         "proposed_content":"from openai import OpenAI\nclient = OpenAI()\nclient.chat.completions.create(model='gpt-5.4', n=3, max_completion_tokens=100, messages=[])\n",
-                        "autofix": true
+                        "autofix": true,
+                        "experimental": true
                     }
                 }
             }),

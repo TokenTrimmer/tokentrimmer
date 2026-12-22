@@ -42,7 +42,12 @@ resp = client.chat.completions.create(
     // Dry-run emits unified diff without modifying disk.
     let (ok_dry, stdout_dry, stderr_dry) = run_tt(
         home.path(),
-        &["inspect", src.to_str().unwrap(), "--fix-dry-run"],
+        &[
+            "inspect",
+            src.to_str().unwrap(),
+            "--experimental",
+            "--fix-dry-run",
+        ],
     );
     assert!(ok_dry, "tt inspect --fix-dry-run failed:\n{stderr_dry}");
     assert!(stdout_dry.contains("prompt_cache_key=\"triage-v1\""));
@@ -56,6 +61,7 @@ resp = client.chat.completions.create(
         &[
             "inspect",
             src.to_str().unwrap(),
+            "--experimental",
             "--fix",
             "--fail-on",
             "low",

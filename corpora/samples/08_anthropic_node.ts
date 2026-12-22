@@ -6,8 +6,7 @@ export async function review(diff: string) {
   return client.messages.create({
     model: "claude-sonnet-4-6",
     max_tokens: 1024,
-    system: [{ type: "text", text: "You are a senior code reviewer.",
-               cache_control: { type: "ephemeral" } }],
+    system: "You are a senior code reviewer.",
     messages: [{ role: "user", content: `Review this diff:\n${diff}` }],
   });
 }

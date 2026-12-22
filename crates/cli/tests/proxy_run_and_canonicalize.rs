@@ -284,6 +284,7 @@ resp = client.chat.completions.create(
     std::fs::write(
         tmp.path().join(".tokentrimmer/inspect.toml"),
         r#"
+experimental = true
 exclude = ["model-deprecated"]
 ignore_paths = ["ignored/**"]
 fail_on = "none"
