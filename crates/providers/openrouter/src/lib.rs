@@ -10,10 +10,11 @@
 //!
 //! # BYOK fee
 //!
-//! OpenRouter charges a 5% BYOK (Bring Your Own Key) fee on top of the
-//! underlying model cost. This is stored in [`CompatConfig::fee_multiplier`]
-//! as `1.05`. The fee is **not** applied at request time; the billing layer in
-//! `tt-core` applies it when computing the final USD charge for the dashboard.
+//! The 5% marginal BYOK rate is a conservative reservation assumption, not a
+//! per-request invoice. An account may have unused free monthly allowance.
+//! Request-time estimates cannot see account-wide usage (including other clients).
+//! Use [`standard_byok_fee_cents`] on monthly list-price totals for a scenario;
+//! do not add it on top of an estimate already multiplied by 1.05.
 //!
 //! # Dynamic model list
 //!
@@ -61,10 +62,31 @@ pub use dynamic::DynamicCatalog;
 
 const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
-/// 5% BYOK fee applied on top of the underlying model cost.
-///
-/// Stored in [`CompatConfig::fee_multiplier`]; applied by the billing layer,
-/// not at request time. See the module-level documentation for details.
+/// Standard BYOK scenario only (https://openrouter.ai/pricing, Dec 2026).
+/// Incremental monthly fee in cents relative to other account usage. Round
+/// each account total once, half up. Missing account usage stays unknown.
+pub fn standard_byok_fee_cents(list_cents: u64, other_cents: Option<u64>) -> Option<u64> {
+    let fee = |total: u64| (total.saturating_sub(2_500_000) + 10) / 20;
+    let other = other_cents?;
+    Some(fee(other.checked_add(list_cents)?) - fee(other))
+}
+
+#[test]
+fn monthly_fee_crosses_the_allowance_only_once() {
+    assert_eq!(standard_byok_fee_cents(500_000, Some(0)), Some(0));
+    assert_eq!(
+        standard_byok_fee_cents(500_000, Some(2_400_000)),
+        Some(20_000)
+    );
+    assert_eq!(
+        standard_byok_fee_cents(500_000, Some(3_000_000)),
+        Some(25_000)
+    );
+    assert_eq!(standard_byok_fee_cents(500_000, None), None);
+    assert_eq!(standard_byok_fee_cents(500_000, Some(u64::MAX)), None);
+}
+
+/// Marginal rate for conservative request-time reservations and estimates.
 const BYOK_FEE_MULTIPLIER: f64 = 1.05;
 
 /// Error fetching/parsing the dynamic `GET /models` catalogue.
@@ -118,7 +140,7 @@ impl OpenRouterProvider {
         Self::build(client_cfg, false)
     }
 
-    /// The BYOK fee multiplier for this adapter (always `1.05`).
+    /// Conservative BYOK multiplier (always `1.05`, not an invoice rate).
     ///
     /// Exposed so the billing layer can retrieve it without accessing private
     /// fields. See [`CompatConfig::fee_multiplier`] for semantics.

@@ -22,7 +22,7 @@ Alpha. The open-source core is implemented and tested: the Gateway (routing, L1/
 
 Two things to know up front, so you don't find out the hard way:
 
-- **Rust crates are on crates.io; Python/npm packages are not yet.** `cargo install tt-cli` works, and the Rust SDK is published as [`tokentrimmer-client`](https://crates.io/crates/tokentrimmer-client) (the code still imports as `tt_client`; the crates.io name `tt-client` belongs to an unrelated project). The Python and TypeScript SDKs are not on PyPI/npm yet — install those from git.
+- **Rust crates are on crates.io; Python/npm packages are not yet.** The older `tt-cli` 0.1.0 release lacks the session wrapper and budget flags (use the pinned build below), and the Rust SDK is published as [`tokentrimmer-client`](https://crates.io/crates/tokentrimmer-client) (the code still imports as `tt_client`; the crates.io name `tt-client` belongs to an unrelated project). The Python and TypeScript SDKs are not on PyPI/npm yet — install those from git.
 - **OpenAI compatibility is endpoint-scoped, not blanket.** "Point your OpenAI SDK at TokenTrimmer" works fully for chat completions, embeddings, and models. For Responses API (partial), audio, images, and other endpoints, see the [compatibility matrix](COMPATIBILITY.md) for exactly what is and isn't supported.
 - **The hosted gateway is not live.** Self-hosting is the supported path today.
 
@@ -47,14 +47,18 @@ docker run -p 8080:8080 \
 Or install the `tt` binary directly:
 
 ```bash
-cargo install --locked tt-cli
+cargo install --locked --git https://github.com/TokenTrimmer/tokentrimmer --rev ffb7738ef3e86a7852c0f2de303e700fd89c5d52 tt-cli
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+tt --version && tt proxy run --help
 
 # Scan a codebase for token waste
 tt inspect ./my-project --fail-on=high
 
-# Standalone `tt-inspect`: AST-safe autofix preview/apply, reports, badges & pre-commit
-tt-inspect ./my-project --fix-dry-run          # unified diff preview (12 AST-safe autofixers)
-tt-inspect ./my-project --fix                  # apply fixes in place (+ optional --default-max-tokens 1024)
+# Standalone `tt-inspect` is a separate install. Start with read-only checks.
+cargo install --locked --git https://github.com/TokenTrimmer/tokentrimmer --rev ffb7738ef3e86a7852c0f2de303e700fd89c5d52 tt-inspect-cli
+tt-inspect ./my-project --format markdown --fail-on none
+tt-inspect ./my-project --fix-dry-run --fail-on none
+# Optional, after reviewing the diff: tt-inspect ./my-project --fix
 tt-inspect ./my-project --format html > audit.html   # self-contained dark HTML audit report
 tt-inspect ./my-project --format badge > badge.json  # Shields.io Endpoint Schema JSON
 tt-inspect ./my-project --format svg > badge.svg     # inline SVG status badge

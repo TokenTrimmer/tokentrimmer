@@ -84,3 +84,4 @@ read individual archives directly.
 - 2026-09-15T01:27:07Z · task=`c05-d4-signed-money` · branch=`main` · diff="none" → [archive](sessions/2026-09-15T01-27-07Z-c05-d4-signed-money.md)
 - 2026-09-15T01:31:38Z · task=`c05-d4-complete` · branch=`main` · diff="none" → [archive](sessions/2026-09-15T01-31-38Z-c05-d4-complete.md)
 - 2026-09-15T02:33:32Z · task=`data-retention-disclosure` · branch=`main` · diff="none" → [archive](sessions/2026-09-15T02-33-32Z-data-retention-disclosure.md)
+- 2026-12-21T22:32:26Z · task=`governance-backlog-closed` · branch=`review/trust-and-activation-2026-12` · diff=" 14 files changed, 128 insertions(+), 72 deletions(-)" → [archive](sessions/2026-12-21T22-32-26Z-governance-backlog-closed.md)

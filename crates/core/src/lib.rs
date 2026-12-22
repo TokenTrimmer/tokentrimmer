@@ -25,6 +25,7 @@ pub mod route_autopause;
 pub mod route_savings;
 pub mod routes;
 pub mod server;
+pub mod settled_volume;
 pub(crate) mod shaping;
 pub mod single_flight;
 pub mod spend;

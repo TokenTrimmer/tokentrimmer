@@ -298,12 +298,7 @@ pub async fn middleware(
         }
     }
 
-    // Pre-flight budget gate for identified orgs. Anonymous/dev requests
-    // (no org_id) and the sandbox path are not metered.
-    //
-    // When `tier_resolver` is wired, we use per-org resolved limits via
-    // `dynamic_budget`; otherwise we fall back to the global `budget`
-    // enforcer (if any). This preserves today's dev/no-pool behaviour.
+    // Sandbox and anonymous local requests do not have a metered org.
     let mut spend_remaining: Option<f64> = None;
     // CO-4: did the auth pre-flight allow an at-breach PauseShadow org's
     // request? `complete_once` reads `ctx.skip_shadow` to skip the panel/shadow
@@ -312,11 +307,8 @@ pub async fn middleware(
     let mut breach_policy: Option<crate::budget::BreachPolicy> = None;
     if let Some(org) = org_id {
         let decision = if let Some(resolver) = state.tier_resolver.as_ref() {
-            // Tier-aware path: resolve org limits AND the per-key cap (P2), then
-            // check against the per-org + per-key dynamic accumulators. The
-            // per-key cap is the tighter-of-org-and-key ceiling, scoped to this
-            // key (fail-open on resolver error; the per-key read is fail-soft to
-            // an empty cap — a missing cap never adds enforcement).
+            // Local rate/spend checks and org/key volume. The optional shared
+            // guard below independently rechecks volume against fresh caps.
             let resolved = resolve_or_free(resolver.as_ref(), org).await;
             // CO-4: capture the breach policy so the Allow arm below can flag an
             // at-breach PauseShadow org for the complete_once shadow-skip.
@@ -344,6 +336,11 @@ pub async fn middleware(
             }
         };
 
+        let Ok(decision) = state.check_shared_volume(org, api_key_id, decision).await else {
+            tracing::warn!("shared request counts unavailable; refusing admission");
+            return Ok((axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": {"type":"request_quota_unavailable", "message":"Request quota temporarily unavailable."}}))).into_response());
+        };
         match decision {
             BudgetDecision::Allow {
                 spend_remaining_usd,
@@ -535,6 +532,8 @@ mod tests {
     //! (d) Within the positive TTL, a revoked key is still accepted
     //!     (documented staleness). After eviction / TTL expiry the key is
     //!     re-verified and the revocation is surfaced as 401.
+
+    mod settled_volume;
 
     use std::collections::HashMap;
     use std::sync::{

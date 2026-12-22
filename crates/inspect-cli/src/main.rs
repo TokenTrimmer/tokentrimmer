@@ -35,6 +35,7 @@ use tt_inspect_core::Severity;
 #[command(
     name = "tt-inspect",
     version,
+    long_version = tt_inspect_cli::review::identity(),
     about = "Scan codebases for LLM token waste and gate PRs on projected model cost diffs.",
     after_help = "Subcommands:\n  tt-inspect lsp               Start the real-time IDE Language Server (JSON-RPC 2.0 over stdio)\n  tt-inspect init [OPTIONS]    Scaffold .tokentrimmer/inspect.toml, .tokentrimmer/budgets.toml, GitHub Actions workflow, and optional .pre-commit-config.yaml\n  tt-inspect inspect [PATH...] Alias for `tt-inspect [PATH...]` (drop-in parity with `tt inspect`)"
 )]
@@ -56,7 +57,8 @@ struct Args {
 
     /// Output format for rule findings: `markdown` / `md` (default), `json`,
     /// `sarif`, `html`, `badge` (Shields.io endpoint JSON), `svg`,
-    /// `github` / `gha` (GitHub Actions annotations), or `compact`.
+    /// `github` / `gha` (GitHub Actions annotations), `compact`, or
+    /// `review` (local, source-free JSON counts only; no upload).
     #[arg(long)]
     format: Option<String>,
 
@@ -389,6 +391,7 @@ enum OutputFormat {
     Svg,
     Github,
     Compact,
+    Review,
 }
 
 fn output_format_for(output: Option<&str>) -> OutputFormat {
@@ -415,8 +418,9 @@ fn inspect_output_format(
             "svg" => Ok(OutputFormat::Svg),
             "github" | "gha" => Ok(OutputFormat::Github),
             "compact" => Ok(OutputFormat::Compact),
+            "review" => Ok(OutputFormat::Review),
             other => anyhow::bail!(
-                "unknown --format '{other}' (expected: md, json, sarif, html, badge, svg, github, compact)"
+                "unknown --format '{other}' (expected: md, json, sarif, html, badge, svg, github, compact, review)"
             ),
         },
         None => Ok(output_format_for(output)),
@@ -480,6 +484,10 @@ fn run_inspect(
     let resolved = resolve_paths(paths);
     let path_bufs: Vec<PathBuf> = resolved.iter().map(PathBuf::from).collect();
     let out_format = inspect_output_format(format, output)?;
+
+    if out_format == OutputFormat::Review && (fix || fix_dry_run || write_baseline.is_some()) {
+        anyhow::bail!("--format review is scan-only; remove fix or baseline-write options");
+    }
 
     // Fail-closed: load & validate `.tokentrimmer/inspect.toml` (or explicit --config)
     // before scanning, autofixing, or loading baselines.
@@ -592,6 +600,7 @@ fn run_inspect(
         scanned_findings
     };
     let formatted = match out_format {
+        OutputFormat::Review => tt_inspect_cli::review::format_review(&findings)?,
         OutputFormat::Json => tt_inspect_core::output::format_json(&findings),
         OutputFormat::Sarif => tt_inspect_core::output::format_sarif(&findings),
         OutputFormat::Html => tt_inspect_core::output::format_html(&findings),
@@ -659,6 +668,9 @@ fn run_cost_diff(
 ) -> anyhow::Result<()> {
     let resolved = resolve_paths(paths);
     let out_format = inspect_output_format(format, output)?;
+    if out_format == OutputFormat::Review {
+        anyhow::bail!("--format review does not support --cost-diff");
+    }
     let mut git_args = vec!["diff".to_string(), base.to_string(), "--".to_string()];
     git_args.extend(resolved.iter().cloned());
 
@@ -696,6 +708,7 @@ fn run_cost_diff(
     };
 
     let formatted = match out_format {
+        OutputFormat::Review => anyhow::bail!("review is a rule-scan format"),
         OutputFormat::Json => serde_json::to_string_pretty(&report)
             .unwrap_or_else(|e| format!("{{\"error\":\"serialize: {e}\"}}")),
         OutputFormat::Markdown

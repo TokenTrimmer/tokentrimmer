@@ -55,6 +55,9 @@ This file is the human-curated counterpart to `.claude/INDEX.md` (auto-generated
 
 | If you're doing | Read |
 |---|---|
+| Experimental cross-replica settled requests | `crates/core/src/settled_volume.rs`, `crates/core/src/middleware/auth/tests/settled_volume.rs`, `scripts/settled-volume.sql` | `TT_EXPERIMENTAL_SETTLED_VOLUME=1` adds a fresh shared guard, not a reservation. Disposable hosted-schema exercises only. |
+| Native scanner release identity and clean-home smoke | `.github/workflows/release-inspect-bin.yml`, `scripts/check-inspect-archive.sh` | Run against a trusted native archive with its expected build SHA. |
+| CI review export | `crates/inspect-cli/src/review.rs`, `crates/inspect-cli/src/main.rs` | `--format review` emits registered IDs and counts, not raw findings. |
 | Writing a rule | `docs/01-inspect-rule-catalog.md` (full rule list), `crates/inspect-core/src/lib.rs` (Rule trait + Finding type) |
 | Authoring tree-sitter queries | `crates/inspect-core/src/lib.rs` + tree-sitter parser crates declared in workspace |
 | Fixtures | `crates/inspect-rules-tier1/tests/rules/<rule_id>/{should-detect,should-not-detect}/` (TBD per rule) |

@@ -22,7 +22,9 @@ export ANTHROPIC_BASE_URL=http://localhost:31415
 export OPENAI_BASE_URL=http://localhost:31415
 ```
 
-Current Codex CLI requires streamed `/v1/responses`; this listener does not expose that endpoint. Run Codex directly rather than pointing it at `tt proxy`.
+The local listener accepts `POST /v1/responses`, including streaming. Check the client actually uses the configured endpoint before relying on it. Hosted support for state, tools and streaming differs; check [compatibility](../COMPATIBILITY.md) and keep unsupported calls direct.
+
+For the session wrapper install the pinned full CLI in [README](../README.md), not the standalone scanner or the older 0.1.0 crate. Run `tt proxy run --help` first. With `--budget 5 --enforce-budget`, new proxied calls receive HTTP 402 once **recorded** spend reaches $5. A crossing call, concurrent work, unknown rates or calls bypassing the listener can exceed $5. Bypass mode still sends inference to your provider.
 
 ## Mode and credential contract
 

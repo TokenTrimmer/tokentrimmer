@@ -34,6 +34,13 @@ jobs:
             target: x86_64-apple-darwin
             archive: tt-inspect-darwin-x86_64.tar.gz
     steps:
+      - name: Require the requested release tag to be the build ref
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$TAG" =~ ^inspect-v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]]
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -48,6 +55,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: ${{ matrix.archive }}
+          TT_BUILD_REV: ${{ github.sha }}
         run: |
           set -euo pipefail
           rustup target add "$TARGET"
@@ -58,6 +66,10 @@ jobs:
           else
             shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
           fi
+
+      - name: Smoke-test native archive in a clean home
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: sh scripts/check-inspect-archive.sh "${{ matrix.archive }}" "$GITHUB_SHA"
 
       - name: Upload release archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -100,6 +112,6 @@ jobs:
             gh release upload "$TAG" --repo "$REPO" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" --repo "$REPO" dist/*.tar.gz dist/SHA256SUMS.txt \
-              --title "tt-inspect $TAG" \
+              --verify-tag --title "tt-inspect $TAG" \
               --notes "Prebuilt lightweight \`tt-inspect\` binaries (zero gateway/DB/TLS deps) for fast CI PR cost-gating and SARIF static analysis."
           fi

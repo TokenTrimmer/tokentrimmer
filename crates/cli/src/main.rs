@@ -7,6 +7,7 @@ use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 mod audit;
+mod gateway_budgets;
 use audit::AuditAction;
 mod repo_context;
 
@@ -3121,22 +3122,7 @@ async fn run_gateway(config: tt_config::Config) -> anyhow::Result<()> {
     if let Some(pool) = db_pool.as_ref() {
         state = state.with_db_pool(pool.clone());
     }
-    if let Some(pool) = db_pool.as_ref() {
-        match tt_core::PostgresBudgetReservationStore::detect(pool.clone())
-            .await
-            .context("detect durable budget reservation schema")?
-        {
-            Some(store) => {
-                state = state.with_budget_reservation_store(Arc::new(store));
-                tracing::info!(
-                    "durable cross-replica USD budget reservations enabled for capped callers"
-                );
-            }
-            None => tracing::warn!(
-                "cloud budget-cap tables are absent; durable USD reservations are disabled"
-            ),
-        }
-    }
+    state = gateway_budgets::configure(state, db_pool.as_ref()).await?;
 
     // Surface a stale embedded pricing catalog (the dormant freshness signal).
     const PRICING_STALE_DAYS: i64 = 90;

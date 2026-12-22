@@ -13,6 +13,7 @@ use tt_telemetry::{
     body_capture::BodyCaptureWriter, panel_legs::PanelLegWriter, request_logs::RequestLogWriter,
 };
 
+mod budgets;
 use crate::budget::{BudgetEnforcer, DynamicBudgetEnforcer};
 use crate::budget_reservation::BudgetReservationStore;
 use crate::failover::CircuitBreaker;
@@ -226,6 +227,8 @@ pub struct AppState {
     /// covers type-erased chat/stream/embedding calls; direct batch methods use
     /// this same handle to fail closed when their input cannot be priced.
     pub budget_reservation_store: Option<Arc<dyn BudgetReservationStore>>,
+    /// Experimental second admission check against shared settled request counts.
+    pub settled_volume: Option<crate::settled_volume::SettledVolume>,
     /// Optional per-org subscription tier resolver. When `Some`, the auth
     /// middleware resolves the org's effective tier, stamps
     /// `ApiKeyContext.tier`, and uses the resolved [`BudgetLimits`] for the
@@ -414,6 +417,7 @@ impl AppState {
             dogfood_bind_is_loopback: false,
             budget: None,
             budget_reservation_store: None,
+            settled_volume: None,
             tier_resolver: None,
             dynamic_budget: Arc::new(DynamicBudgetEnforcer::new()),
             // Reads `TT_BREAKER_FAILURE_THRESHOLD` / `TT_BREAKER_COOLDOWN_SECS`
@@ -967,18 +971,6 @@ impl AppState {
     pub fn with_tier_resolver(mut self, resolver: Arc<dyn TierResolver>) -> Self {
         self.tier_resolver = Some(resolver);
         self
-    }
-
-    /// The enforcer realized spend must be recorded into — the SAME selection the
-    /// auth pre-flight budget check uses, so `monthly_cap_usd` actually trips.
-    pub fn spend_sink(&self) -> crate::budget::SpendSink {
-        if self.tier_resolver.is_some() {
-            crate::budget::SpendSink::Dynamic(self.dynamic_budget.clone())
-        } else if let Some(b) = self.budget.as_ref() {
-            crate::budget::SpendSink::Global(b.clone())
-        } else {
-            crate::budget::SpendSink::None
-        }
     }
 }
 

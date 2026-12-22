@@ -386,7 +386,7 @@ resp = client.chat.completions.create(
 print(resp.tt.cost_usd, resp.tt.cache, resp.tt.trace_id)
 ```
 
-**TypeScript** (package `@tokentrimmer/client`; `openai ^6.45.0` is a **peer dependency** — install it alongside: `npm i @tokentrimmer/client openai`):
+**TypeScript** (package `@tokentrimmer/client`; `openai ^6.45.0` is a **peer dependency** — install it alongside: `npm install /path/to/clone/sdk-typescript 'openai@^6.45.0'` after the local build above):
 
 ```ts
 import { TokenTrimmer } from '@tokentrimmer/client';

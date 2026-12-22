@@ -13,3 +13,4 @@ pub mod git_diff;
 pub mod init;
 pub mod lsp;
 pub mod pricing;
+pub mod review;

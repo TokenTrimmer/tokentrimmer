@@ -21,6 +21,13 @@ const PROVIDER_ORDER: [&str; 7] = [
 
 const PRICING_TOML: &str = include_str!("../../shared/data/pricing.toml");
 
+/// Stable FNV-1a inventory ID for comparing embedded catalog builds, not an authenticity check.
+pub(crate) fn catalog_id() -> u64 {
+    PRICING_TOML.bytes().fold(0xcbf29ce484222325, |id, b| {
+        (id ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct LookupHit {
     pub provider: &'static str,
