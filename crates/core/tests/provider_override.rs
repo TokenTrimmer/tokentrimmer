@@ -1,5 +1,7 @@
 //! `X-TokenTrimmer-Provider` pins the dispatch provider for one request.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -175,7 +177,9 @@ async fn harness(with_cred_store: bool) -> Harness {
     let key = issue_key(&raw, org).await;
     let key_store: Arc<dyn KeyStore> = Arc::new(raw);
 
-    let mut state = AppState::new(registry).with_key_store(key_store);
+    let mut state = AppState::new(registry)
+        .with_key_store(key_store)
+        .with_credential_store(common::provider_keys());
     if with_cred_store {
         state = state.with_credential_store(Arc::new(InMemoryProviderCredentialStore::new()));
     }

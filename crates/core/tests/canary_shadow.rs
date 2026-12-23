@@ -15,6 +15,8 @@
 //! `shadow-model`) records the per-call model + a distinguishable response body,
 //! mirroring `flex_route.rs` / `route_rewrite.rs`.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -229,6 +231,7 @@ async fn app_with_route(
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_request_log_writer(log_writer.clone() as Arc<dyn RequestLogWriter>),
     );

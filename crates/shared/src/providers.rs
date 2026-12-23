@@ -93,14 +93,22 @@ pub fn azure_deployment(model: &str) -> Option<&str> {
     model.strip_prefix("azure/").filter(|rest| !rest.is_empty())
 }
 
+const LOCAL_BACKENDS: [&str; 7] = [
+    "ollama", "vllm", "lmstudio", "llamacpp", "mlx", "tgi", "sglang",
+];
+
+/// Whether `provider_id` is a server the operator runs, such as Ollama. These
+/// work without a key.
+pub fn is_local_provider(provider_id: &str) -> bool {
+    provider_id == "local" || LOCAL_BACKENDS.contains(&provider_id)
+}
+
 /// If `model` is a local-backend-prefixed id (`ollama/…`, `vllm/…`,
 /// `lmstudio/…`) with a non-empty model name, return the backend id; else None.
 /// Single source of truth for local routing — used by the registry resolver,
 /// the same-provider exemption, and `LocalProvider`'s prefix strip.
 pub fn local_backend(model: &str) -> Option<&'static str> {
-    for id in [
-        "ollama", "vllm", "lmstudio", "llamacpp", "mlx", "tgi", "sglang",
-    ] {
+    for id in LOCAL_BACKENDS {
         if let Some(rest) = model.strip_prefix(id).and_then(|r| r.strip_prefix('/')) {
             if !rest.is_empty() {
                 return Some(id);
@@ -217,5 +225,13 @@ mod tests {
         assert_eq!(local_backend("ollama/"), None);
         assert_eq!(local_backend("gpt-4o"), None);
         assert_eq!(local_backend(""), None);
+    }
+
+    #[test]
+    fn local_providers_are_recognized_by_id() {
+        assert!(is_local_provider("ollama"));
+        assert!(is_local_provider("local"));
+        assert!(!is_local_provider("openai"));
+        assert!(!is_local_provider("ollama/llama3.1:8b"));
     }
 }

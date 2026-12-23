@@ -3,7 +3,8 @@
 //! Covers:
 //! 1. No Bearer header → request still serves (no auth wired path).
 //! 2. `tt_test_*` Bearer → sandbox short-circuit fires regardless of key store.
-//! 3. `tt_live_*` Bearer with no key store → request passes through.
+//! 3. `tt_live_*` Bearer with no key store → the auth layer lets it through, but
+//!    the key is never forwarded to a provider.
 //! 4. `tt_live_*` Bearer with valid key store entry → request reaches handler
 //!    with `ApiKeyContext` populated and the credential store supplies the
 //!    upstream key the provider receives.
@@ -21,7 +22,8 @@ use tower::util::ServiceExt;
 
 use tt_auth::{
     keys::{issue, Environment},
-    InMemoryKeyStore, InMemoryProviderCredentialStore, KeyStore,
+    CredentialError, InMemoryKeyStore, InMemoryProviderCredentialStore, KeyStore,
+    ProviderCredentialStore,
 };
 use tt_core::{build_router, AppState, ProviderRegistry};
 use tt_shared::context::{ProviderCredentials, SecretString};
@@ -190,8 +192,24 @@ async fn tt_test_bypasses_verify_and_credential_substitution() {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
-#[tokio::test]
-async fn tt_live_with_no_key_store_passes_through() {
+/// A credential store whose backend is down.
+struct FailingCredentialStore;
+
+#[async_trait]
+impl ProviderCredentialStore for FailingCredentialStore {
+    async fn is_configured(&self, _: Uuid, _: &str) -> Result<bool, CredentialError> {
+        Err(CredentialError::Store("connection refused".into()))
+    }
+    async fn get(&self, _: Uuid, _: &str) -> Result<Option<ProviderCredentials>, CredentialError> {
+        Err(CredentialError::Store("connection refused".into()))
+    }
+}
+
+/// Send a valid `tt_live_*` key to a gateway built by `configure`. The provider
+/// must not be called; returns the status and error body.
+async fn send_live_key(
+    configure: impl FnOnce(AppState, Arc<dyn KeyStore>) -> AppState,
+) -> (StatusCode, serde_json::Value) {
     let calls = Arc::new(AtomicUsize::new(0));
     let last_key = Arc::new(Mutex::new(None));
     let mut registry = ProviderRegistry::new();
@@ -199,17 +217,66 @@ async fn tt_live_with_no_key_store_passes_through() {
         last_api_key: Arc::clone(&last_key),
         calls: Arc::clone(&calls),
     }));
-    let app = build_app_with_state(AppState::new(registry));
+    let raw_store = InMemoryKeyStore::new();
+    let key = issue(
+        &raw_store,
+        &InMemoryAuditWriter::new(),
+        Uuid::now_v7(),
+        "k",
+        Environment::Live,
+        Actor::System,
+    )
+    .await
+    .expect("issue tt_live_ key")
+    .plaintext;
+    let app = build_app_with_state(configure(AppState::new(registry), Arc::new(raw_store)));
 
     let resp = app
-        .oneshot(chat_request("rec-1", Some("tt_live_devmode")))
+        .oneshot(chat_request("rec-1", Some(&key)))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    // No credential store either → provider receives the raw Bearer verbatim
-    // (legacy fallback path).
-    assert_eq!(last_key.lock().unwrap().as_deref(), Some("tt_live_devmode"));
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("read body");
+    assert_eq!(
+        *last_key.lock().unwrap(),
+        None,
+        "a TokenTrimmer key must never reach a provider"
+    );
+    (
+        status,
+        serde_json::from_slice(&body).expect("json error body"),
+    )
+}
+
+#[tokio::test]
+async fn tt_live_is_not_forwarded_when_the_credential_lookup_fails() {
+    let (status, body) = send_live_key(|state, keys| {
+        state
+            .with_key_store(keys)
+            .with_credential_store(Arc::new(FailingCredentialStore))
+    })
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert!(
+        !body.to_string().contains("connection refused"),
+        "the store's own error stays in the logs"
+    );
+}
+
+/// The state a gateway boots into when `TT_MASTER_KEY` is missing or wrong.
+#[tokio::test]
+async fn tt_live_is_not_forwarded_without_a_credential_store() {
+    let (status, _) = send_live_key(|state, keys| state.with_key_store(keys)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn tt_live_is_not_forwarded_by_a_local_gateway() {
+    let (status, _) = send_live_key(|state, _| state).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

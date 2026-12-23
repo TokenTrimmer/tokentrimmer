@@ -11,6 +11,8 @@
 //! (f) A per-API-key spend cap denies through the full router with 429
 //!     `key_budget_exceeded` while the org itself is uncapped (P2).
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc,
@@ -252,7 +254,8 @@ async fn free_org_over_monthly_cap_returns_429() {
     registry.register(Arc::new(EchoProvider));
     let state = AppState::new(registry)
         .with_tier_resolver(Arc::new(resolver) as Arc<dyn TierResolver>)
-        .with_key_store(Arc::new(store));
+        .with_key_store(Arc::new(store))
+        .with_credential_store(common::provider_keys());
 
     // Pre-exhaust the billed monthly cap by settling `cap` non-cached requests
     // into the dynamic_budget enforcer the auth middleware reads.
@@ -297,7 +300,8 @@ async fn free_org_over_rpm_returns_429() {
     registry.register(Arc::new(EchoProvider));
     let state = AppState::new(registry)
         .with_tier_resolver(Arc::new(resolver) as Arc<dyn TierResolver>)
-        .with_key_store(Arc::new(store));
+        .with_key_store(Arc::new(store))
+        .with_credential_store(common::provider_keys());
 
     // Pre-exhaust the rate window.
     let free_limits = tt_core::budget::BudgetLimits::free_tier();
@@ -339,7 +343,8 @@ async fn resolver_error_fails_open() {
     let app = build_router(
         AppState::new(registry)
             .with_tier_resolver(Arc::new(ErrorTierResolver) as Arc<dyn TierResolver>)
-            .with_key_store(Arc::new(store)),
+            .with_key_store(Arc::new(store))
+            .with_credential_store(common::provider_keys()),
     );
 
     let resp = app.oneshot(chat_request(&key)).await.expect("response");
@@ -366,7 +371,8 @@ async fn tier_cache_serves_second_request_without_re_querying() {
     let app = build_router(
         AppState::new(registry)
             .with_tier_resolver(Arc::new(cached) as Arc<dyn TierResolver>)
-            .with_key_store(Arc::new(store)),
+            .with_key_store(Arc::new(store))
+            .with_credential_store(common::provider_keys()),
     );
 
     // First request — cache miss, inner called once.
@@ -444,7 +450,8 @@ async fn spend_sink_and_auth_share_same_enforcer_seam() {
     registry.register(Arc::new(EchoProvider));
     let state = AppState::new(registry)
         .with_tier_resolver(Arc::new(CapResolver) as Arc<dyn TierResolver>)
-        .with_key_store(Arc::new(store));
+        .with_key_store(Arc::new(store))
+        .with_credential_store(common::provider_keys());
 
     // Record $2 of spend via spend_sink() — the spend that the auth middleware
     // will check against when it reads dynamic_budget for this org.
@@ -521,7 +528,8 @@ async fn per_key_spend_cap_denies_through_router() {
     registry.register(Arc::new(EchoProvider));
     let state = AppState::new(registry)
         .with_tier_resolver(Arc::new(KeyCapResolver) as Arc<dyn TierResolver>)
-        .with_key_store(Arc::new(store));
+        .with_key_store(Arc::new(store))
+        .with_credential_store(common::provider_keys());
 
     // Record $2 of per-key spend against THIS key's id (the same id the auth
     // middleware stamps onto `ApiKeyContext.key_id` for the verified key), so

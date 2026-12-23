@@ -112,19 +112,10 @@ pub(crate) async fn apply_provider_override(
         .registry
         .by_id(pinned_id)
         .ok_or_else(|| ApiError::InvalidRequest(format!("unknown provider: {pinned_id}")))?;
-    let credentials = if pinned.id() == source_provider_id {
-        super::resolve_credentials(state, org_id, source_provider_id, raw_bearer)
-            .await
-            .ok_or_else(|| ApiError::MissingProviderCredential {
-                provider: source_provider_id.to_string(),
-            })?
-    } else {
-        super::resolve_credentials_for(state, org_id, pinned.id(), raw_bearer, false)
-            .await
-            .ok_or_else(|| ApiError::MissingProviderCredential {
-                provider: pinned.id().to_string(),
-            })?
-    };
+    let allow_bearer = pinned.id() == source_provider_id;
+    let credentials =
+        super::resolve_credentials_for(state, org_id, pinned.id(), raw_bearer, allow_bearer)
+            .await?;
     Ok((pinned, Some(credentials)))
 }
 

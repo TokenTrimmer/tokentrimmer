@@ -1,6 +1,8 @@
 //! S02/S01: explicit output caps must survive routing, and known-incompatible
 //! targets must not receive provider I/O. Hermetic authenticated HTTP tests;
 //! recording adapters never contact a provider or a database.
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -147,6 +149,7 @@ impl Harness {
         let app = build_router(
             AppState::new(registry)
                 .with_key_store(keys)
+                .with_credential_store(common::provider_keys())
                 .with_routing_store(routing)
                 .with_l1(Arc::new(InMemoryL1Cache::new()), None),
         );

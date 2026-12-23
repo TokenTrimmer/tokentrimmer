@@ -15,6 +15,8 @@
 //! and returns a fixed response whose `prompt_tokens` reflect the (compressed)
 //! prompt, mirroring `flex_route.rs` / `route_rewrite.rs`.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -220,6 +222,7 @@ async fn app_with_compress_route(
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
     (app, plaintext, seen)
@@ -437,6 +440,7 @@ async fn no_route_means_no_compression() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 
@@ -545,6 +549,7 @@ async fn app_with_content_compress_route() -> (axum::Router, String, Arc<Mutex<V
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
     (app, plaintext, seen)

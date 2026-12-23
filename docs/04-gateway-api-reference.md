@@ -142,6 +142,11 @@ Without any persistent store at all (no `DATABASE_URL`, dev mode), the gateway n
 
 Local providers (Ollama, vLLM, LM Studio) don't require keys.
 
+The gateway never sends a TokenTrimmer key to a provider. A request that carries one gets a `503` with code `service_unavailable`, and no provider is called, when:
+
+- the gateway has no credential store, for example because `TT_MASTER_KEY` is missing or because it runs in local BYOK mode (local providers still work, and are called without a key)
+- the credential store cannot be read
+
 ### 2.4 `tt proxy` mode and credential contract
 
 `tt proxy --help` is the generated authority for proxy modes: Clap renders each mode from the same `ModeContract` that routing, startup validation, and request-header preparation use. The contract is:

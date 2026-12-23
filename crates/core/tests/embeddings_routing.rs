@@ -2,6 +2,8 @@
 //! a cheaper one. Proves the synthetic-request adapter feeds the embedding input
 //! text into the routing engine and that savings are reported.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -266,6 +268,7 @@ async fn embeddings_prompt_route_downgrades_and_reports_savings() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 
@@ -380,6 +383,7 @@ async fn embedding_route_ceiling_is_rechecked_after_provider_pin() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 

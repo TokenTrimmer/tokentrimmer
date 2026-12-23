@@ -2,6 +2,8 @@
 //! (vision-capable) model, leaves text-only requests alone, and is skipped by
 //! the capability guard when the target is not vision-capable.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -246,6 +248,7 @@ async fn setup(target_model: &str) -> (Arc<Mutex<Vec<String>>>, String, axum::Ro
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
     (served, plaintext, app)

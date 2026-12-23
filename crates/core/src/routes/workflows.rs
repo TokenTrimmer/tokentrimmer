@@ -835,7 +835,7 @@ fn spawn_flow_quality_gate(
         let Some(provider) = state.registry.resolve(&judge_config.judge_model) else {
             return;
         };
-        let Some(creds) =
+        let Ok(creds) =
             resolve_credentials_for(&state, org_id, provider.id(), &raw_bearer, true).await
         else {
             return;

@@ -12,6 +12,8 @@
 //! harness (panel-enabled, request-log writer, counted dispatch) from
 //! `panel_engine.rs`.
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -273,6 +275,7 @@ async fn app_with_routes(
 
     let mut state = AppState::new(registry)
         .with_key_store(key_store)
+        .with_credential_store(common::provider_keys())
         .with_routing_store(routing)
         .with_panel_enabled(panel_enabled)
         .with_request_log_writer(writer.clone())

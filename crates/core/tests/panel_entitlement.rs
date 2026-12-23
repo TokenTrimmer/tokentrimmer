@@ -7,6 +7,8 @@
 //!   3. Order: kill-switch first — `panel_enabled(false)` + min-tier(Pro) + Free
 //!      caller → 403 `panel_disabled` (NOT the entitlement `operation_not_permitted`).
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -249,7 +251,9 @@ fn build_panel_app(
         state = state.with_panel_min_tier(t);
     }
     if let Some(ks) = key_store {
-        state = state.with_key_store(ks);
+        state = state
+            .with_key_store(ks)
+            .with_credential_store(common::provider_keys());
     }
     if let Some(tr) = tier_resolver {
         state = state.with_tier_resolver(tr);

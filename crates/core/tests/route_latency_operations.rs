@@ -1,5 +1,7 @@
 //! S09: live routing must consult latency for the incoming operation, not a
 //! different request population. Providers are recording fixtures only.
+mod common;
+
 use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body},
@@ -125,6 +127,7 @@ impl Harness {
         };
         let state = AppState::new(registry)
             .with_key_store(keys)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(Arc::new(CachingRoutingStore::with_ttl(
                 Arc::new(Store(route)),
                 Duration::ZERO,

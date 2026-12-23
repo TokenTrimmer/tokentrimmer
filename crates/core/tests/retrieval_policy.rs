@@ -1,5 +1,7 @@
 //! S01: no retrieval embedding before policy resolution; queries and retrieved
 //! context must respect the selected privacy policy across native ingresses.
+mod common;
+
 use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body},
@@ -192,6 +194,7 @@ impl Harness {
         let app = build_router_with_retrieval(
             AppState::new(registry)
                 .with_key_store(keys)
+                .with_credential_store(common::provider_keys())
                 .with_routing_store(routing.clone()),
             Some(retrieval),
         );

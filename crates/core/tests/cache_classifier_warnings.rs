@@ -6,6 +6,8 @@
 //! and a non-cache-capable provider stay silent, and the request itself is
 //! never mutated.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -142,7 +144,11 @@ async fn plain_app(
     .plaintext;
     let key_store: Arc<dyn KeyStore> = Arc::new(raw_store);
 
-    let app = build_router(AppState::new(registry).with_key_store(key_store));
+    let app = build_router(
+        AppState::new(registry)
+            .with_key_store(key_store)
+            .with_credential_store(common::provider_keys()),
+    );
     (app, plaintext, seen)
 }
 

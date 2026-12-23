@@ -30,7 +30,7 @@ pub(crate) async fn prepare(
     raw_bearer: String,
     org_id: Uuid,
     source_provider_id: String,
-    source_creds_missing: bool,
+    source_creds_error: Option<ApiError>,
     caller_tier: Option<tt_shared::CallerTier>,
     l2_allowed: bool,
     deferred_retrieval: Option<crate::middleware::retrieval::DeferredRetrieval>,
@@ -188,7 +188,10 @@ pub(crate) async fn prepare(
     // the judge is skipped wholesale for redact routes (both the dispatch-path
     // and the L2-hit judge no-op via the all-or-nothing capture gate). The
     // measurement path must never out-leak the dispatch path.
-    if route_redact {
+    //
+    // It is also skipped when the org has no usable credential for the source
+    // provider: the baseline dispatch would have no key to send.
+    if route_redact || source_creds_error.is_some() {
         judge_source_provider = None;
         judge_source_ctx = None;
         judge_original_req = None;
@@ -395,14 +398,8 @@ pub(crate) async fn prepare(
         // target and fail closed if the org has no credential (never forward
         // the source key). The failover path resolves per-candidate below.
         if route_fallbacks.is_empty() && provider.id() != source_provider_id {
-            match resolve_credentials_for(state, org_id, provider.id(), &raw_bearer, false).await {
-                Some(c) => ctx.credentials = c,
-                None => {
-                    return Err(ApiError::MissingProviderCredential {
-                        provider: provider.id().to_string(),
-                    })
-                }
-            }
+            ctx.credentials =
+                resolve_credentials_for(state, org_id, provider.id(), &raw_bearer, false).await?;
         }
     }
 
@@ -613,20 +610,27 @@ pub(crate) async fn prepare(
                 }
                 let mut creds: std::collections::HashMap<String, ProviderCredentials> =
                     std::collections::HashMap::new();
+                let mut lookup_error = None;
                 for pid in provider_ids {
                     let allow_bearer = pid == source_provider_id;
-                    if let Some(c) =
-                        resolve_credentials_for(state, org_id, &pid, &raw_bearer, allow_bearer)
-                            .await
+                    match resolve_credentials_for(state, org_id, &pid, &raw_bearer, allow_bearer)
+                        .await
                     {
-                        creds.insert(pid, c);
+                        Ok(c) => {
+                            creds.insert(pid, c);
+                        }
+                        // A failed lookup is not a missing key; see below.
+                        Err(e @ ApiError::ServiceUnavailable(_)) => lookup_error = Some(e),
+                        Err(_) => {}
                     }
                 }
                 // This is a credential-map feasibility fence, not a provider-health,
                 // credential-validity, reservation, or runtime-readiness probe. It runs
                 // before `Prepared` exists, so an impossible panel opens no upstream
                 // request and creates no panel result/log row.
-                panel::validate_panel_credential_preflight(state, &cfg, &creds)?;
+                // When a failed lookup left the panel short, report that failure.
+                panel::validate_panel_credential_preflight(state, &cfg, &creds)
+                    .map_err(|e| lookup_error.unwrap_or(e))?;
                 (Some(cfg), Some(admission), creds)
             }
         }
@@ -1200,44 +1204,40 @@ pub(crate) async fn prepare(
             }
         }
         let mut map = std::collections::HashMap::new();
-        let had_resolvable_candidates = !provider_ids.is_empty();
+        let mut first_error = None;
         for pid in provider_ids {
             let allow_bearer = pid == source_provider_id;
-            if let Some(c) =
-                resolve_credentials_for(state, org_id, &pid, &raw_bearer, allow_bearer).await
-            {
-                map.insert(pid, c);
+            match resolve_credentials_for(state, org_id, &pid, &raw_bearer, allow_bearer).await {
+                Ok(c) => {
+                    map.insert(pid, c);
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
         }
         // BYO-only (P0 #9): when NO candidate provider has a resolvable
         // credential the dispatch loop would skip every candidate and return
-        // an opaque 503 — surface the actionable missing-credential error for
-        // the primary candidate's provider instead. (Candidates whose models
-        // are unknown to the registry keep today's 503.)
-        if had_resolvable_candidates && map.is_empty() {
-            return Err(ApiError::MissingProviderCredential {
-                provider: provider.id().to_string(),
-            });
+        // an opaque 503 — surface the first candidate's own error instead.
+        // (Candidates whose models are unknown to the registry keep that 503.)
+        if let (true, Some(error)) = (map.is_empty(), first_error) {
+            return Err(error);
         }
         (candidates, map)
     };
 
     // BYO-only (P0 #9): single-provider dispatch where the serving provider is
-    // still the source provider and the verified org has no stored credential
-    // for it → actionable 400 BEFORE cache lookup and dispatch, instead of
-    // forwarding the org's TokenTrimmer key upstream (a confusing upstream
-    // 401). The other dispatch shapes are already covered: cross-provider
-    // rewrites and pins re-resolve + fail closed above, failover chains skip
-    // per-candidate (or error above when nothing resolves), and anonymous /
-    // no-store callers never set `source_creds_missing`.
-    if source_creds_missing
-        && route_fallbacks.is_empty()
-        && provider_pin.is_none()
-        && provider.id() == source_provider_id
-    {
-        return Err(ApiError::MissingProviderCredential {
-            provider: source_provider_id.clone(),
-        });
+    // still the source provider, whose credential did not resolve → return that
+    // error BEFORE cache lookup and dispatch. The other dispatch shapes are
+    // already covered: cross-provider rewrites and pins resolve again above, and
+    // failover chains skip per candidate (or error above when nothing resolves).
+    if let Some(error) = source_creds_error {
+        if route_fallbacks.is_empty()
+            && provider_pin.is_none()
+            && provider.id() == source_provider_id
+        {
+            return Err(error);
+        }
     }
 
     // 2d. Determine cache behaviour for this request (Fix A §2.2 + Fix B §2.7).

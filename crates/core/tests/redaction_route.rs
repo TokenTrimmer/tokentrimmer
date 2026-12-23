@@ -17,6 +17,8 @@
 //! No network: a mock provider records the exact upstream request it receives
 //! and returns a fixed response, mirroring `compression_route.rs`.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -238,6 +240,7 @@ async fn app_with_redact_route_and_cache_min(
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             // L1 wired so the cache-hit test can prove redaction does not re-run
             // on a hit. The other tests are unaffected (each sends one request).
@@ -484,6 +487,7 @@ async fn no_redact_flag_means_no_redaction() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 

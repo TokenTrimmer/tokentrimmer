@@ -19,6 +19,8 @@
 //! No network: a mock provider records the exact upstream request it receives
 //! and returns a fixed response, mirroring `compression_route.rs`.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -221,6 +223,7 @@ async fn app_with_compress_route(
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
     (app, plaintext, seen)

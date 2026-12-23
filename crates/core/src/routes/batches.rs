@@ -40,7 +40,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tt_auth::ApiKeyContext;
 use tt_provider_openai::OpenAiProvider;
-use tt_shared::context::ProviderCredentials;
 use tt_shared::{ProviderError, RequestContext};
 use uuid::Uuid;
 
@@ -109,17 +108,7 @@ async fn batch_ctx(
     headers: &HeaderMap,
 ) -> ApiResult<RequestContext> {
     let bearer = raw_bearer(headers);
-    // `resolve_credentials` returns `None` exactly when a VERIFIED org has no
-    // stored OpenAI credential (BYO-only, P0 #9) — surface the actionable
-    // missing-credential error rather than forward the org's `tt_live_*` bearer
-    // upstream. An anonymous caller (which never reaches here — `require_org`
-    // 401s first) or a store-less dev gateway gets the raw-bearer passthrough.
-    let credentials: ProviderCredentials =
-        resolve_credentials(state, org_id, BATCH_PROVIDER, &bearer)
-            .await
-            .ok_or_else(|| ApiError::MissingProviderCredential {
-                provider: BATCH_PROVIDER.to_string(),
-            })?;
+    let credentials = resolve_credentials(state, org_id, BATCH_PROVIDER, &bearer).await?;
     Ok(RequestContext {
         budget_dispatch: tt_shared::context::BudgetDispatchState::default(),
         trace_id: Uuid::now_v7(),

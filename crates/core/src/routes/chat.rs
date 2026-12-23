@@ -440,23 +440,9 @@ pub async fn handler(
         )
     );
     let source_provider_id = provider.id().to_string();
-    // BYO-only (P0 #9): `None` means a VERIFIED org has no stored credential
-    // for the source provider. The error is deferred rather than raised here —
-    // routing below may rewrite the request to a provider the org HAS
-    // onboarded (the cross-provider re-resolve and the per-candidate failover
-    // map fail closed on their own) — so the guard after pin/failover
-    // resolution returns `missing_provider_credential` only when the serving
-    // provider still needs the missing source credential. Until then
-    // `ctx.credentials` holds the raw bearer as an inert placeholder (the old
-    // legacy value); it is never dispatched on the guarded paths.
-    let resolved_source_creds =
-        resolve_credentials(&state, org_id, provider.id(), &raw_bearer).await;
-    let source_creds_missing = resolved_source_creds.is_none();
-    let credentials = resolved_source_creds.unwrap_or_else(|| ProviderCredentials {
-        api_key: SecretString::new(raw_bearer.clone()),
-        base_url: None,
-        extra_headers: Vec::new(),
-    });
+    let (credentials, source_creds_error) = defer_missing_credentials(
+        resolve_credentials(&state, org_id, provider.id(), &raw_bearer).await,
+    );
 
     let mut ctx = RequestContext {
         budget_dispatch: crate::budget_reservation::dispatch_state_for_idempotency(
@@ -510,7 +496,7 @@ pub async fn handler(
         raw_bearer,
         org_id,
         source_provider_id,
-        source_creds_missing,
+        source_creds_error,
         caller_tier,
         l2_allowed,
         deferred_retrieval,
@@ -980,77 +966,99 @@ fn record_request_span_attributes(
     );
 }
 
-/// Decide which credentials to send to the upstream provider.
-///
-/// Precedence:
-///
-/// 1. The credential store (if configured) — production path: per-org
-///    upstream key, possibly with `base_url` / `extra_headers`.
-/// 2. The raw Bearer token as a fallback — ONLY for anonymous callers (no
-///    verified org) or when no store is configured: preserves the legacy
-///    BYO-key passthrough where customers pointed their OpenAI SDK at the
-///    gateway with their own upstream key in the `Authorization` header.
-///
-/// Returns `None` exactly when a credential store is configured and a
-/// VERIFIED org has no stored credential for `provider_id` (BYO-only,
-/// P0 #9). The caller must surface that as
-/// [`ApiError::MissingProviderCredential`] — never forward the org's
-/// `tt_live_*` bearer upstream and never substitute an operator key.
+/// Resolve credentials for the provider the caller addressed, where the bearer
+/// may be the caller's own key. See [`resolve_credentials_for`].
 pub(crate) async fn resolve_credentials(
     state: &AppState,
     org_id: Uuid,
     provider_id: &str,
     raw_bearer: &str,
-) -> Option<ProviderCredentials> {
+) -> ApiResult<ProviderCredentials> {
     resolve_credentials_for(state, org_id, provider_id, raw_bearer, true).await
 }
 
-/// Resolve upstream credentials for `provider_id`.
+/// Decide which credentials to send to `provider_id`.
 ///
-/// With a credential store configured (the hosted per-org model), a store hit
-/// wins; on a miss the raw-Bearer fallback applies only when
-/// `allow_bearer_fallback` is true (the source provider's key is its own) AND
-/// the caller is anonymous (`org_id` nil — no verified `ApiKeyContext`). A
-/// verified org's bearer is its TokenTrimmer key, never a valid upstream key,
-/// so a store miss returns `None` and the handler answers with an actionable
-/// `missing_provider_credential` error instead of a confusing upstream 401
-/// (BYO-only, P0 #9 — the operator's env keys are not even in the store
-/// composition unless explicitly opted in at boot). A cross-provider target
-/// with no stored key likewise returns `None` (fail closed — we must not
-/// forward the source key to a different provider).
+/// 1. With a credential store (hosted, or self-hosted with a database), the
+///    org's stored key is used.
+/// 2. Otherwise the caller's bearer is forwarded, for callers who send their own
+///    provider key. With a store, that needs an anonymous caller and
+///    `allow_bearer_fallback`, which is true only when the bearer belongs to this
+///    provider. Without a store (local mode) it applies to every provider.
 ///
-/// With **no** store configured (dev / dogfood / BYO-key passthrough) there is
-/// no per-provider credential model to enforce, so the raw Bearer is forwarded
-/// to every provider — never fail-closed.
+/// A TokenTrimmer key is never forwarded, whatever the configuration. Without a
+/// store, a local server such as Ollama is called with no key instead.
+///
+/// # Errors
+///
+/// - [`ApiError::MissingProviderCredential`]: the org has no key stored for this
+///   provider. Operator keys are never substituted.
+/// - [`ApiError::ServiceUnavailable`]: the store could not be read, or a
+///   TokenTrimmer key reached a gateway that has no store.
 pub(crate) async fn resolve_credentials_for(
     state: &AppState,
     org_id: Uuid,
     provider_id: &str,
     raw_bearer: &str,
     allow_bearer_fallback: bool,
-) -> Option<ProviderCredentials> {
-    let bearer = || ProviderCredentials {
-        api_key: SecretString::new(raw_bearer.to_string()),
+) -> ApiResult<ProviderCredentials> {
+    let is_own_key = !tt_auth::is_tokentrimmer_key(raw_bearer);
+    let with_key = |key: &str| ProviderCredentials {
+        api_key: SecretString::new(key.to_string()),
         base_url: None,
         extra_headers: Vec::new(),
     };
+    let bearer = || with_key(raw_bearer);
     let Some(store) = state.credential_store.as_ref() else {
-        // Legacy passthrough: no per-org credential store.
-        return Some(bearer());
-    };
-    match store.get(org_id, provider_id).await {
-        Ok(Some(c)) => Some(c),
-        // Anonymous BYO passthrough only — a verified org's store miss fails
-        // closed (see doc comment).
-        Ok(None) if allow_bearer_fallback && org_id.is_nil() => Some(bearer()),
-        Ok(None) => None,
-        Err(e) => {
-            // Store ERRORS (DB blip) stay best-effort: log and keep the
-            // legacy bearer fallback. This never serves an operator env key —
-            // only the caller's own bearer.
-            tracing::warn!(error = %e, "credential store lookup failed");
-            allow_bearer_fallback.then(bearer)
+        if is_own_key {
+            return Ok(bearer());
         }
+        if tt_shared::providers::is_local_provider(provider_id) {
+            return Ok(with_key(""));
+        }
+        return Err(ApiError::ServiceUnavailable(
+            "This gateway has no provider credential store, so it cannot use a TokenTrimmer key. \
+             On a local gateway, send your own provider key instead. On a shared gateway, the \
+             operator needs to set TT_MASTER_KEY."
+                .into(),
+        ));
+    };
+    let may_forward = allow_bearer_fallback && org_id.is_nil() && is_own_key;
+    match store.get(org_id, provider_id).await {
+        Ok(Some(stored)) => Ok(stored),
+        Ok(None) if may_forward => Ok(bearer()),
+        Ok(None) => Err(ApiError::MissingProviderCredential {
+            provider: provider_id.to_string(),
+        }),
+        Err(e) => {
+            tracing::warn!(error = %e, provider = provider_id, "credential store lookup failed");
+            if may_forward {
+                return Ok(bearer());
+            }
+            Err(ApiError::ServiceUnavailable(format!(
+                "Could not read the stored '{provider_id}' credential. Please try again."
+            )))
+        }
+    }
+}
+
+/// Split a lookup for the source provider into credentials for the request
+/// context and the error to return if that provider ends up serving the request.
+/// Routing may still pick a provider the org does have a key for. Until then the
+/// context holds an empty key.
+pub(crate) fn defer_missing_credentials(
+    resolved: ApiResult<ProviderCredentials>,
+) -> (ProviderCredentials, Option<ApiError>) {
+    match resolved {
+        Ok(credentials) => (credentials, None),
+        Err(error) => (
+            ProviderCredentials {
+                api_key: SecretString::new(String::new()),
+                base_url: None,
+                extra_headers: Vec::new(),
+            },
+            Some(error),
+        ),
     }
 }
 
@@ -1188,13 +1196,10 @@ async fn dispatch_shadow(
         );
         return outcome;
     };
-    // Resolve the shadow provider's credential. `allow_bearer_fallback=true`
-    // here is gated INSIDE `resolve_credentials_for` to anonymous orgs only
-    // (`org_id.is_nil()`), so a VERIFIED org with no stored shadow credential
-    // fails closed (returns None → no shadow, no bearer leak). With no
-    // credential store wired (dev/dogfood) the bearer is forwarded, matching the
-    // primary path.
-    let Some(shadow_creds) =
+    // Resolve the shadow provider's credential. A verified org with no stored
+    // shadow credential gets no shadow. With no credential store wired
+    // (dev/dogfood) the caller's own key is forwarded, matching the primary path.
+    let Ok(shadow_creds) =
         resolve_credentials_for(state, ctx.org_id, shadow_provider.id(), raw_bearer, true).await
     else {
         tracing::warn!(
@@ -1474,11 +1479,11 @@ fn maybe_spawn_quality_judge(
             match resolve_credentials_for(&state, org_id, judge_provider.id(), &raw_bearer, true)
                 .await
             {
-                Some(credentials) => RequestContext {
+                Ok(credentials) => RequestContext {
                     credentials,
                     ..source_ctx.clone()
                 },
-                None => {
+                Err(_) => {
                     tracing::warn!(
                         judge_model = %state.judge_config.judge_model,
                         provider = judge_provider.id(),
@@ -1691,11 +1696,11 @@ fn maybe_spawn_l2_hit_judge(
             match resolve_credentials_for(&state, org_id, judge_provider.id(), &raw_bearer, true)
                 .await
             {
-                Some(credentials) => RequestContext {
+                Ok(credentials) => RequestContext {
                     credentials,
                     ..source_ctx.clone()
                 },
-                None => {
+                Err(_) => {
                     tracing::warn!(
                         judge_model = %state.judge_config.judge_model,
                         provider = judge_provider.id(),
@@ -2649,7 +2654,7 @@ mod credential_resolution_tests {
 
     /// BYO-only (P0 #9): with a credential store CONFIGURED, a VERIFIED org
     /// (non-nil `org_id`) that has no stored credential for the provider must
-    /// resolve to `None` — never its own raw bearer (the org's TokenTrimmer
+    /// get an error — never its own raw bearer (the org's TokenTrimmer
     /// key, useless upstream) and never an operator env key (which is not in
     /// the store composition unless the operator opted in at boot).
     #[tokio::test]
@@ -2667,9 +2672,8 @@ mod credential_resolution_tests {
         std::env::remove_var("OPENAI_API_KEY");
 
         assert!(
-            got_for.is_none(),
-            "verified org + store miss must fail closed (BYO-only), got {:?}",
-            got_for.map(|c| c.api_key.expose().to_string())
+            matches!(got_for, Err(ApiError::MissingProviderCredential { ref provider }) if provider == "openai"),
+            "verified org + store miss must fail closed (BYO-only)"
         );
     }
 
@@ -2686,6 +2690,24 @@ mod credential_resolution_tests {
             .await
             .expect("anonymous BYO passthrough must keep working");
         assert_eq!(got.api_key.expose(), "sk-caller-own-key");
+    }
+
+    /// Without a store, a TokenTrimmer key is refused for a vendor. A local server
+    /// needs no key, so it is called without one.
+    #[tokio::test]
+    async fn tokentrimmer_key_without_store_reaches_local_servers_only() {
+        let state = AppState::with_default_providers();
+        let resolve = |provider: &'static str| {
+            resolve_credentials_for(&state, Uuid::nil(), provider, "tt_live_abc123", true)
+        };
+        assert!(matches!(
+            resolve("openai").await,
+            Err(ApiError::ServiceUnavailable(_))
+        ));
+        for provider in ["ollama", "local"] {
+            let got = resolve(provider).await.expect("no key needed");
+            assert_eq!(got.api_key.expose(), "", "{provider}");
+        }
     }
 
     /// A verified org WITH a stored credential resolves it — the BYO-only
@@ -5988,7 +6010,7 @@ mod route_canonicalize_tools_tests {
             "sk-ant-test".into(),
             org_id,
             "anthropic".into(),
-            false,
+            None,
             None,
             false,
             None,

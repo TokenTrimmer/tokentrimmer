@@ -27,7 +27,8 @@ pub use credentials::{
     ALLOW_ENV_CREDENTIAL_FALLBACK_VAR,
 };
 pub use keys::{
-    issue, revoke_key, verify, ApiKey, Environment, InMemoryKeyStore, IssuedKey, KeyError, KeyStore,
+    is_tokentrimmer_key, issue, revoke_key, verify, ApiKey, Environment, InMemoryKeyStore,
+    IssuedKey, KeyError, KeyStore,
 };
 
 /// Context returned after a successful API key verification.

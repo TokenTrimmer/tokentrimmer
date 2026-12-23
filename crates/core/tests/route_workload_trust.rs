@@ -14,6 +14,8 @@
 //!   reserved-prefixed `X-TokenTrimmer-Tag` is dropped without failing the
 //!   request (attribution is best-effort).
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -167,6 +169,7 @@ impl Harness {
         let app = build_router(
             AppState::new(registry)
                 .with_key_store(keys)
+                .with_credential_store(common::provider_keys())
                 .with_routing_store(routing)
                 .with_l1(Arc::new(InMemoryL1Cache::new()), None),
         );

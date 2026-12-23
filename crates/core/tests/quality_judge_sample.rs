@@ -12,6 +12,8 @@
 //!       runs AFTER / off the response path (proven with a gated judge call:
 //!       the HTTP response lands while the judge is still blocked).
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -459,6 +461,7 @@ async fn build_harness_opts(opts: HarnessOpts) -> Harness {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_quality_judge(sink.clone() as Arc<dyn JudgeSink>, config),
     );
@@ -963,6 +966,7 @@ async fn preview_enriches_quality_band_from_recorded_judge_outcome() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_quality_judge_band_store(store, config),
     );
 
@@ -1377,8 +1381,8 @@ impl Provider for RemoteJudgeProvider {
     }
     fn pricing(&self, _model: &str) -> Option<ModelPricing> {
         Some(ModelPricing {
-            input_per_million: 0.1,
-            output_per_million: 0.4,
+            input_per_million: 5.0,
+            output_per_million: 15.0,
             cached_input_per_million: None,
             cache_write_per_million: None,
             batch_input_per_million: None,
@@ -1633,4 +1637,129 @@ async fn cross_provider_judge_without_credential_fails_closed() {
          be called (fail closed, no key leak)"
     );
     assert_eq!(h.sink.outcomes.lock().unwrap().len(), 0);
+}
+
+/// An org with no credential for the model it asked for, whose route moves the
+/// request to a provider it does have a credential for. There is no baseline to
+/// compare against, so the judge must not call the original provider at all,
+/// least of all with the org's TokenTrimmer key.
+#[tokio::test]
+async fn judge_never_calls_a_source_provider_the_org_has_no_credential_for() {
+    use tt_auth::InMemoryProviderCredentialStore;
+    use tt_shared::context::{ProviderCredentials, SecretString};
+
+    let source_keys = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = ProviderRegistry::new();
+    // `judge-remote` stands in for the model the caller asked for.
+    registry.register(Arc::new(RemoteJudgeProvider {
+        keys_seen: Arc::clone(&source_keys),
+    }));
+    registry.register(Arc::new(JudgeAwareProvider {
+        judge_calls: Arc::new(AtomicUsize::new(0)),
+        served_calls: Arc::new(AtomicUsize::new(0)),
+        judge_gate: None,
+        judge_verdict_word: "ACCEPTABLE",
+        judge_fail: false,
+        judge_prompts: Arc::new(Mutex::new(Vec::new())),
+        served_body: None,
+    }));
+
+    let raw_store = InMemoryKeyStore::new();
+    let org_id = Uuid::now_v7();
+    let plaintext = issue(
+        &raw_store,
+        &InMemoryAuditWriter::new(),
+        org_id,
+        "k",
+        Environment::Live,
+        Actor::System,
+    )
+    .await
+    .unwrap()
+    .plaintext;
+    let creds = InMemoryProviderCredentialStore::new();
+    creds.insert(
+        org_id,
+        "judgeaware",
+        ProviderCredentials {
+            api_key: SecretString::new("sk-target"),
+            base_url: None,
+            extra_headers: Vec::new(),
+        },
+    );
+    let routes = Arc::new(InMemoryRoutingStore::new());
+    let when = RouteConditions {
+        model_in: vec!["judge-remote".into()],
+        ..Default::default()
+    };
+    routes.set_routes(
+        org_id,
+        vec![Route {
+            paused: false,
+            id: Uuid::now_v7(),
+            name: "downgrade-4o".into(),
+            priority: 100,
+            enabled: true,
+            when,
+            then: RouteAction {
+                workflow: None,
+                format_switch: None,
+                diff: false,
+                auto_pause: false,
+                pause_floor_pass_rate: None,
+                pause_min_verdicts: None,
+                minify_json: false,
+                reasoning_max_effort: None,
+                reasoning_budget_tokens: None,
+                agentic_budget: None,
+                target_model: Some("gpt-4o-mini".into()),
+                fallbacks: Vec::new(),
+                disable_cache: false,
+                max_cost_usd: None,
+                flex: false,
+                batch: false,
+                compress: false,
+                doc_compaction: false,
+                document_lane: false,
+                content_compress: false,
+                canonicalize_tools: false,
+                redact: false,
+                traffic_pct: None,
+                shadow_model: None,
+                panel: None,
+            },
+        }],
+    );
+
+    let config = JudgeConfig {
+        enabled: true,
+        sample_rate: 1.0,
+        judge_model: JUDGE_MODEL.to_string(),
+        ..JudgeConfig::default()
+    };
+    let app = build_router(
+        AppState::new(registry)
+            .with_key_store(Arc::new(raw_store))
+            .with_credential_store(Arc::new(creds))
+            .with_routing_store(Arc::new(CachingRoutingStore::new(
+                routes as Arc<dyn RoutingStore>,
+            )))
+            .with_quality_judge(
+                Arc::new(RecordingSink::default()) as Arc<dyn JudgeSink>,
+                config,
+            ),
+    );
+    let resp = app
+        .oneshot(chat_request("judge-remote", &plaintext))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the routed model still serves"
+    );
+
+    // Give the detached judge time to run, if it is going to.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(*source_keys.lock().unwrap(), Vec::<String>::new());
 }

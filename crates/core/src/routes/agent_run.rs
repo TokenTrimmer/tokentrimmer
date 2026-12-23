@@ -249,21 +249,16 @@ impl TurnCompleter for GatewayCompleter<'_> {
         let source_provider_id = provider.id().to_string();
 
         // Per-turn credentials, resolved against THIS turn's provider exactly as
-        // the chat handler does (store hit wins; anonymous BYO bearer fallback;
-        // verified-org miss fails closed → deferred error inside `prepare`).
-        let resolved_source_creds = chat::resolve_credentials(
-            self.state,
-            self.identity.org_id,
-            provider.id(),
-            &self.identity.raw_bearer,
-        )
-        .await;
-        let source_creds_missing = resolved_source_creds.is_none();
-        let credentials = resolved_source_creds.unwrap_or_else(|| ProviderCredentials {
-            api_key: SecretString::new(self.identity.raw_bearer.clone()),
-            base_url: None,
-            extra_headers: Vec::new(),
-        });
+        // the chat handler does.
+        let (credentials, source_creds_error) = chat::defer_missing_credentials(
+            chat::resolve_credentials(
+                self.state,
+                self.identity.org_id,
+                provider.id(),
+                &self.identity.raw_bearer,
+            )
+            .await,
+        );
 
         // FRESH per-turn context built from the run-level identity. Cloning the
         // base identity (not a prior turn's rebound `ctx`) guarantees a
@@ -295,7 +290,7 @@ impl TurnCompleter for GatewayCompleter<'_> {
             self.identity.raw_bearer.clone(),
             self.identity.org_id,
             source_provider_id,
-            source_creds_missing,
+            source_creds_error,
             self.identity.caller_tier,
             self.identity.l2_allowed,
             Default::default(),
@@ -1270,11 +1265,11 @@ async fn dispatch_summary(
     };
     let ctx =
         match chat::resolve_credentials_for(state, org_id, provider.id(), raw_bearer, true).await {
-            Some(credentials) => RequestContext {
+            Ok(credentials) => RequestContext {
                 credentials,
                 ..base_ctx.clone()
             },
-            None => {
+            Err(_) => {
                 return SummarizeCall {
                     summary: None,
                     cost_usd: None,
@@ -1427,7 +1422,7 @@ impl GatewayTranscriptSummarizer<'_> {
             let Some(provider) = state.registry.resolve(&state.judge_config.judge_model) else {
                 return;
             };
-            let Some(creds) =
+            let Ok(creds) =
                 chat::resolve_credentials_for(&state, org_id, provider.id(), &raw_bearer, true)
                     .await
             else {
@@ -2638,7 +2633,20 @@ mod tests {
         .await
         .unwrap()
         .plaintext;
-        let state = crate::AppState::new(registry).with_key_store(keys);
+        let org = Uuid::now_v7();
+        let credentials = Arc::new(tt_auth::InMemoryProviderCredentialStore::new());
+        credentials.insert(
+            org,
+            provider.id(),
+            ProviderCredentials {
+                api_key: SecretString::new("provider-key".to_string()),
+                base_url: None,
+                extra_headers: Vec::new(),
+            },
+        );
+        let state = crate::AppState::new(registry)
+            .with_key_store(keys)
+            .with_credential_store(credentials);
 
         let base_ctx = RequestContext {
             trace_id: Uuid::now_v7(),
@@ -2661,7 +2669,7 @@ mod tests {
         // redact=false (default): the raw bytes dispatch unredacted.
         let call = dispatch_summary(
             &state,
-            Uuid::now_v7(),
+            org,
             &key,
             &base_ctx,
             "cheap-summarizer",
@@ -2685,7 +2693,7 @@ mod tests {
         // redact=true: the SAME route (R5/S01) strips the PII/secrets.
         let call = dispatch_summary(
             &state,
-            Uuid::now_v7(),
+            org,
             &key,
             &base_ctx,
             "cheap-summarizer",

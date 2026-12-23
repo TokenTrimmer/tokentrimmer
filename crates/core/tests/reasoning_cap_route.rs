@@ -16,6 +16,8 @@
 //! No network: a recording mock provider, mirroring
 //! `route_pause_passthrough.rs`.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -271,6 +273,7 @@ async fn harness(opts: Opts) -> Harness {
     let judge_sink = Arc::new(RecordingSink::default());
     let mut state = AppState::new(registry)
         .with_key_store(key_store)
+        .with_credential_store(common::provider_keys())
         .with_routing_store(routing);
     if opts.with_judge {
         state = state.with_quality_judge(

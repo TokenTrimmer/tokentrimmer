@@ -11,6 +11,8 @@
 //! window, wired as a sink AHEAD of the evaluator exactly like the production
 //! `[persistent, auto_pause]` fanout order.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -270,6 +272,7 @@ async fn end_to_end_auto_pause() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing.clone())
             .with_quality_judge(
                 recording_and_window,

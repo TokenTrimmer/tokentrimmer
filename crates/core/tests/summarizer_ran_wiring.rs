@@ -5,6 +5,8 @@
 //! combination is the honest "unmetered / nothing summarized" signal
 //! migration 0051 exists for — never a phantom "free".
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -150,6 +152,7 @@ async fn harness(with_budget: bool) -> Harness {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(keys)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_request_log_writer(writer.clone()),
     );

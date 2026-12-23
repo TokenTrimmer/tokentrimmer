@@ -19,6 +19,8 @@
 //! No network: a mock provider records every upstream request VERBATIM and
 //! returns a configurable body, mirroring `batch_route.rs`.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -273,6 +275,7 @@ async fn app_with_format_switch_route(format_switch: Option<&str>) -> Harness {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_l1(Arc::new(InMemoryL1Cache::new()), None)
             .with_request_log_writer(log_writer.clone() as Arc<dyn RequestLogWriter>),

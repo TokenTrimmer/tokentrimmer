@@ -24,8 +24,9 @@ use tt_shared::{
 use crate::middleware::trace::TraceId;
 use crate::routes::chat::{
     apply_provider_override, apply_routing, attach_cost_headers, compute_cost,
-    cost_limit_from_header, enforce_cost_limit, provider_override_from_header, resolve_credentials,
-    resolve_credentials_for, timeout_ms_from_header, with_request_timeout, CostBreakdown,
+    cost_limit_from_header, defer_missing_credentials, enforce_cost_limit,
+    provider_override_from_header, resolve_credentials, resolve_credentials_for,
+    timeout_ms_from_header, with_request_timeout, CostBreakdown,
 };
 use crate::{ApiError, ApiResult, AppState};
 
@@ -129,21 +130,9 @@ pub async fn handler(
         None => (Uuid::nil(), Uuid::nil()),
     };
     let source_provider_id = provider.id().to_string();
-    // BYO-only (P0 #9): `None` means a VERIFIED org has no stored credential
-    // for the source provider. Deferred like chat.rs — routing below may
-    // rewrite to a provider the org HAS onboarded (the cross-provider
-    // re-resolve fails closed on its own); the guard after the pin block
-    // errors only when the serving provider still needs the missing source
-    // credential. Until then the raw bearer is an inert placeholder.
-    let resolved_source_creds =
-        resolve_credentials(&state, org_id, provider.id(), &raw_bearer).await;
-    let source_creds_missing = resolved_source_creds.is_none();
-    let credentials =
-        resolved_source_creds.unwrap_or_else(|| tt_shared::context::ProviderCredentials {
-            api_key: tt_shared::context::SecretString::new(raw_bearer.clone()),
-            base_url: None,
-            extra_headers: Vec::new(),
-        });
+    let (credentials, source_creds_error) = defer_missing_credentials(
+        resolve_credentials(&state, org_id, provider.id(), &raw_bearer).await,
+    );
     let mut ctx = RequestContext {
         budget_dispatch: crate::budget_reservation::dispatch_state_for_idempotency(
             org_id,
@@ -203,14 +192,8 @@ pub async fn handler(
             })?;
         // Cross-provider rewrite: re-resolve target credentials, fail closed.
         if provider.id() != source_provider_id {
-            match resolve_credentials_for(&state, org_id, provider.id(), &raw_bearer, false).await {
-                Some(c) => ctx.credentials = c,
-                None => {
-                    return Err(ApiError::MissingProviderCredential {
-                        provider: provider.id().to_string(),
-                    })
-                }
-            }
+            ctx.credentials =
+                resolve_credentials_for(&state, org_id, provider.id(), &raw_bearer, false).await?;
         }
     }
 
@@ -247,15 +230,11 @@ pub async fn handler(
     }
 
     // BYO-only (P0 #9): same dispatch-time guard as chat.rs — the serving
-    // provider is still the source provider and the verified org has no
-    // stored credential for it → actionable 400 instead of forwarding the
-    // org's TokenTrimmer key upstream. Cross-provider rewrites and pins
-    // re-resolve + fail closed above; anonymous / no-store callers never set
-    // `source_creds_missing`.
-    if source_creds_missing && provider_pin.is_none() && provider.id() == source_provider_id {
-        return Err(ApiError::MissingProviderCredential {
-            provider: source_provider_id.clone(),
-        });
+    // provider is still the source provider, whose credential did not resolve.
+    if let Some(error) = source_creds_error {
+        if provider_pin.is_none() && provider.id() == source_provider_id {
+            return Err(error);
+        }
     }
 
     // Per-request cost ceiling from the `X-TokenTrimmer-Cost-Limit-Usd` header,

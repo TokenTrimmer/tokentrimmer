@@ -4,6 +4,8 @@
 //! disable_cache) must survive route failure, store outage, and pause exactly
 //! as it does on `/v1/chat/completions` (route_safety_failures.rs).
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -190,6 +192,7 @@ impl Harness {
         let app = build_router(
             AppState::new(registry)
                 .with_key_store(keys)
+                .with_credential_store(common::provider_keys())
                 .with_routing_store(routing.clone())
                 .with_l1(cache.clone(), None),
         );

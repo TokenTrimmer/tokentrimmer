@@ -1,6 +1,8 @@
 //! A matched `disable_cache` route makes the request skip L1 entirely:
 //! two identical requests both hit the provider; the second is not an L1 hit.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -199,6 +201,7 @@ async fn setup(disable_cache: bool) -> (axum::Router, String, Arc<AtomicUsize>) 
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_l1(Arc::new(InMemoryL1Cache::new()), None),
     );

@@ -3,6 +3,8 @@
 //! through. Cost is estimated pre-flight from the requested model's pricing and
 //! the request's `max_tokens`.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -284,6 +286,7 @@ async fn expensive_request_reroutes_cheap_one_passes_through() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 
@@ -370,6 +373,7 @@ async fn reroute_then_block_on_ceiling() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 
@@ -463,6 +467,7 @@ async fn route_ceiling_is_rechecked_after_provider_pin() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 

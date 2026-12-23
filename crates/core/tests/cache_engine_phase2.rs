@@ -4,6 +4,8 @@
 //! 3. Opt-in deterministic tool-schema canonicalization (`X-TokenTrimmer-Canonicalize-Tools`)
 //!    on both `/v1/chat/completions` and `/v1/messages`.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -549,6 +551,7 @@ async fn build_routed_app(
 
     let state = AppState::new(registry)
         .with_key_store(key_store)
+        .with_credential_store(common::provider_keys())
         .with_routing_store(Arc::new(CachingRoutingStore::new(
             routes as Arc<dyn RoutingStore>,
         )));

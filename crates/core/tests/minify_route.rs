@@ -14,6 +14,8 @@
 //! No network: a mock provider records the upstream messages and returns a
 //! configurable completion, mirroring `flex_route.rs`.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -259,6 +261,7 @@ async fn harness() -> Harness {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_panel_enabled(true)
             .with_request_log_writer(log_writer.clone() as Arc<dyn RequestLogWriter>),

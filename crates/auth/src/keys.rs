@@ -67,6 +67,16 @@ impl Environment {
     }
 }
 
+/// Whether `token` has the form of a TokenTrimmer key. Such a key identifies a
+/// customer to us, so it must never be sent to a model provider.
+#[must_use]
+pub fn is_tokentrimmer_key(token: &str) -> bool {
+    let token = token.trim_start();
+    [Environment::Live, Environment::Test]
+        .iter()
+        .any(|env| token.starts_with(env.prefix()))
+}
+
 /// A persisted API key row — what the database stores. Never contains the plaintext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKey {

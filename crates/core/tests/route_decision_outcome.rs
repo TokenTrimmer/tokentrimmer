@@ -3,6 +3,8 @@
 //! `Prepared` → the row written by the dispatch/cache-hit paths — for all
 //! four Ok-path wire names, plus NULL-for-no-store semantics.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -143,6 +145,7 @@ async fn harness(with_store: bool, route: Option<Route>) -> Harness {
 
     let mut state = AppState::new(registry)
         .with_key_store(raw_store)
+        .with_credential_store(common::provider_keys())
         .with_request_log_writer(writer.clone());
     if with_store {
         let backing = Arc::new(InMemoryRoutingStore::new());

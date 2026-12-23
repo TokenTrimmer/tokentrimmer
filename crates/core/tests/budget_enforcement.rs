@@ -2,6 +2,8 @@
 //! cap (or per-minute rate) gets a 429 from the auth middleware, with the
 //! budget headers set.
 
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -133,6 +135,7 @@ fn app_with_budget(limits: BudgetLimits, key_store: Arc<dyn KeyStore>) -> axum::
     build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_budget(Arc::new(InMemoryBudgetEnforcer::new(limits))),
     )
 }
@@ -225,7 +228,11 @@ async fn unmetered_when_no_budget_configured() {
     let key = issue_key_for(&raw, org).await;
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(PricedProvider));
-    let app = build_router(AppState::new(registry).with_key_store(Arc::new(raw)));
+    let app = build_router(
+        AppState::new(registry)
+            .with_key_store(Arc::new(raw))
+            .with_credential_store(common::provider_keys()),
+    );
 
     for _ in 0..5 {
         assert_eq!(

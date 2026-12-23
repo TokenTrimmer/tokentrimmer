@@ -3,6 +3,8 @@
 //! last user message must reroute on an `estimated_cost_gt` route — under the old
 //! last-message-only estimate its cost fell below the threshold and it would not.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -227,6 +229,7 @@ async fn cost_condition_counts_full_prompt() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 

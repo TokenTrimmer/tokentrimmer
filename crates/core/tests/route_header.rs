@@ -1,6 +1,8 @@
 //! `X-TokenTrimmer-Route` forces a named route; `X-TokenTrimmer-Route-Matched`
 //! reports the applied route's name.
 
+mod common;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -132,6 +134,7 @@ async fn app_with_routes(routes: Vec<Route>) -> (axum::Router, String) {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
     (app, key)

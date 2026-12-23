@@ -11,6 +11,8 @@
 //! a pause, and a paused route is never judged (no downgrade → window
 //! freezes → the pause is naturally sticky).
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -265,6 +267,7 @@ async fn harness(opts: HarnessOpts) -> Harness {
     let log_writer = Arc::new(InMemoryRequestLogWriter::new());
     let mut state = AppState::new(registry)
         .with_key_store(key_store)
+        .with_credential_store(common::provider_keys())
         .with_routing_store(routing)
         .with_request_log_writer(log_writer.clone() as Arc<dyn RequestLogWriter>);
     if opts.with_l1 {

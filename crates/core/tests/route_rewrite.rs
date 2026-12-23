@@ -5,6 +5,8 @@
 //! DB roundtrip: an [`InMemoryRoutingStore`] stands in for the Postgres
 //! backend, wrapped in the production [`CachingRoutingStore`].
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -267,6 +269,7 @@ async fn route_rewrites_model_when_org_has_matching_rule() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 
@@ -341,6 +344,7 @@ async fn normal_routed_cache_miss_logs_immutable_runtime_route_version() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_request_log_writer(writer.clone())
             .with_telemetry_tracker(tracker.clone()),
@@ -436,6 +440,7 @@ async fn routed_request_reports_savings_against_original_model() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 
@@ -489,7 +494,11 @@ async fn no_routing_store_passes_request_through_unchanged() {
     let key_store: Arc<dyn KeyStore> = Arc::new(raw_store);
 
     // No `with_routing_store(...)`.
-    let app = build_router(AppState::new(registry).with_key_store(key_store));
+    let app = build_router(
+        AppState::new(registry)
+            .with_key_store(key_store)
+            .with_credential_store(common::provider_keys()),
+    );
 
     let resp = app
         .oneshot(chat_request("gpt-4o", &plaintext))
@@ -565,6 +574,7 @@ async fn route_for_other_org_does_not_match() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing),
     );
 
@@ -744,6 +754,7 @@ async fn routing_baseline_preserved_in_l1_cache_hit() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_l1(l1, None),
     );
@@ -902,6 +913,7 @@ async fn not_reasoning_class_route_skips_reasoning_requests() {
     let app_a = build_router(
         AppState::new(registry_a)
             .with_key_store(key_store_a)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing_a),
     );
 
@@ -1005,6 +1017,7 @@ async fn not_reasoning_class_route_skips_reasoning_requests() {
     let app_b = build_router(
         AppState::new(registry_b)
             .with_key_store(key_store_b)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing_b),
     );
 

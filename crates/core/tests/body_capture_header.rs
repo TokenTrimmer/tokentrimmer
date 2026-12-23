@@ -4,6 +4,8 @@
 //! absent on the default capture-off path. Covers both non-streaming and
 //! streaming responses.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -218,6 +220,7 @@ async fn captured_header_present_when_writer_armed_nonstreaming() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_body_capture_writer(writer.clone()),
     );
 
@@ -249,6 +252,7 @@ async fn captured_header_present_when_writer_armed_streaming() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_body_capture_writer(writer.clone()),
     );
 
@@ -272,7 +276,11 @@ async fn captured_header_absent_when_capture_off_nonstreaming() {
     let plaintext = issue_key_for(&raw_store, org_id).await;
     let key_store: Arc<dyn KeyStore> = Arc::new(raw_store);
 
-    let app = build_router(AppState::new(registry).with_key_store(key_store));
+    let app = build_router(
+        AppState::new(registry)
+            .with_key_store(key_store)
+            .with_credential_store(common::provider_keys()),
+    );
 
     let resp = app.oneshot(chat_request(false, &plaintext)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -290,7 +298,11 @@ async fn captured_header_absent_when_capture_off_streaming() {
     let plaintext = issue_key_for(&raw_store, org_id).await;
     let key_store: Arc<dyn KeyStore> = Arc::new(raw_store);
 
-    let app = build_router(AppState::new(registry).with_key_store(key_store));
+    let app = build_router(
+        AppState::new(registry)
+            .with_key_store(key_store)
+            .with_credential_store(common::provider_keys()),
+    );
 
     let resp = app.oneshot(chat_request(true, &plaintext)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -315,6 +327,7 @@ async fn captured_header_absent_when_writer_armed_but_org_not_opted_in_nonstream
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_body_capture_writer(writer.clone()),
     );
 
@@ -342,6 +355,7 @@ async fn captured_header_absent_when_writer_armed_but_org_not_opted_in_streaming
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_body_capture_writer(writer.clone()),
     );
 

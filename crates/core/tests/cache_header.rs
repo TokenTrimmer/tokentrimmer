@@ -1,5 +1,7 @@
 //! `X-TokenTrimmer-Cache` request-header overrides (F7).
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -395,6 +397,7 @@ async fn privacy_route_disable_cache_beats_force_write() {
     let app = build_router(
         AppState::new(registry)
             .with_key_store(key_store)
+            .with_credential_store(common::provider_keys())
             .with_routing_store(routing)
             .with_l1(Arc::new(InMemoryL1Cache::new()), None),
     );

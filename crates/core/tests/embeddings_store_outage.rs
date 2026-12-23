@@ -3,6 +3,8 @@
 //! fail-closed invariant and the privacy-redaction invariant hold at the
 //! embeddings entry point specifically — including batch inputs.
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -181,6 +183,7 @@ impl Harness {
         let app = build_router(
             AppState::new(registry)
                 .with_key_store(keys)
+                .with_credential_store(common::provider_keys())
                 .with_routing_store(routing.clone()),
         );
         Self {
