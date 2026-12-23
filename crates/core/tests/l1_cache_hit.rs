@@ -28,13 +28,14 @@ use tt_shared::{
 };
 
 struct CountingProvider {
+    id: &'static str,
     calls: Arc<AtomicUsize>,
 }
 
 #[async_trait]
 impl Provider for CountingProvider {
     fn id(&self) -> &'static str {
-        "counting"
+        self.id
     }
     fn models(&self) -> Vec<ModelInfo> {
         vec![ModelInfo {
@@ -162,6 +163,7 @@ async fn l1_miss_then_hit_serves_cached_response_without_second_dispatch() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(CountingProvider {
+        id: "counting",
         calls: Arc::clone(&calls),
     }));
     let l1 = Arc::new(InMemoryL1Cache::new());
@@ -251,6 +253,7 @@ async fn anonymous_byok_cache_is_isolated_by_provider_bearer() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(CountingProvider {
+        id: "counting",
         calls: Arc::clone(&calls),
     }));
     let state = AppState::new(registry).with_l1(Arc::new(InMemoryL1Cache::new()), None);
@@ -300,6 +303,7 @@ async fn l1_legacy_entry_falls_back_to_synthetic_baseline() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(CountingProvider {
+        id: "counting",
         calls: Arc::clone(&calls),
     }));
     let l1 = Arc::new(InMemoryL1Cache::new());
@@ -391,6 +395,7 @@ async fn streaming_request_dispatches_when_no_l1_entry() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(CountingProvider {
+        id: "counting",
         calls: Arc::clone(&calls),
     }));
     let l1 = Arc::new(InMemoryL1Cache::new());
@@ -417,6 +422,7 @@ async fn streaming_request_fake_streams_from_l1_hit() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(CountingProvider {
+        id: "counting",
         calls: Arc::clone(&calls),
     }));
     let l1 = Arc::new(InMemoryL1Cache::new());
@@ -723,6 +729,7 @@ fn dogfood_app_with_l1() -> (
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(CountingProvider {
+        id: "counting",
         calls: Arc::clone(&calls),
     }));
     let enforcer = Arc::new(tt_core::InMemoryBudgetEnforcer::new(
@@ -932,6 +939,7 @@ async fn non_streaming_chat_lookup_uses_single_get_pair_instead_of_two_gets() {
     let provider_calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(CountingProvider {
+        id: "counting",
         calls: Arc::clone(&provider_calls),
     }));
     let l1 = Arc::new(CountingL1Cache::new());
@@ -1003,4 +1011,39 @@ async fn non_streaming_chat_lookup_uses_single_get_pair_instead_of_two_gets() {
     assert_eq!(provider_calls.load(Ordering::Relaxed), 1);
     assert_eq!(l1.get_pair_calls.load(Ordering::SeqCst), 4);
     assert_eq!(l1.get_calls.load(Ordering::SeqCst), 0);
+}
+
+/// A local server is called without a key, so the key sent to it is the same for
+/// everyone. Callers must still be kept apart by the key they sent.
+#[tokio::test]
+async fn callers_of_a_local_model_do_not_share_cached_answers() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(CountingProvider {
+        id: "ollama",
+        calls: Arc::clone(&calls),
+    }));
+    let state = AppState::new(registry).with_l1(Arc::new(InMemoryL1Cache::new()), None);
+    let app = build_router(state);
+
+    for (bearer, expected) in [
+        ("tt_live_first", "miss"),
+        ("tt_live_second", "miss"),
+        ("tt_live_first", "hit-l1"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(chat_request_with_bearer("counting-1", bearer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{bearer}");
+        assert_eq!(
+            response.headers()["x-tokentrimmer-cache"],
+            expected,
+            "{bearer}"
+        );
+        // Allow the spawned L1 insert to land.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }

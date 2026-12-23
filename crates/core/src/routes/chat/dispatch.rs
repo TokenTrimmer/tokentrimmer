@@ -62,7 +62,7 @@ pub(super) async fn handle_streaming(
         route_fallbacks,
         warnings,
         request_timeout,
-        raw_bearer: _,
+        raw_bearer,
         retrieval_telemetry,
         request_started,
         capture_request_json,
@@ -93,7 +93,10 @@ pub(super) async fn handle_streaming(
         //     entries.
         // L1 fake-stream lookup — gated on cache eligibility (Fix A) and
         // tt_extras.cache mode (Fix B).
-        let l1_key = state.l1.as_ref().map(|_| namespaced_l1_key(ctx, &req));
+        let l1_key = state
+            .l1
+            .as_ref()
+            .map(|_| namespaced_l1_key(ctx.org_id, &raw_bearer, &req));
         if cache_behavior.do_lookup {
             if let (Some(l1), Some(key)) = (state.l1.as_ref(), l1_key.as_ref()) {
                 if let Ok(Some(bytes)) = l1.cache.get(key).await {
@@ -722,7 +725,10 @@ async fn complete_once_with_retry_policy(
     // 3a. L1 exact-match cache. Cheapest lookup — try first. Gated on
     //     cache eligibility (Fix A §2.2) and tt_extras.cache mode (Fix B §2.7).
     //     Best-effort: any Redis error falls through to L2/provider.
-    let l1_key = state.l1.as_ref().map(|_| namespaced_l1_key(ctx, &req));
+    let l1_key = state
+        .l1
+        .as_ref()
+        .map(|_| namespaced_l1_key(ctx.org_id, &raw_bearer, &req));
 
     // 3a/3a-neg. Combined negative + positive L1 exact-match lookup in a single
     // `get_pair` round-trip. Gated on cache eligibility + tt_extras.cache mode;

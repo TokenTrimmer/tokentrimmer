@@ -184,18 +184,22 @@ pub(super) fn alias_canonicalizer() -> &'static AliasMapCanonicalizer {
 }
 
 /// Principal-scoped L1 cache key. Verified callers retain the per-org namespace.
-/// DB-less BYOK callers have no organization, so use a one-way digest of their
-/// provider bearer instead of the shared nil UUID. This preserves useful local
-/// exact caching without allowing two anonymous credentials to read or poison
-/// each other's entries. The plaintext credential never enters Redis.
-pub(super) fn namespaced_l1_key(ctx: &RequestContext, req: &ChatCompletionRequest) -> String {
-    let namespace = if ctx.org_id == Uuid::nil() {
-        format!(
-            "byok:{}",
-            blake3::hash(ctx.credentials.api_key.expose().as_bytes()).to_hex()
-        )
+/// DB-less callers have no organization, so use a one-way digest of the bearer
+/// they sent instead of the shared nil UUID. This preserves useful local exact
+/// caching without allowing two anonymous callers to read or poison each other's
+/// entries. The plaintext bearer never enters Redis.
+///
+/// The digest must not come from `ctx.credentials`: that is the key sent to the
+/// provider, which can be the same for every caller (empty for a local server).
+pub(super) fn namespaced_l1_key(
+    org_id: Uuid,
+    raw_bearer: &str,
+    req: &ChatCompletionRequest,
+) -> String {
+    let namespace = if org_id.is_nil() {
+        format!("byok:{}", blake3::hash(raw_bearer.as_bytes()).to_hex())
     } else {
-        ctx.org_id.to_string()
+        org_id.to_string()
     };
     format!("{namespace}:{}", cache_key_with(req, alias_canonicalizer()))
 }

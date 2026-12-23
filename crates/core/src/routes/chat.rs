@@ -2327,37 +2327,19 @@ mod cache_eligibility_tests {
         }
     }
 
-    fn cache_context(org_id: Uuid, api_key: &str) -> RequestContext {
-        RequestContext {
-            budget_dispatch: tt_shared::context::BudgetDispatchState::default(),
-            trace_id: Uuid::nil(),
-            org_id,
-            api_key_id: Uuid::nil(),
-            credentials: ProviderCredentials {
-                api_key: SecretString::new(api_key),
-                base_url: None,
-                extra_headers: vec![],
-            },
-            tag: None,
-            deadline: None,
-            run_id: None,
-            node_id: None,
-        }
-    }
-
     #[test]
     fn anonymous_cache_namespace_is_bearer_scoped_and_secret_free() {
         let req = base_req();
-        let first = namespaced_l1_key(&cache_context(Uuid::nil(), "provider-secret-first"), &req);
-        let second = namespaced_l1_key(&cache_context(Uuid::nil(), "provider-secret-second"), &req);
+        let first = namespaced_l1_key(Uuid::nil(), "provider-secret-first", &req);
+        let second = namespaced_l1_key(Uuid::nil(), "provider-secret-second", &req);
         assert_ne!(first, second);
         assert!(!first.contains("provider-secret-first"));
         assert!(!second.contains("provider-secret-second"));
 
         let org = Uuid::new_v4();
         assert_eq!(
-            namespaced_l1_key(&cache_context(org, "old-provider-key"), &req),
-            namespaced_l1_key(&cache_context(org, "rotated-provider-key"), &req),
+            namespaced_l1_key(org, "old-provider-key", &req),
+            namespaced_l1_key(org, "rotated-provider-key", &req),
             "verified callers remain scoped by stable organization identity"
         );
     }
