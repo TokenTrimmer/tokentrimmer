@@ -12,7 +12,7 @@ use crate::Language;
 
 /// Maximum file size we will attempt to parse. Guards against vendored
 /// binaries and generated files that happen to have a source extension.
-const MAX_FILE_SIZE: u64 = 1_000_000;
+pub const MAX_FILE_SIZE: u64 = 1_000_000;
 
 /// Directories that are always skipped, regardless of depth. In addition,
 /// any directory whose name begins with `.` (hidden) is also skipped (except
@@ -47,6 +47,66 @@ const SKIP_DIRS: &[&str] = &[
 /// This is an exact-name allowlist — no prefix matching.
 const ALLOWED_HIDDEN_DIRS: &[&str] = &[".cursor", ".github", ".claude"];
 
+fn is_skipped_dir(name: &str) -> bool {
+    !ALLOWED_HIDDEN_DIRS.contains(&name) && (name.starts_with('.') || SKIP_DIRS.contains(&name))
+}
+
+/// `true` when [`walk`] would not reach this file, given its path relative to
+/// the scan root.
+#[must_use]
+pub fn is_skipped_path(relative: &Path) -> bool {
+    relative.parent().is_some_and(|dir| {
+        dir.iter()
+            .any(|name| is_skipped_dir(&name.to_string_lossy()))
+    })
+}
+
+/// `true` for a folder name that test runners use.
+#[must_use]
+pub fn is_test_dir_name(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "test"
+                | "tests"
+                | "__tests__"
+                | "__mocks__"
+                | "__fixtures__"
+                | "fixtures"
+                | "testdata"
+                | "e2e"
+        )
+    )
+}
+
+/// `true` when a path relative to the scan root is test code, by the folder and
+/// file names pytest, Jest, Vitest and Playwright use.
+#[must_use]
+pub fn is_test_path(relative: &Path) -> bool {
+    let Some(file) = relative.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    // Agent instruction files are live wherever they sit: a key in
+    // `tests/CLAUDE.md` is as exposed as one in the root.
+    if [".md", ".mdc", ".cursorrules"]
+        .iter()
+        .any(|ext| file.ends_with(ext))
+    {
+        return false;
+    }
+    let in_test_dir = relative
+        .parent()
+        .is_some_and(|dir| dir.iter().any(is_test_dir_name));
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    in_test_dir
+        || file == "conftest.py"
+        || (file.ends_with(".py") && (stem.starts_with("test_") || stem.ends_with("_test")))
+        // `-d` marks type tests, which never run.
+        || [".test", ".spec", ".test-d", ".spec-d"]
+            .iter()
+            .any(|suffix| stem.ends_with(suffix))
+}
+
 /// Walk `root` recursively and yield every file eligible for inspection,
 /// paired with the [`Language`] inferred from its extension.
 ///
@@ -71,20 +131,7 @@ pub fn walk(root: &Path) -> impl Iterator<Item = (PathBuf, Language)> {
                 return true;
             }
             if e.file_type().is_dir() {
-                let name = e.file_name().to_string_lossy();
-                // Explicitly allowed hidden directories are descended into
-                // before the blanket leading-dot prune runs.
-                if ALLOWED_HIDDEN_DIRS.iter().any(|s| *s == name.as_ref()) {
-                    return true;
-                }
-                // Skip all other hidden directories and any directory in the
-                // skip list.
-                if name.starts_with('.') {
-                    return false;
-                }
-                if SKIP_DIRS.iter().any(|s| *s == name.as_ref()) {
-                    return false;
-                }
+                return !is_skipped_dir(&e.file_name().to_string_lossy());
             }
             true
         })

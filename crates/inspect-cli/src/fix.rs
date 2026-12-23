@@ -121,7 +121,7 @@ use tt_inspect_core::parse::parse_cached;
 use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Engine, Finding, Language};
 use tt_inspect_rules_tier1::catalog::RuleFilter;
-use tt_inspect_rules_tier1::rules::openai_reasoning_deprecated_max_tokens::is_reasoning_or_gpt56_model;
+use tt_inspect_rules_tier1::model_migration::rename_obstacles;
 use tt_inspect_rules_tier1::rules::prompt_dynamic_prefix_breaks_cache::HINT_MOVE_TO_END;
 use tt_inspect_rules_tier1::{
     is_fixed_text, is_model_positional_callee, is_model_selecting_callee, model_retirement,
@@ -3743,80 +3743,6 @@ pub fn deprecated_model_replacement(model: &str) -> Option<&'static str> {
         .map(|r| r.replacement)
 }
 
-/// Parameters that `model` accepts and its replacement rejects, so that renaming
-/// the model alone would swap one failing request for another.
-fn rejected_parameters(model: &str, replacement: &str) -> &'static [&'static str] {
-    if is_reasoning_or_gpt56_model(model) {
-        &[]
-    } else if replacement.starts_with("gpt-") {
-        &[
-            "max_tokens",
-            "temperature",
-            "top_p",
-            "presence_penalty",
-            "frequency_penalty",
-            "logit_bias",
-            "logprobs",
-            "stop",
-        ]
-    } else if replacement.starts_with("claude-") && !replacement.starts_with("claude-haiku-4") {
-        // https://platform.claude.com/docs/en/about-claude/model-deprecations#api-parameter-deprecations
-        &["temperature", "top_p", "top_k", "thinking"]
-    } else {
-        &[]
-    }
-}
-
-/// Why renaming the model in this call would break it even though no single
-/// parameter is rejected, or `None` when the rename is enough.
-fn rename_blocker(
-    source: &str,
-    call: CallNode<'_>,
-    language: Language,
-    replacement: &str,
-) -> Option<&'static str> {
-    let arg_text = |name: &str| {
-        find_call_named_arg(source, call.node, language, name)
-            .map(|(_, _, value)| value.map_or("", |v| &source[v.byte_range()]))
-    };
-    let spreads_arguments = call
-        .node
-        .child_by_field_name("arguments")
-        .map(non_comment_named_children)
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|arg| match arg.kind() {
-            "object" => non_comment_named_children(arg),
-            _ => vec![arg],
-        })
-        .any(|arg| matches!(arg.kind(), "dictionary_splat" | "spread_element"));
-    if spreads_arguments {
-        return Some("this call takes some arguments from another object, so its parameters cannot be checked");
-    }
-    if !replacement.starts_with("gpt-") {
-        return None;
-    }
-    // https://developers.openai.com/api/docs/guides/migrate-to-responses: from
-    // GPT-5.4 on, Chat Completions takes tools only with reasoning effort
-    // `none`, which some of the replacements reject.
-    let builds_chat_model = ["ChatOpenAI", "openai.chat"]
-        .iter()
-        .any(|suffix| call.callee.ends_with(suffix));
-    let sends_chat_request = call.callee.contains("ompletion");
-    if (sends_chat_request && (arg_text("tools").is_some() || arg_text("functions").is_some()))
-        || (builds_chat_model && source.contains("tools"))
-    {
-        return Some(
-            "current OpenAI models limit tool calls on Chat Completions; move the call to the Responses API",
-        );
-    }
-    let effort = arg_text("reasoning_effort").or_else(|| arg_text("reasoning"));
-    if effort.is_some_and(|e| e.contains("none") || e.contains("minimal")) {
-        return Some("this call sets a reasoning effort that some current OpenAI models reject");
-    }
-    None
-}
-
 fn find_deprecated_model_value_node<'a>(
     source: &'a str,
     call: CallNode<'a>,
@@ -3886,15 +3812,15 @@ fn plan_model_deprecated_fix<'a>(
             "moving off `{model_id}` needs more than a new model name; skipping for manual review"
         ));
     };
-    for name in rejected_parameters(model_id, target_model) {
-        if find_call_named_arg(source, call.node, language, name).is_some() {
-            return Err(format!(
-                "this call sets `{name}`, which `{target_model}` may reject; skipping for manual review"
-            ));
-        }
-    }
-
-    if let Some(reason) = rename_blocker(source, *call, language, target_model) {
+    let obstacles = rename_obstacles(
+        source,
+        call.node,
+        call.callee,
+        language,
+        model_id,
+        target_model,
+    );
+    if let Some(reason) = obstacles.first() {
         return Err(format!("{reason}; skipping for manual review"));
     }
 

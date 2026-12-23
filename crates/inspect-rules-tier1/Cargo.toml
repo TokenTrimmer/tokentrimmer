@@ -7,11 +7,17 @@ license.workspace = true
 repository.workspace = true
 description = "The 10 launch-day P0 Inspect rules (deterministic, Tier 1)."
 
+[features]
+default = ["vision-preview"]
+# The `raw-document-to-vision-model` rule. Its price preview depends on crates
+# that do not build for the browser, so the wasm build turns it off.
+vision-preview = ["dep:tt-preview"]
+
 [dependencies]
 tt-inspect-core.workspace = true
 # D1 Document Lane: quote D0's deterministic image/doc-token projector.
 tt-tokenize.workspace = true
-tt-preview.workspace = true
+tt-preview = { workspace = true, optional = true }
 serde.workspace = true
 tracing.workspace = true
 regex.workspace = true

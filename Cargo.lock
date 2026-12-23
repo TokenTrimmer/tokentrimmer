@@ -6553,6 +6553,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tt-inspect-wasm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tt-inspect-core",
+ "tt-inspect-rules-tier1",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "tt-mcp"
 version = "0.1.0"
 dependencies = [

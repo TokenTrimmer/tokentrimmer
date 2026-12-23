@@ -1,0 +1,23 @@
+[package]
+name = "tt-inspect-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Browser (wasm) build of the retired-model check, for the website's shutdown checker."
+license = "Apache-2.0"
+publish = false
+
+[lib]
+# cdylib for the wasm artifact; rlib so the logic is tested natively.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tt-inspect-core = { workspace = true }
+# Without the default features: `vision-preview` pulls in server-only crates.
+tt-inspect-rules-tier1 = { path = "../inspect-rules-tier1", default-features = false }
+
+# Build with `scripts/build-inspect-wasm.sh <out-dir>`.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

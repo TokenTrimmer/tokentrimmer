@@ -9,6 +9,8 @@
 //! unknown Tier-1 rule IDs (checked via [`RuleFilter::new`]) always produce an
 //! explicit error instead of silently falling back to defaults.
 
+pub use tt_inspect_core::walk::is_test_path;
+
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -177,7 +179,12 @@ impl PathIgnore {
         self.skip_tests_under = scan_paths
             .iter()
             .map(|p| canonicalize_best_effort(p))
-            .filter(|p| p.is_dir() && !p.file_name().is_some_and(is_test_dir_name))
+            .filter(|p| {
+                p.is_dir()
+                    && !p
+                        .file_name()
+                        .is_some_and(tt_inspect_core::walk::is_test_dir_name)
+            })
             .collect();
         self
     }
@@ -249,50 +256,6 @@ impl PathIgnore {
         }
         normalize_rel_slash(file)
     }
-}
-
-fn is_test_dir_name(name: &std::ffi::OsStr) -> bool {
-    matches!(
-        name.to_str(),
-        Some(
-            "test"
-                | "tests"
-                | "__tests__"
-                | "__mocks__"
-                | "__fixtures__"
-                | "fixtures"
-                | "testdata"
-                | "e2e"
-        )
-    )
-}
-
-/// `true` when a path relative to the scan root is test code, by the folder and
-/// file names pytest, Jest, Vitest and Playwright use.
-#[must_use]
-pub fn is_test_path(relative: &Path) -> bool {
-    let Some(file) = relative.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    // Agent instruction files are live wherever they sit: a key in
-    // `tests/CLAUDE.md` is as exposed as one in the root.
-    if [".md", ".mdc", ".cursorrules"]
-        .iter()
-        .any(|ext| file.ends_with(ext))
-    {
-        return false;
-    }
-    let in_test_dir = relative
-        .parent()
-        .is_some_and(|dir| dir.iter().any(is_test_dir_name));
-    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    in_test_dir
-        || file == "conftest.py"
-        || (file.ends_with(".py") && (stem.starts_with("test_") || stem.ends_with("_test")))
-        // `-d` marks type tests, which never run.
-        || [".test", ".spec", ".test-d", ".spec-d"]
-            .iter()
-            .any(|suffix| stem.ends_with(suffix))
 }
 
 /// Scan `root` with `engine`, leaving out findings in test code.

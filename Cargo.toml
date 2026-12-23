@@ -19,6 +19,7 @@ members = [
     "crates/ts-types",
     "crates/tokenize",
     "crates/preview-wasm",
+    "crates/inspect-wasm",
     "crates/client",
     "crates/providers/compat",
     "crates/providers/openai",

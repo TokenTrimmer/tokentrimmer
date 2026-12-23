@@ -2,6 +2,7 @@
 //! `docs/01-inspect-rule-catalog.md`.
 
 pub mod catalog;
+pub mod model_migration;
 pub mod model_retirements;
 pub mod rules;
 
@@ -57,6 +58,7 @@ pub use rules::PromptDynamicPrefixBreaksCacheRule;
 pub use rules::PromptNoOutputConstraintRule;
 pub use rules::PromptVerboseFewShotRule;
 pub use rules::PromptVolatileInSystemPromptRule;
+#[cfg(feature = "vision-preview")]
 pub use rules::RawDocumentToVisionModelRule;
 pub use rules::VercelAiAnthropicCacheMissingRule;
 pub use rules::VercelAiUnboundedToolStepsRule;
@@ -72,7 +74,7 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
 ///
 /// [`TestRule`] is **not** included — it is test-only.
 pub fn all_rules() -> Vec<Box<dyn Rule>> {
-    vec![
+    let rules: Vec<Box<dyn Rule>> = vec![
         Box::new(CacheAnthropicPromptCacheMissingRule::new()),
         Box::new(CacheOpenaiPromptCacheEligibleRule::new()),
         Box::new(LibAnthropicSdkNoCacheControlRule::new()),
@@ -98,8 +100,6 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(PromptVolatileInSystemPromptRule::new()),
         // Code-offload: large CSV/log/JSON dump pasted inline into a prompt.
         Box::new(InlineDataOffloadCandidateRule::new()),
-        // Document Lane (D1): raw image / base64-PDF fed straight to a vision model.
-        Box::new(RawDocumentToVisionModelRule::new()),
         // Phase-3 prompt-cache hygiene rules.
         Box::new(CacheAnthropicBreakpointOverflowRule::new()),
         Box::new(CacheNonDeterministicToolsRule::new()),
@@ -137,7 +137,15 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(AnthropicEffortMaxOrHighRule::new()),
         Box::new(AgentSdkUnboundedTurnsOrBudgetRule::new()),
         Box::new(McpUnfilteredListToolsPassthroughRule::new()),
-    ]
+    ];
+    // Document Lane (D1): raw image / base64-PDF fed straight to a vision model.
+    #[cfg(feature = "vision-preview")]
+    let rules = {
+        let mut rules = rules;
+        rules.push(Box::new(RawDocumentToVisionModelRule::new()));
+        rules
+    };
+    rules
 }
 
 // ---------------------------------------------------------------------------

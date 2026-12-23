@@ -48,6 +48,7 @@ pub mod prompt_dynamic_prefix_breaks_cache;
 pub mod prompt_no_output_constraint;
 pub mod prompt_verbose_few_shot;
 pub mod prompt_volatile_in_system_prompt;
+#[cfg(feature = "vision-preview")]
 pub mod raw_document_to_vision_model;
 pub mod vercel_ai_anthropic_cache_missing;
 pub mod vercel_ai_unbounded_tool_steps;
@@ -94,6 +95,7 @@ pub use prompt_dynamic_prefix_breaks_cache::PromptDynamicPrefixBreaksCacheRule;
 pub use prompt_no_output_constraint::PromptNoOutputConstraintRule;
 pub use prompt_verbose_few_shot::PromptVerboseFewShotRule;
 pub use prompt_volatile_in_system_prompt::PromptVolatileInSystemPromptRule;
+#[cfg(feature = "vision-preview")]
 pub use raw_document_to_vision_model::RawDocumentToVisionModelRule;
 pub use vercel_ai_anthropic_cache_missing::VercelAiAnthropicCacheMissingRule;
 pub use vercel_ai_unbounded_tool_steps::VercelAiUnboundedToolStepsRule;

@@ -10,14 +10,15 @@
 //! reuse the name for something else.
 
 use tt_inspect_core::parse::parse_cached;
-use tt_inspect_core::tree_sitter::Node;
+use tt_inspect_core::tree_sitter::{Node, Tree};
 use tt_inspect_core::{Finding, Language, Rule, Severity};
 
 use super::ast_util::{
     collect_matching_call_or_new_nodes, is_test_fixture, non_comment_named_children,
+    plain_string_literal_value, MatchedCall,
 };
 use super::resolve::{arg_node, uses_non_vendor_endpoint, FileCtx};
-use crate::model_retirements::model_retirement;
+use crate::model_retirements::{model_retirement, ModelRetirement};
 
 /// Fires when a call names a model that is shut down or has a shutdown date.
 pub struct ModelDeprecatedRule;
@@ -90,6 +91,21 @@ fn model_argument<'a>(ctx: &FileCtx<'a>, call: Node<'a>, callee: &str) -> Option
         .next()
 }
 
+/// Each call that names a retired model, with the literal holding the name.
+pub(crate) fn retired_calls<'a>(
+    ctx: &FileCtx<'a>,
+    tree: &'a Tree,
+) -> Vec<(MatchedCall<'a>, Node<'a>, ModelRetirement)> {
+    collect_matching_call_or_new_nodes(tree, ctx.source, |c, _| is_model_selecting_callee(c))
+        .into_iter()
+        .filter_map(|call| {
+            let literal = ctx.resolve(model_argument(ctx, call.node, call.callee)?);
+            let model = plain_string_literal_value(literal, ctx.source, ctx.language)?;
+            Some((call, literal, model_retirement(model)?))
+        })
+        .collect()
+}
+
 impl Rule for ModelDeprecatedRule {
     fn id(&self) -> &'static str {
         "model-deprecated"
@@ -113,15 +129,7 @@ impl Rule for ModelDeprecatedRule {
         let ctx = FileCtx::new(&tree, source, language);
 
         let mut findings = Vec::new();
-        for call in
-            collect_matching_call_or_new_nodes(&tree, source, |c, _| is_model_selecting_callee(c))
-        {
-            let Some(retired) = model_argument(&ctx, call.node, call.callee)
-                .and_then(|node| ctx.literal_string(node))
-                .and_then(model_retirement)
-            else {
-                continue;
-            };
+        for (call, _, retired) in retired_calls(&ctx, &tree) {
             // A model that still answers today is a warning, not a failure.
             let severity = if retired.is_shut_down() {
                 Severity::High
