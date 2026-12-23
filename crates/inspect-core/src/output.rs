@@ -162,6 +162,14 @@ fn severity_badge(sev: Severity) -> &'static str {
     }
 }
 
+/// `text` as one code span in a Markdown table cell. Nothing in a code span is
+/// markup, so a backtick is the only character that could end it early.
+#[must_use]
+pub fn markdown_code_cell(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("`{}`", line.replace('`', "'").replace('|', "\\|"))
+}
+
 /// Make text safe for one cell of a Markdown table: one line, no stray pipes,
 /// and no markup outside code spans. Findings quote the scanned source, so
 /// without this a pull request could place links or HTML in its own report.
@@ -184,6 +192,12 @@ pub fn escape_markdown_cell(text: &str) -> String {
             out.push_str(piece);
         } else {
             let text = piece.replace('\\', "\\\\").replace('<', "&lt;");
+            // GitHub turns bare addresses and @names into links. An invisible
+            // space stops that and leaves the text readable.
+            let text = text
+                .replace("://", ":\u{200b}//")
+                .replace("www.", "www\u{200b}.")
+                .replace('@', "@\u{200b}");
             out.push_str(&text.replace('[', "\\["));
         }
     }
@@ -229,8 +243,8 @@ pub fn format_markdown(findings: &[Finding]) -> String {
 
     for f in ordered.iter().take(MAX_MARKDOWN_FINDINGS) {
         let sev = severity_badge(f.severity);
-        let rule = escape_markdown_cell(&f.rule_id);
-        let loc = format!("{}:{}", escape_markdown_cell(&f.file), f.line);
+        let rule = markdown_code_cell(&f.rule_id);
+        let loc = markdown_code_cell(&format!("{}:{}", f.file, f.line));
         let msg = escape_markdown_cell(&f.message);
         let details = match &f.fix_hint {
             Some(hint) if !hint.trim().is_empty() => {
@@ -238,7 +252,7 @@ pub fn format_markdown(findings: &[Finding]) -> String {
             }
             _ => msg,
         };
-        out.push_str(&format!("| {sev} | `{rule}` | `{loc}` | {details} |\n"));
+        out.push_str(&format!("| {sev} | {rule} | {loc} | {details} |\n"));
     }
 
     if ordered.len() > MAX_MARKDOWN_FINDINGS {
@@ -1080,6 +1094,15 @@ mod tests {
         assert_eq!(
             escape_markdown_cell("`List<int>` stays code"),
             "`List<int>` stays code"
+        );
+        assert_eq!(
+            escape_markdown_cell("see `https://a.b` https://e.x www.e.x @me"),
+            "see `https://a.b` https:\u{200b}//e.x www\u{200b}.e.x @\u{200b}me"
+        );
+        // A file name is always a single code span, whatever it contains.
+        assert_eq!(
+            markdown_code_cell("a`[x](http://e)`|b.py:3"),
+            r"`a'[x](http://e)'\|b.py:3`"
         );
         // A backslash in the source must not undo the escape that follows it.
         assert_eq!(escape_markdown_cell(r"a\[b](c)"), r"a\\\[b](c)");

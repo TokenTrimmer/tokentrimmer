@@ -126,7 +126,7 @@ impl Rule for CacheAnthropicPromptCacheMissingRule {
                      `cache_control: {\"type\": \"ephemeral\"}` to the system block. Cached reads \
                      cost 10% of the input price; writing the cache costs 25% extra, so it pays \
                      off from the second call. \
-                     https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+                     `https://platform.claude.com/docs/en/build-with-claude/prompt-caching`"
                         .to_string(),
                 ),
             });

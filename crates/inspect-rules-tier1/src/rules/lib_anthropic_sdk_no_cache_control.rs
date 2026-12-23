@@ -86,7 +86,7 @@ impl Rule for LibAnthropicSdkNoCacheControlRule {
             confidence: 0.75,
             fix_hint: Some(
                 "Add cache_control={\"type\": \"ephemeral\"} to system blocks that are ≥1024 \
-                 tokens. See https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching"
+                 tokens. See `https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching`"
                     .to_string(),
             ),
         }]

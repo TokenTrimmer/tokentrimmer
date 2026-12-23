@@ -109,8 +109,9 @@ impl<'a> FileCtx<'a> {
                 break;
             }
             match self.single_binding(self.text(node)) {
-                Some(value) => node = self.unwrap(value),
-                None => break,
+                // Whoever asked may read the whole value, once for every use.
+                Some(value) if self.spend(value.byte_range().len()) => node = self.unwrap(value),
+                _ => break,
             }
         }
         node
@@ -643,6 +644,11 @@ pub(crate) fn recomputed_per_call(ctx: &FileCtx<'_>, expr: Node<'_>, call: Node<
     if contains(call) {
         return true;
     }
+    // The checks below walk the tree. Without the budget to do that, the answer
+    // is unknown, and unknown is not reported.
+    if !ctx.spend(ctx.source.len()) {
+        return false;
+    }
     let Some(function) = ancestors(ctx.root, expr)
         .into_iter()
         .rev()
@@ -822,6 +828,37 @@ mod tests {
             .map(Node::id)
             .collect();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn following_a_name_to_a_large_value_stays_bounded() {
+        let source = format!("T = \"{}\"\nf(T)\n", "x".repeat(1 << 20));
+        let tree = parse_cached(&source, Language::Python).expect("parses");
+        let ctx = FileCtx::new(&tree, &source, Language::Python);
+        let name = tree
+            .root_node()
+            .descendant_for_byte_range(source.len() - 3, source.len() - 2)
+            .expect("the argument T");
+        let followed = (0..1_000)
+            .filter(|_| ctx.resolve(name).kind() == "string")
+            .count();
+        assert!((1..70).contains(&followed), "{followed}");
+    }
+
+    #[test]
+    fn an_exhausted_budget_reports_nothing_as_recomputed() {
+        let source = "def f():\n    s = now()\n    g(s)\n";
+        let tree = parse_cached(source, Language::Python).expect("parses");
+        let ctx = FileCtx::new(&tree, source, Language::Python);
+        let find = |text: &str| {
+            let at = source.find(text).expect("in the source");
+            tree.root_node()
+                .descendant_for_byte_range(at, at + text.len())
+                .expect("a node")
+        };
+        assert!(recomputed_per_call(&ctx, find("now()"), find("g(s)")));
+        ctx.spend(FILE_BUDGET);
+        assert!(!recomputed_per_call(&ctx, find("now()"), find("g(s)")));
     }
 
     #[test]

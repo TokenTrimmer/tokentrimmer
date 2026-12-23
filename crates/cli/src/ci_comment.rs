@@ -6,7 +6,7 @@
 //! 3. Actionable route suggestions to optimize PR spend before merging.
 
 use serde::{Deserialize, Serialize};
-use tt_inspect_core::output::escape_markdown_cell;
+use tt_inspect_core::output::{escape_markdown_cell, markdown_code_cell};
 use tt_inspect_core::Finding;
 
 use crate::cost_diff::{self, CostDiffReport, CostProfile};
@@ -85,10 +85,10 @@ pub fn generate_pr_comment(
         out.push_str("|---|---|--:|--:|---|\n");
         for f in findings {
             out.push_str(&format!(
-                "| `{}` | `{:?}` | `{}` | {} | {} |\n",
+                "| `{}` | `{:?}` | {} | {} | {} |\n",
                 f.rule_id,
                 f.severity,
-                escape_markdown_cell(&f.file.replace('`', "")),
+                markdown_code_cell(&f.file),
                 f.line,
                 escape_markdown_cell(&f.message)
             ));
